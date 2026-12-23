@@ -13,8 +13,8 @@
     "窗口位置大小与上次页面记忆；重复启动自动激活已有窗口"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.2/yt-dlp-desktop-update.zip",
-  "update_size": 20035731,
-  "sha256": "df2a12879f0114a24351bc6fd4e62f94286f410f1b4912108bb47beb364ed58e",
+  "update_size": 20035532,
+  "sha256": "2e825cdf93b516af045dd0c503eee5d8d32e0c7b2e3497c91118f5405e82f1bc",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.2/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
