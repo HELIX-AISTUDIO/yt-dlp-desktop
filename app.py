@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.3.4"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
 
@@ -134,7 +134,34 @@ DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "yt-dlp-de
 LEGACY_DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "VideoGrab"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SETTINGS_PATH = DATA_DIR / "settings.json"
+UI_STATE_PATH = DATA_DIR / "ui_state.json"
 LOG_PATH = DATA_DIR / "app.log"
+
+
+def _redact_text(text):
+    """Mask credentials embedded in proxy URLs and signed query parameters before logging/exporting."""
+    t = str(text or "")
+    t = re.sub(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^:@/\s]+):([^@/\s]+)@", r"\1***:***@", t)
+    t = re.sub(r"(?i)([?&](?:token|sign|signature|sig|key|auth|expires|vd_source|ssig|stoken|access_token)=)[^&\s\"']+", r"\1***", t)
+    return t
+
+
+def load_ui_state():
+    try:
+        if UI_STATE_PATH.is_file():
+            data = json.loads(UI_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def save_ui_state(data):
+    try:
+        UI_STATE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def log(*parts):
@@ -150,8 +177,9 @@ def log(*parts):
                 LOG_PATH.replace(bak1)
         except Exception:  # noqa: BLE001
             pass
+        line = _redact_text(" ".join(str(p) for p in parts))
         with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] " + " ".join(str(p) for p in parts) + "\n")
+            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] " + line + "\n")
     except Exception:
         pass
 
@@ -894,13 +922,20 @@ class DownloadManager:
                 return False
             if job["status"] not in ("paused", "error", "canceled"):
                 return False
+            was = job["status"]
             job["status"] = "queued"
             job["stage"] = "排队中…"
             job["error"] = ""
             job["error_kind"] = ""
             job["error_action"] = ""
+            job["detail"] = ""
             job["speed"] = ""
             job["eta"] = ""
+            if was != "paused":
+                job["percent"] = 0.0
+                job["downloaded"] = 0
+                job["total"] = 0
+                job["filepath"] = ""
             job.pop("_cancel", None)
             job.pop("_pause", None)
             job.pop("_remove", None)
@@ -928,38 +963,43 @@ class DownloadManager:
             self.cv.notify_all()
 
     def bulk_action(self, action):
+        count = 0
         with self.lock:
             jobs = list(self.jobs.values())
         if action == "pause_all":
             for j in jobs:
-                if j["status"] in ("running", "queued"):
-                    self.pause_job(j["id"])
+                if j["status"] in ("running", "queued") and self.pause_job(j["id"]):
+                    count += 1
         elif action == "resume_all":
             for j in jobs:
-                if j["status"] == "paused":
-                    self.resume_job(j["id"])
+                if j["status"] == "paused" and self.resume_job(j["id"]):
+                    count += 1
         elif action == "retry_failed":
             for j in jobs:
-                if j["status"] == "error":
-                    self.resume_job(j["id"])
+                if j["status"] == "error" and self.resume_job(j["id"]):
+                    count += 1
         elif action == "clear_failed":
             for j in jobs:
                 if j["status"] in ("error", "canceled"):
                     self.dismiss_job(j["id"])
+                    count += 1
         elif action == "clear_finished":
-            self.clear_finished()
+            count = self.clear_finished()
         with self.lock:
             self._persist_locked()
-        return True
+        return count
 
     def clear_finished(self):
+        n = 0
         with self.cv:
             for jid in list(self.order):
                 j = self.jobs.get(jid)
-                if j and j["status"] in ("done", "error", "canceled") and not j.get("_remove"):
+                if j and j["status"] == "done" and not j.get("_remove"):
                     self.jobs.pop(jid, None)
                     self.order.remove(jid)
+                    n += 1
             self._persist_locked()
+        return n
 
     def kill_all(self):
         with self.lock:
@@ -1352,6 +1392,30 @@ def _write_cookies_file(cookies, dest):
         lines.append(f"{prefix}{domain}\t{sub}\t{path}\t{secure}\t{exp}\t{name}\t{value}")
     Path(dest).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(seen)
+
+
+def _read_cookie_file(path):
+    """Parse a Netscape cookies.txt file into a list of cookie dicts."""
+    p = Path(str(path or ""))
+    out = []
+    if not path or not p.is_file():
+        return out
+    try:
+        for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not raw.strip():
+                continue
+            http_only = raw.startswith("#HttpOnly_")
+            if raw.startswith("#") and not http_only:
+                continue
+            line = raw[len("#HttpOnly_"):] if http_only else raw
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            out.append({"domain": parts[0], "path": parts[2] or "/", "secure": str(parts[3]).upper() == "TRUE",
+                        "expires": _to_float(parts[4]) or 0, "name": parts[5], "value": parts[6], "httpOnly": http_only})
+    except Exception as e:  # noqa: BLE001
+        log("parse cookie snapshot failed:", e)
+    return out
 
 
 def _domain_matches(cookie_domain, domains):
@@ -1900,6 +1964,7 @@ class Api:
         self._login_state = None
         self._login_lock = threading.RLock()
         self._clip_ignored = set()
+        self._clip_session_ignored = set()
         self._update_lock = threading.RLock()
         self._update_state = {"phase": "idle"}
         self._settings = load_settings()
@@ -2065,15 +2130,15 @@ class Api:
         return {"ok": bool(self._manager.resume_job(job_id))}
 
     def bulk_job_action(self, action):
-        self._manager.bulk_action(str(action or ""))
-        return {"ok": True}
+        n = self._manager.bulk_action(str(action or ""))
+        return {"ok": True, "count": int(n or 0)}
 
     def clipboard_read(self):
         return {"ok": True, "text": _read_clipboard_text()}
 
     # ---------- network / settings utilities ----------
-    def test_proxy(self):
-        proxy = str(self._settings.get("proxy") or "").strip()
+    def test_proxy(self, proxy=None):
+        proxy = str(proxy if proxy is not None else (self._settings.get("proxy") or "")).strip()
         if not proxy:
             return {"ok": False, "message": "未设置代理"}
         curl = _curl_exe()
@@ -2165,7 +2230,11 @@ class Api:
             with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
                 for lf in (LOG_PATH, LOG_PATH.with_name(LOG_PATH.name + ".1"), LOG_PATH.with_name(LOG_PATH.name + ".2")):
                     if lf.is_file():
-                        z.write(lf, lf.name)
+                        try:
+                            txt = _redact_text(lf.read_text(encoding="utf-8", errors="replace"))
+                        except Exception:  # noqa: BLE001
+                            txt = ""
+                        z.writestr(lf.name, txt)
                 z.writestr("info.json", json.dumps(info, ensure_ascii=False, indent=2))
             return {"ok": True, "path": str(path), "message": "诊断包已导出"}
         except Exception as e:  # noqa: BLE001
@@ -2246,8 +2315,8 @@ class Api:
                     return {"checked": True, "valid": True, "account": str(d.get("uname") or "")}
                 if data.get("code") in (-101, -111):
                     return {"checked": True, "valid": False, "account": ""}
-            return {"checked": False, "valid": True, "account": ""}
-        return {"checked": False, "valid": True, "account": ""}
+            return {"checked": False, "valid": None, "account": ""}
+        return {"checked": False, "valid": None, "account": ""}
 
     def check_login_health(self):
         cookies = self._snapshot_cookies()
@@ -2541,7 +2610,17 @@ class Api:
             "taskbar_pinned": _taskbar_pinned(),
             "defaults": DEFAULT_SETTINGS,
             "portable": _BUNDLED,
+            "ui": {"last_page": load_ui_state().get("last_page") or self._settings.get("last_page") or "download"},
         }
+
+    def save_last_page(self, page):
+        page = str(page or "download")
+        if page not in ("download", "platforms", "settings"):
+            page = "download"
+        st = load_ui_state()
+        st["last_page"] = page
+        save_ui_state(st)
+        return {"ok": True}
 
     def poll(self):
         return self._manager.snapshot()
@@ -2727,6 +2806,7 @@ class Api:
         s["output_dir"] = s.get("output_dir") or str(DEFAULT_OUTPUT_DIR)
         if s.get("theme") not in ("dark", "light"):
             s["theme"] = "light"
+        s = _normalize_settings(s)
         self._settings = s
         save_settings_file(s)
         with self._manager.cv:
@@ -3038,11 +3118,13 @@ try {
         return best
 
     def extract_batch_links(self, text):
-        urls = _extract_supported_links(text or "", limit=30)
-        if not urls:
-            return {"ok": False, "urls": [], "count": 0,
+        all_urls = _extract_supported_links(text or "", limit=2000)
+        if not all_urls:
+            return {"ok": False, "urls": [], "count": 0, "total": 0, "truncated": False,
                     "message": "没有识别到支持的视频链接：请粘贴包含视频链接的网页文本或链接，或直接粘贴 B 站 BV 号。"}
-        return {"ok": True, "urls": urls, "count": len(urls)}
+        urls = all_urls[:30]
+        return {"ok": True, "urls": urls, "count": len(urls), "total": len(all_urls),
+                "truncated": len(all_urls) > len(urls)}
 
     def clipboard_peek(self):
         """Only called by the UI while its window is visible & focused, so copying links in the
@@ -3055,7 +3137,7 @@ try {
             return {"ok": False}
         sig = urls[0] + "|" + str(len(urls))
         ignored = set(self._settings.get("clip_ignored") or []) | self._clip_ignored
-        if sig in ignored:
+        if sig in ignored or sig in self._clip_session_ignored:
             return {"ok": False, "ignored": True}
         if len(urls) == 1 and urls[0] in set(self._settings.get("handled_urls") or []):
             return {"ok": False, "ignored": True}
@@ -3065,14 +3147,21 @@ try {
             platform = {"name": plat.get("name") or "", "logo": plat.get("logo") or "", "color": plat.get("color") or ""}
         return {"ok": True, "urls": urls, "url": urls[0], "count": len(urls), "sig": sig, "platform": platform}
 
-    def clipboard_dismiss(self, sig, urls=None):
+    def clipboard_dismiss(self, sig, urls=None, mode="ignore"):
+        """mode: 'ignore' = never prompt again (persisted), 'handled' = link was parsed (persisted),
+        'session' = just close this popup (forgotten on next launch)."""
         try:
             k = str(sig or "").strip()
-            if k:
-                self._clip_ignored.add(k)
+            mode = str(mode or "ignore")
+            if mode == "session":
+                if k:
+                    self._clip_session_ignored.add(k)
+                return {"ok": True}
             ign = list(self._settings.get("clip_ignored") or [])
-            if k and k not in ign:
-                ign.append(k)
+            if mode == "ignore" and k:
+                self._clip_ignored.add(k)
+                if k not in ign:
+                    ign.append(k)
             ign = ign[-60:]
             hl = list(self._settings.get("handled_urls") or [])
             if isinstance(urls, list):
@@ -3086,6 +3175,14 @@ try {
             save_settings_file(self._settings)
         except Exception:  # noqa: BLE001
             pass
+        return {"ok": True}
+
+    def clipboard_clear_ignored(self):
+        self._clip_session_ignored.clear()
+        self._clip_ignored.clear()
+        self._settings["clip_ignored"] = []
+        self._settings["handled_urls"] = []
+        save_settings_file(self._settings)
         return {"ok": True}
 
     def open_output_dir(self):
@@ -3148,8 +3245,10 @@ try {
             return {"ok": False, "code": "network", "detail": trim_detail(text)}
         return {"ok": False, "code": "error", "detail": trim_detail(text)}
 
-    def auto_login(self):
-        """One-click login helper: try every readable installed browser, snapshot its cookies and adopt it."""
+    def auto_login(self, platform=None):
+        """One-click login helper: try every readable installed browser, snapshot its cookies and adopt it.
+        When platform is given, only accept a snapshot that actually contains that platform's login cookie."""
+        target = str(platform or "").strip()
         if not YTDLP:
             return {"ok": False, "code": "no_ytdlp", "message": "未找到 yt-dlp 核心组件，无法读取登录态。", "settings": self._settings}
         infos = browsers_info()
@@ -3168,6 +3267,38 @@ try {
             if res.get("ok"):
                 snapshot = ""
                 exp = res.get("export") or ""
+                exported = _read_cookie_file(exp) if exp else []
+                if not exported:
+                    errors.append((b["name"], "no_cookies", ""))
+                    continue
+                if target in EMBED_LOGIN:
+                    try:
+                        ok_t, _nt = self._embedded_check(exported, target)
+                    except Exception:  # noqa: BLE001
+                        ok_t = False
+                    if not ok_t:
+                        errors.append((b["name"], "target_missing", ""))
+                        try:
+                            Path(exp).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
+                elif not target:
+                    found_any = False
+                    for _nm in EMBED_LOGIN:
+                        try:
+                            if self._embedded_check(exported, _nm)[0]:
+                                found_any = True
+                                break
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if not found_any:
+                        errors.append((b["name"], "no_cookies", ""))
+                        try:
+                            Path(exp).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
                 if exp and Path(exp).is_file():
                     try:
                         snap_path = DATA_DIR / "cookies.txt"
@@ -3200,6 +3331,13 @@ try {
                 "ok": False, "code": "browser_running",
                 "running": [{"id": b["id"], "name": b["name"]} for b in blocked],
                 "message": f"{names} 正在运行，Cookie 文件被浏览器锁住了。关闭 {names} 的所有窗口后，再点一次即可。",
+                "settings": self._settings,
+            }
+        if any(code == "target_missing" for _, code, _ in errors):
+            who = target or "已登录平台"
+            return {
+                "ok": False, "code": "platform_not_found",
+                "message": f"浏览器里没有找到 {who} 的登录 Cookie：请确认已在浏览器中登录 {who} 后再试一次。",
                 "settings": self._settings,
             }
         if any(code == "decrypt_failed" for _, code, _ in errors):
@@ -3264,7 +3402,15 @@ try {
             if m:
                 parts = m.group(1).lower().split(".")
                 domains = [".".join(parts[-2:])] if len(parts) >= 2 else [m.group(1).lower()]
-        dc = [c for c in cookies if _domain_matches(c.get("domain"), domains)]
+        now = time.time()
+        dc = []
+        for c in cookies:
+            if not _domain_matches(c.get("domain"), domains):
+                continue
+            exp = _to_float(c.get("expires")) or 0
+            if exp > 0 and exp < now:
+                continue  # expired cookie: no longer proves a login
+            dc.append(c)
         names = {str(c.get("name")): str(c.get("value") or "") for c in dc}
         if checks:
             ok = any(names.get(n) for n in checks)
@@ -3283,26 +3429,7 @@ try {
             path = s.get("cookies_file") or ""
         if not path:
             return []
-        p = Path(path)
-        if not p.is_file():
-            return []
-        out = []
-        try:
-            for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not raw.strip():
-                    continue
-                http_only = raw.startswith("#HttpOnly_")
-                if raw.startswith("#") and not http_only:
-                    continue
-                line = raw[len("#HttpOnly_"):] if http_only else raw
-                parts = line.split("\t")
-                if len(parts) < 7:
-                    continue
-                out.append({"domain": parts[0], "path": parts[2] or "/", "secure": str(parts[3]).upper() == "TRUE",
-                            "expires": _to_float(parts[4]) or 0, "name": parts[5], "value": parts[6], "httpOnly": http_only})
-        except Exception as e:  # noqa: BLE001
-            log("parse cookie snapshot failed:", e)
-        return out
+        return _read_cookie_file(path)
 
     def _logged_in_platforms(self):
         if self._settings.get("cookie_mode") not in ("browser", "file"):
@@ -3702,7 +3829,7 @@ def main():
         width=win_w,
         height=win_h,
         min_size=(1040, 720),
-        background_color="#ffffff",
+        background_color="#000000" if api._settings.get("theme") == "dark" else "#ffffff",
         text_select=True,
     )
     if win_x is not None:
