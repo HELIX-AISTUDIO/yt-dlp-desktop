@@ -10,9 +10,9 @@
     "交付：CI 升级 checkout@v7 / setup-python@v7（原生 Node 24），消除 Node 20 弃用警告；从 v1.3.6 升级可在设置中直接重启应用更新"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.7/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 21074333,
+  "sha256": "1663d9678ed556b3f786eaa1da2e3a59fabe932b07eec236619f57827bfae7c4",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.7/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop",
-  "full_size": 0
+  "full_size": 165342999
 }
