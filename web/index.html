@@ -426,16 +426,19 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </div>
-    <div class="welcome-steps">
+    <div class="welcome-progress" id="welcomeDots"><i class="on"></i><i></i><i></i><i></i></div>
+    <div class="welcome-steps" id="welcomeSteps">
       <div class="guide-step"><span class="guide-n">1</span><div><div class="guide-t">粘贴链接，或拖入整页文本</div></div></div>
       <div class="guide-step"><span class="guide-n">2</span><div><div class="guide-t">复制链接切回窗口，自动询问下载</div><div class="guide-d">仅窗口在前台时生效</div></div></div>
       <div class="guide-step"><span class="guide-n">3</span><div><div class="guide-t">解析 → 选清晰度 → 下载</div><div class="guide-d">需 4K 时在应用内扫码登录</div></div></div>
       <div class="guide-step"><span class="guide-n">4</span><div><div class="guide-t">新版本自动弹窗提醒</div><div class="guide-d">一键更新并重启</div></div></div>
     </div>
     <div class="welcome-keys"><kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴解析 · <kbd>Ctrl</kbd>+<kbd>1/2/3</kbd> 切页 · <kbd>Ctrl</kbd>+<kbd>B</kbd> 批量 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> 文件夹</div>
-    <div class="clip-actions">
-      <button type="button" class="btn ghost" id="btnWelcomePlatforms">看看支持平台</button>
-      <button type="button" class="btn primary" id="btnWelcomeDone">开始使用</button>
+    <div class="clip-actions welcome-actions">
+      <button type="button" class="btn ghost hidden" id="btnWelcomePrev">上一步</button>
+      <span class="grow"></span>
+      <button type="button" class="btn primary" id="btnWelcomeNext">下一步</button>
+      <button type="button" class="btn primary hidden" id="btnWelcomeDone">开始使用</button>
     </div>
   </div>
 </div>
