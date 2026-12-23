@@ -91,3 +91,62 @@ def test_pause_resume_persistence_logic():
     import json, tempfile
     assert app.DEFAULT_SETTINGS["schema_version"] >= 2
     assert app.DEFAULT_SETTINGS["auto_retry"] is True
+
+
+def test_redact_text():
+    raw = "RUN --proxy http://alice:s3cret@127.0.0.1:7890 https://x.test/v?token=abc123&a=1&vd_source=zzz"
+    out = app._redact_text(raw)
+    assert "s3cret" not in out and "alice" not in out
+    assert "***:***@127.0.0.1:7890" in out
+    assert "token=***" in out and "vd_source=***" in out
+    assert "a=1" in out
+
+
+def test_expired_cookie_is_not_logged_in():
+    now = app.time.time()
+    cookies = [
+        {"name": "SESSDATA", "value": "x", "domain": ".bilibili.com", "path": "/", "expires": now - 3600},
+        {"name": "buvid3", "value": "y", "domain": ".bilibili.com", "path": "/", "expires": 0},
+    ]
+    assert app.Api._embedded_check(None, cookies, "哔哩哔哩")[0] is False
+    cookies[0]["expires"] = now + 3600
+    assert app.Api._embedded_check(None, cookies, "哔哩哔哩")[0] is True
+
+
+def test_unchecked_platform_is_not_valid():
+    res = app.Api._platform_account(None, "抖音", [])
+    assert res["checked"] is False and res["valid"] is None
+
+
+def test_clear_finished_only_removes_done(tmp_path):
+    import threading
+    mgr = object.__new__(app.DownloadManager)
+    mgr.cv = threading.Condition(threading.RLock())
+    mgr.jobs = {
+        "a": {"id": "a", "status": "done"},
+        "b": {"id": "b", "status": "error"},
+        "c": {"id": "c", "status": "canceled"},
+        "d": {"id": "d", "status": "running"},
+    }
+    mgr.order = ["a", "b", "c", "d"]
+    mgr._persist_path = tmp_path / "jobs.json"
+    n = mgr.clear_finished()
+    assert n == 1
+    assert list(mgr.jobs) == ["b", "c", "d"] and mgr.order == ["b", "c", "d"]
+
+
+def test_clipboard_dismiss_modes(monkeypatch):
+    monkeypatch.setattr(app, "save_settings_file", lambda s: None)
+    api = object.__new__(app.Api)
+    api._settings = {"clip_ignored": [], "handled_urls": []}
+    api._clip_ignored = set()
+    api._clip_session_ignored = set()
+    api.clipboard_dismiss("u1|1", ["u1"], "session")
+    assert api._settings["clip_ignored"] == [] and api._settings["handled_urls"] == []
+    assert "u1|1" in api._clip_session_ignored
+    api.clipboard_dismiss("u2|1", ["u2"], "handled")
+    assert api._settings["clip_ignored"] == [] and api._settings["handled_urls"] == ["u2"]
+    api.clipboard_dismiss("u3|1", ["u3"], "ignore")
+    assert api._settings["clip_ignored"] == ["u3|1"] and "u3" in api._settings["handled_urls"]
+    api.clipboard_clear_ignored()
+    assert api._settings["clip_ignored"] == [] and api._settings["handled_urls"] == []
