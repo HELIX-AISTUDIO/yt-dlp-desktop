@@ -1388,8 +1388,9 @@ def _ver_key(v):
 def _update_manifest_urls():
     urls = [
         f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/version.json",
-        f"https://cdn.jsdelivr.net/gh/{UPDATE_REPO}@main/version.json",
         f"https://github.com/{UPDATE_REPO}/releases/latest/download/version.json",
+        f"https://cdn.jsdelivr.net/gh/{UPDATE_REPO}@latest/version.json",
+        f"https://cdn.jsdelivr.net/gh/{UPDATE_REPO}@main/version.json",
     ]
     override = (os.environ.get("YTDLP_UPDATE_MANIFEST_URL") or "").strip()
     if override:
