@@ -37,8 +37,11 @@ def make_update_zip(app_dir: Path, dst: Path, version: str) -> None:
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(app_dir / "yt-dlp.exe", "yt-dlp.exe")
         for p in sorted((app_dir / "_internal").rglob("*")):
+            rel = str(p.relative_to(app_dir)).replace("\\", "/")
+            if rel.startswith("_internal/bin/") or rel.startswith("_internal\bin\\"):
+                continue  # core binaries stay in place; updates only replace the app itself
             if p.is_file():
-                z.write(p, str(p.relative_to(app_dir)).replace("\\", "/"))
+                z.write(p, rel)
         # the client verifies this file against the manifest version before applying
         z.writestr("version.txt", version)
 
