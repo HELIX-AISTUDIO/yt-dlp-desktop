@@ -1,17 +1,19 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.0",
   "published_at": "2026-12-23",
   "notes": [
-    "新增剪贴板链接识别：窗口在前台时复制视频链接会自动询问是否下载（IDM 式体验，后台不打扰）",
-    "新增批量解析下载：粘贴整页网页文本或多个链接，自动提取支持的视频并批量加入下载队列",
-    "支持平台扩充到 49 个：新片场、芒果TV、央视网、梨视频、美拍、喜马拉雅、Kick、Rumble、BitChute、Odysee、PeerTube、BBC iPlayer、Apple Podcasts、TwitCasting、AbemaTV、Viu、VK、Rutube、Streamable、Weverse",
-    "平台卡片压缩为 4 列紧凑布局，严格延续参考视频的发丝边框极简风格",
-    "新增云端更新系统：启动自动检查 GitHub 发布的新版本并弹窗通知，一键下载校验并自动重启更新",
-    "默认纯白主题；已登录平台显示绿色标记；新增开机自启动开关与单实例守护"
+    "更新更稳：事务式替换 + 失败自动回滚 + 版本一致性校验，杜绝更新循环",
+    "关闭窗口不再丢任务：最小化到托盘后台继续，重启后任务可恢复续传",
+    "下载队列新增 暂停/继续、失败自动重试、限速、筛选与一键批量操作",
+    "错误本地化：DRM / 需登录 / 地区限制 / 限流 / 磁盘不足等给出一键动作",
+    "登录态健康检查（B站实时校验）与多账号档案切换；剪贴板忽略记录持久化",
+    "界面小字说明大幅精简；新增快捷键 Ctrl+V / Ctrl+1·2·3 / Ctrl+B / Ctrl+Shift+O / ?",
+    "窗口位置大小与上次页面记忆；重复启动自动激活已有窗口",
+    "新增 诊断包导出、缓存清理、设置导入导出、恢复默认、代理测试；发版接入自动化测试"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v2.2.0/yt-dlp-desktop-update.zip",
-  "update_size": 12518672,
-  "sha256": "4295e1face3243504536f096778f76419c2beb2442670cbdb2c866d02e79838c",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v2.2.0/yt-dlp-desktop-win64.zip",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v2.3.0/yt-dlp-desktop-update.zip",
+  "update_size": 20039374,
+  "sha256": "77dd167fafbc73b3a725fe96238af213170041e1a26c7bd4212151fa46370c69",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v2.3.0/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
