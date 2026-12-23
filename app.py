@@ -1963,7 +1963,8 @@ try {{
         try:
             subprocess.Popen(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(script)],
-                creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
             )
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "message": "启动更新脚本失败：" + str(e)[:80]}
