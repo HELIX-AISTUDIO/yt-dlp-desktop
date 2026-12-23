@@ -23,6 +23,7 @@ const state = {
   urlMode: 'single',
   batch: null,
   batchOpts: { quality: 'auto' },
+  speedHist: {},
   updateInfo: null,
   updateChecking: false,
   updatePhase: 'idle',
@@ -131,12 +132,18 @@ async function boot() {
   bindUrlModes();
   bindClipboard();
   bindUpdateUI();
+  bindWelcome();
   bindSettings();
   bindPlatforms();
   bindWizard();
   bindKeys();
   startClipboardWatch();
   renderUpdateSection();
+  positionNavIndicator();
+  window.addEventListener('resize', positionNavIndicator);
+  if (!state.settings.onboarded) {
+    setTimeout(() => { if (!WIZ.open && !clipPromptOpen && !state.updModalOpen) openWelcome(); }, 950);
+  }
   if (state.settings.auto_check_update !== false) {
     setTimeout(() => { checkAppUpdate(false); }, 2000);
     setInterval(() => {
@@ -159,12 +166,15 @@ function applyTheme() {
 }
 
 function switchPage(page) {
+  const changed = state.activePage !== page;
   state.activePage = page;
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
   $$('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + page));
   const crumb = $('#crumbText'); if (crumb) crumb.textContent = PAGE_CRUMBS[page] || '';
   document.title = PAGE_TITLES[page] || 'yt-dlp';
   const main = $('#main'); if (main) main.scrollTop = 0;
+  positionNavIndicator();
+  if (page === 'platforms' && changed) setTimeout(animateStatCounters, 80);
 }
 function bindNav() {
   $$('.nav-item').forEach((b) => { b.onclick = () => switchPage(b.dataset.page); });
@@ -202,6 +212,8 @@ function applySidebar() {
     const label = span ? span.textContent.trim() : '';
     if (collapsed && label) b.title = label; else b.removeAttribute('title');
   });
+  setTimeout(positionNavIndicator, 30);
+  setTimeout(positionNavIndicator, 300);
 }
 
 /* ============================================================
@@ -651,6 +663,16 @@ async function pollOnce() {
       state.prevStatus = next;
       state.jobs = jobs;
       state.jobsJson = json;
+      const hist = state.speedHist || (state.speedHist = {});
+      jobs.forEach((j) => {
+        if (j.status === 'running') {
+          const arr = hist[j.id] || (hist[j.id] = []);
+          arr.push(parseSpeedText(j.speed));
+          if (arr.length > 30) arr.shift();
+        } else if (hist[j.id]) {
+          delete hist[j.id];
+        }
+      });
       renderJobs();
     }
   } catch (e) { /* transient */ }
@@ -662,6 +684,14 @@ function renderJobs() {
   const jobs = state.jobs || [];
   $('#jobCount').textContent = String(jobs.length);
   const nav = $('#navJobs'); if (nav) nav.textContent = jobs.length ? String(jobs.length) : '';
+  const summary = $('#jobSummary');
+  if (summary) {
+    const running = jobs.filter((j) => j.status === 'running');
+    if (running.length) {
+      const totalSpeed = running.reduce((n, j) => n + parseSpeedText(j.speed), 0);
+      summary.textContent = `${running.length} 个下载中${totalSpeed ? ' · ' + humanBytes(totalSpeed) + '/s' : ''}`;
+    } else summary.textContent = '';
+  }
   if (!jobs.length) {
     box.innerHTML = `<div class="empty-state">
       <div class="empty-ic">${ICON.inbox}</div>
@@ -694,7 +724,7 @@ function jobHtml(job) {
 
   const meta = [];
   if (st === 'running') {
-    if (job.speed) meta.push(`<span>速度 ${esc(job.speed)}</span>`);
+    if (job.speed) meta.push(`<span>速度 ${esc(job.speed)}${sparkHtml((state.speedHist || {})[job.id] || [])}</span>`);
     if (job.eta) meta.push(`<span>剩余 ${esc(job.eta)}</span>`);
     if (job.total) meta.push(`<span>${humanBytes(job.downloaded || 0)} / ${humanBytes(job.total)}</span>`);
     else if (job.downloaded) meta.push(`<span>已下载 ${humanBytes(job.downloaded)}</span>`);
@@ -749,6 +779,8 @@ function bindDownload() {
       if (t && t.trim()) {
         $('#urlInput').value = t.trim();
         $('#urlInput').focus();
+        const pb = $('#btnPaste');
+        if (pb) { pb.textContent = '已粘贴'; setTimeout(() => { pb.textContent = '粘贴'; }, 1100); }
       } else {
         toast('剪贴板是空的', 'warn');
       }
@@ -1310,6 +1342,7 @@ function bindKeys() {
       return;
     }
     if (e.key === 'Escape') {
+      if (welcomeOpen) { closeWelcome(true); return; }
       if (state.updModalOpen) { closeUpdateModal(true); return; }
       if (clipPromptOpen) { closeClipPrompt(true); return; }
       if (WIZ.open) { if (WIZ.step !== 'reading') closeLoginWizard(); return; }
@@ -1360,10 +1393,10 @@ function renderPlatforms() {
   const ex = state.boot.extractors;
   const all = groups.flatMap((g) => g.items);
   $('#platStats').innerHTML = `
-    <div class="stat"><div class="num">${Number(ex.working).toLocaleString()}</div><div class="lbl">可用提取器（站点适配）</div></div>
-    <div class="stat"><div class="num">${all.length}</div><div class="lbl">精选平台目录</div></div>
-    <div class="stat"><div class="num">${Number(ex.total).toLocaleString()}</div><div class="lbl">提取器总数</div></div>
-    <div class="stat"><div class="num warn">${ex.broken}</div><div class="lbl">上游标注已失效</div></div>`;
+    <div class="stat clickable" data-goto="groups" title="查看平台列表"><div class="num" data-num="${Number(ex.working)}">${Number(ex.working).toLocaleString()}</div><div class="lbl">可用提取器（站点适配）</div></div>
+    <div class="stat clickable" data-goto="groups" title="查看平台列表"><div class="num" data-num="${all.length}">${all.length}</div><div class="lbl">精选平台目录</div></div>
+    <div class="stat clickable" data-goto="extractors" title="查看全部提取器"><div class="num" data-num="${Number(ex.total)}">${Number(ex.total).toLocaleString()}</div><div class="lbl">提取器总数</div></div>
+    <div class="stat clickable" data-goto="extractors" title="查看全部提取器"><div class="num warn" data-num="${ex.broken}">${ex.broken}</div><div class="lbl">上游标注已失效</div></div>`;
   const q = state.platformFilter.trim().toLowerCase();
   const match = (it) => !q || [it.name, it.domain, it.note, it.short, ...(it.match || [])].join(' ').toLowerCase().includes(q);
   const html = [];
@@ -1379,6 +1412,12 @@ function renderPlatforms() {
   });
   $$('#platformGroups [data-login-plat]').forEach((b) => {
     b.onclick = () => openLoginWizard(b.dataset.loginPlat);
+  });
+  $$('#platStats .stat.clickable').forEach((el) => {
+    el.onclick = () => {
+      const target = el.dataset.goto === 'extractors' ? document.querySelector('#extCard') : document.querySelector('#platformGroups');
+      if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
   });
 }
 
@@ -1467,6 +1506,38 @@ function bindUrlModes() {
       toast('检测到多条内容，已切换到批量模式，点「批量解析」即可', 'ok');
     }
   });
+  const card = document.querySelector('.url-card');
+  if (card) {
+    ['dragenter', 'dragover'].forEach((ev) => card.addEventListener(ev, (e) => {
+      e.preventDefault(); e.stopPropagation(); card.classList.add('dragover');
+    }));
+    ['dragleave', 'dragend'].forEach((ev) => card.addEventListener(ev, (e) => {
+      if (ev === 'dragleave' && card.contains(e.relatedTarget)) return;
+      card.classList.remove('dragover');
+    }));
+    card.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation(); card.classList.remove('dragover');
+      const dt = e.dataTransfer;
+      const txt = String((dt && (dt.getData('text/plain') || dt.getData('text/uri-list'))) || '').trim();
+      if (!txt) return;
+      const lines = txt.split(/\r?\n/).filter((x) => x.trim());
+      const urlCount = (txt.match(/https?:\/\//g) || []).length;
+      if (lines.length > 1 || urlCount > 1) {
+        setUrlMode('batch');
+        const ta = $('#urlBatch'); if (ta) ta.value = txt;
+        switchPage('download');
+        toast('已拖入多条内容，开始批量解析', 'ok');
+        runBatchFromText(txt);
+      } else {
+        setUrlMode('single');
+        const inp = $('#urlInput'); if (inp) inp.value = txt;
+        switchPage('download');
+        doParse();
+      }
+    });
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('drop', (e) => e.preventDefault());
+  }
 }
 
 async function runBatchFromText(text) {
@@ -1952,4 +2023,80 @@ function bindUpdateUI() {
   if (m) m.addEventListener('click', (e) => { if (e.target.id === 'updateModal') closeUpdateModal(true); });
   const au = $('#setAutoUpdate');
   if (au) au.onchange = () => setSetting('auto_check_update', au.checked, { silent: false });
+}
+
+/* ============================================================
+   Motion & interaction polish: nav indicator, counters, drag&drop,
+   speed sparkline, onboarding guide
+   ============================================================ */
+function positionNavIndicator() {
+  const ind = $('#navInd');
+  const act = document.querySelector('.side-group .nav-item.active');
+  if (!ind) return;
+  if (!act) { ind.style.opacity = '0'; return; }
+  ind.style.opacity = '1';
+  ind.style.width = act.offsetWidth + 'px';
+  ind.style.height = act.offsetHeight + 'px';
+  ind.style.transform = `translate(${act.offsetLeft}px, ${act.offsetTop}px)`;
+}
+
+function animateStatCounters() {
+  $$('#platStats .num[data-num]').forEach((el) => {
+    const target = Number(el.dataset.num || 0);
+    if (!Number.isFinite(target)) return;
+    if (!target) { el.textContent = '0'; return; }
+    const dur = 760;
+    const t0 = performance.now();
+    const fmt = (v) => Number(v).toLocaleString();
+    const step = (now) => {
+      const k = Math.min(1, (now - t0) / dur);
+      const eased = 1 - Math.pow(1 - k, 3);
+      el.textContent = fmt(Math.round(target * eased));
+      if (k < 1) requestAnimationFrame(step); else el.textContent = fmt(target);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+function parseSpeedText(s) {
+  const m = String(s || '').match(/([\d.]+)\s*([KMGT]?i?B)\/s/i);
+  if (!m) return 0;
+  const v = parseFloat(m[1]) || 0;
+  const u = m[2].toUpperCase();
+  const mult = { B: 1, KB: 1024, KIB: 1024, MB: 1024 ** 2, MIB: 1024 ** 2, GB: 1024 ** 3, GIB: 1024 ** 3, TB: 1024 ** 4 };
+  return v * (mult[u] || 0);
+}
+
+function sparkHtml(arr) {
+  if (!arr || !arr.length) return '';
+  const max = Math.max.apply(null, arr.concat([1]));
+  const bars = arr.slice(-22).map((v) => `<i style="height:${Math.max(2, Math.round((v / max) * 14))}px"></i>`).join('');
+  return `<span class="spark" title="最近下载速度趋势">${bars}</span>`;
+}
+
+let welcomeOpen = false;
+function openWelcome() {
+  welcomeOpen = true;
+  const m = $('#welcomeModal');
+  if (!m) return;
+  m.classList.remove('hidden');
+  m.setAttribute('aria-hidden', 'false');
+}
+function closeWelcome(done) {
+  welcomeOpen = false;
+  const m = $('#welcomeModal');
+  if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
+  if (done && !state.settings.onboarded) {
+    state.settings.onboarded = true;
+    setSetting('onboarded', true, { silent: true });
+  }
+}
+function bindWelcome() {
+  const done = $('#btnWelcomeDone'); if (done) done.onclick = () => closeWelcome(true);
+  const cl = $('#btnWelcomeClose'); if (cl) cl.onclick = () => closeWelcome(true);
+  const pl = $('#btnWelcomePlatforms');
+  if (pl) pl.onclick = () => { closeWelcome(true); switchPage('platforms'); };
+  const m = $('#welcomeModal');
+  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'welcomeModal') closeWelcome(true); });
+  const help = $('#btnHelp'); if (help) help.onclick = () => openWelcome();
 }
