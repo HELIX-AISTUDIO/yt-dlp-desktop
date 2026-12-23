@@ -11,9 +11,9 @@
     "升级提示：从 v1.3.5 升级请先暂停所有下载任务再立即重启应用；若旧版更新异常导致核心缺失，下载本版本全量包 yt-dlp-desktop-win64.zip 覆盖原文件夹即可恢复（设置与登录态不受影响）"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.6/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 21065266,
+  "sha256": "d8c1b24df56ac64c1895d0c84b98c8f04ad40436cbb96a606dd200e124d224a6",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.6/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop",
-  "full_size": 0
+  "full_size": 165333500
 }
