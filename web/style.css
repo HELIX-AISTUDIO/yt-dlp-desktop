@@ -859,18 +859,19 @@ body[data-side="collapsed"] .side-foot { display: none; }
 .url-card.dragover { border-color: var(--focus); box-shadow: 0 0 0 3px var(--focus-ring); background: var(--card-2); }
 .welcome-card { max-width: 600px; }
 .welcome-steps { display: flex; flex-direction: column; gap: 9px; }
-.w-step {
+.guide-step {
   display: flex; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--card-2); align-items: flex-start; transition: border-color .15s, transform .16s var(--ease);
+  white-space: normal;
 }
-.w-step:hover { border-color: var(--line-2); transform: translateX(2px); }
-.w-n {
+.guide-step:hover { border-color: var(--line-2); transform: translateX(2px); }
+.guide-step > div { flex: 1; min-width: 0; }
+.guide-n {
   width: 24px; height: 24px; border-radius: 50%; background: var(--btn-bg); color: var(--btn-text);
   display: inline-grid; place-items: center; font-size: 11.5px; font-weight: 700; flex-shrink: 0; font-variant-numeric: tabular-nums;
 }
-.w-t { font-size: 13px; font-weight: 600; color: var(--text); }
-.w-d { font-size: 12px; color: var(--muted); line-height: 1.65; margin-top: 3px; }
+.guide-t { font-size: 13px; font-weight: 600; color: var(--text); line-height: 1.5; }
+.guide-d { font-size: 12px; color: var(--muted); line-height: 1.7; margin-top: 3px; white-space: normal; word-break: break-word; }
 .job-card { transition: border-color .2s, background .2s, transform .15s var(--ease); }
 .job-card.running { border-color: color-mix(in srgb, var(--ok) 30%, var(--line)); }
 .result-card, .job-card, .card { transition: border-color .18s, background .18s; }
-.w-step > div { flex: 1; min-width: 0; }
