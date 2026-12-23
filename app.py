@@ -1398,46 +1398,115 @@ def _update_manifest_urls():
     return urls
 
 
+def _curl_bytes(url, timeout=15, max_bytes=512 * 1024):
+    """Fetch a small URL with the system curl.exe (schannel) as a fallback when Python SSL fails."""
+    curl = shutil.which("curl")
+    if not curl:
+        cand = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
+        curl = str(cand) if cand.is_file() else ""
+    if not curl:
+        return b""
+    try:
+        p = subprocess.run(
+            [curl, "-fsSL", "--connect-timeout", "5", "--max-time", str(min(timeout, 9)),
+             "-A", f"yt-dlp-desktop/{APP_VERSION}", url],
+            capture_output=True, timeout=min(timeout, 9) + 6, creationflags=CREATE_NO_WINDOW,
+        )
+        if p.returncode == 0 and p.stdout and len(p.stdout) <= max_bytes:
+            return p.stdout
+    except Exception as e:  # noqa: BLE001
+        log("curl fetch failed:", str(e)[:80])
+    return b""
+
+
 def _fetch_update_manifest():
-    """Fetch the newest version manifest from GitHub (raw / jsDelivr / release asset)."""
+    """Fetch the newest version manifest from GitHub (release asset / raw / jsDelivr),
+    trying Python urllib first and the system curl.exe as a fallback."""
     last_err = ""
-    for url in _update_manifest_urls():
-        try:
-            req = urllib.request.Request(url, headers={
-                "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
-                "Cache-Control": "no-cache", "Pragma": "no-cache",
-            })
-            with urllib.request.urlopen(req, timeout=8) as r:
-                raw = r.read(256 * 1024)
-            data = json.loads(raw.decode("utf-8", "replace"))
+    urls = _update_manifest_urls()
+    t0 = time.time()
+    for _pass in range(2):
+        for url in urls:
+            if time.time() - t0 > 25:
+                break
+            raw = b""
+            try:
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
+                    "Cache-Control": "no-cache", "Pragma": "no-cache",
+                })
+                with urllib.request.urlopen(req, timeout=4) as r:
+                    raw = r.read(256 * 1024)
+            except Exception as e:  # noqa: BLE001
+                last_err = str(e)[:110]
+                raw = _curl_bytes(url, timeout=10) or b""
+                if not raw:
+                    continue
+            try:
+                data = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001
+                last_err = "invalid manifest"
+                continue
             if isinstance(data, dict) and data.get("version"):
                 return data, url
             last_err = "invalid manifest"
-        except Exception as e:  # noqa: BLE001
-            last_err = str(e)[:110]
     return None, last_err
 
 
-def _http_download(url, progress=None, timeout=60, max_bytes=160 * 1024 * 1024):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
-        "Cache-Control": "no-cache",
-    })
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        total = int(r.headers.get("Content-Length") or 0)
-        chunks = []
-        got = 0
-        while True:
-            b = r.read(65536)
-            if not b:
-                break
-            got += len(b)
-            if got > max_bytes:
-                raise RuntimeError("更新包超过大小限制")
-            chunks.append(b)
-            if progress:
-                progress(got, total)
-        return b"".join(chunks)
+def _http_download(url, progress=None, timeout=60, max_bytes=160 * 1024 * 1024, curl_timeout=600):
+    """Download the update zip. Uses urllib with progress; falls back to curl.exe if TLS fails."""
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
+            "Cache-Control": "no-cache",
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            total = int(r.headers.get("Content-Length") or 0)
+            chunks = []
+            got = 0
+            while True:
+                b = r.read(65536)
+                if not b:
+                    break
+                got += len(b)
+                if got > max_bytes:
+                    raise RuntimeError("更新包超过大小限制")
+                chunks.append(b)
+                if progress:
+                    progress(got, total)
+            return b"".join(chunks)
+    except Exception as first_err:  # noqa: BLE001
+        log("urllib update download failed, falling back to curl:", str(first_err)[:100])
+    curl = shutil.which("curl")
+    if not curl:
+        cand = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
+        curl = str(cand) if cand.is_file() else ""
+    if not curl:
+        raise RuntimeError("下载更新包失败（网络不可用）")
+    tmp_dir = DATA_DIR / "updates"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp = tmp_dir / "_download.tmp"
+    try:
+        p = subprocess.run(
+            [curl, "-fsSL", "--connect-timeout", "15", "--max-time", str(curl_timeout), "--retry", "2",
+             "-A", f"yt-dlp-desktop/{APP_VERSION}", "-o", str(tmp), url],
+            capture_output=True, timeout=curl_timeout + 20, creationflags=CREATE_NO_WINDOW,
+        )
+        if p.returncode != 0 or not tmp.is_file():
+            raise RuntimeError("curl 下载更新包失败")
+        size = tmp.stat().st_size
+        if size > max_bytes:
+            raise RuntimeError("更新包超过大小限制")
+        if size <= 0:
+            raise RuntimeError("更新包内容为空")
+        if progress:
+            progress(size, size)
+        return tmp.read_bytes()
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class Api:
