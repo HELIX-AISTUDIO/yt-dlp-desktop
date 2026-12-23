@@ -308,17 +308,8 @@ function renderSideStatus() {
   const fv = $('#footVer'); if (fv) fv.textContent = 'v' + (b.app.version || '');
   renderAbout();
 }
-function renderAbout() {
-  const b = state.boot;
-  const rt = (b.runtimes || []).map((r) => `${r.name}（${r.path}）`).join('<br>');
-  $('#aboutList').innerHTML = `
-    <div class="k">yt-dlp</div><div class="v">${esc(b.ytdlp_version || '未找到')}</div>
-    <div class="k">ffmpeg</div><div class="v">${esc(b.ffmpeg_version || '未找到')}</div>
-    <div class="k">JS 运行时</div><div class="v">${rt || '未检测到（YouTube 部分格式可能缺失）'}</div>
-    <div class="k">登录态</div><div class="v">${esc(loginState().title)}</div>
-    <div class="k">程序目录</div><div class="v">${esc(b.root || '')}</div>
-    <div class="k">软件版本</div><div class="v">${esc(b.app.name)} v${esc(b.app.version)}</div>`;
-}
+function renderAbout() { /* backend info hidden from UI */ }
+
 function renderLoginStatus() {
   const ls = loginState();
   const row = $('#loginStatusRow');
@@ -368,8 +359,7 @@ function findPlatform(extractor) {
 function showParseError(res) {
   const box = $('#parseError');
   box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>` +
-    (res.login ? '<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>' : '') + '</div>' +
-    (res.detail ? `<details><summary>查看技术详情</summary><pre>${esc(res.detail)}</pre></details>` : '');
+    (res.login ? '<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>' : '') + '</div>';
   box.classList.remove('hidden');
   const b = $('#btnErrLogin');
   if (b) b.onclick = () => openLoginWizard();
@@ -453,7 +443,7 @@ function videoResultHtml(res) {
       </div>
       <h2 class="result-title" title="${esc(res.title)}">${esc(res.title)}</h2>
       <div class="result-meta">${meta.join('')}</div>
-      ${res.login_hint ? `<div class="login-hint"><span class="p-dot" style="--c:var(--warn)"></span><span>${res.login_platform ? `未登录 ${esc(res.login_platform)}：` : '未启用登录态：'}登录后可解锁 4K / 高码率与会员内容</span><button type="button" class="link-btn" id="btnGotoLogin">一键登录</button></div>` : ''}
+      ${res.login_hint ? `<div class="login-hint"><span class="p-dot" style="--c:var(--warn)"></span><span>${res.login_platform ? `未登录 ${esc(res.login_platform)}` : '未登录'} · 可解锁更高清</span><button type="button" class="link-btn" id="btnGotoLogin">一键登录</button></div>` : ''}
       <div class="opt-row">
         <div class="opt-group">
           <span class="opt-label">下载模式</span>
@@ -472,7 +462,7 @@ function videoResultHtml(res) {
         </div>
         <div class="opt-group ${mode === 'video' ? 'hidden' : ''}" id="audioHintGroup">
           <span class="opt-label">音频格式</span>
-          <div class="audio-hint">${esc(afmt)}${state.settings.embed_thumbnail !== false ? ' · 内嵌封面' : ''}（可在设置中修改）</div>
+          <div class="audio-hint">${esc(afmt)}${state.settings.embed_thumbnail !== false ? ' · 内嵌封面' : ''}</div>
         </div>
         <div class="result-action">
           <button type="button" class="btn primary big" id="btnDownload">${res.is_live ? '录制直播' : '下载'}</button>
@@ -711,7 +701,6 @@ function renderJobs() {
     box.innerHTML = `<div class="empty-state">
       <div class="empty-ic">${ICON.inbox}</div>
       <div class="empty-title">还没有下载任务</div>
-      <div class="empty-sub">粘贴一个视频链接，三步就能保存到本地</div>
       <div class="empty-steps">
         <div class="empty-step"><span class="n">1</span>粘贴链接</div>
         <div class="empty-step"><span class="n">2</span>选择清晰度</div>
@@ -779,8 +768,7 @@ function jobHtml(job) {
   if (st === 'done' || st === 'error' || st === 'canceled') {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="dismiss" data-id="${esc(job.id)}">移除</button>`);
   }
-  const detail = (st === 'error' && job.detail)
-    ? `<details class="job-detail"><summary>查看错误详情</summary><pre>${esc(job.detail)}</pre></details>` : '';
+  const detail = '';
   const barPct = st === 'done' ? 100 : st === 'queued' ? 0 : st === 'error' ? Math.max(pct, 4) : pct;
   return `
   <div class="job-card ${esc(st)}">
@@ -921,31 +909,7 @@ function bindSettings() {
     e.target.checked = state.boot.autostart_enabled;
     toast((r && r.message) || (r && r.ok ? '设置已生效' : '设置开机自启动失败'), r && r.ok ? 'ok' : 'err');
   };
-  $('#btnUpdateYtdlp').onclick = async () => {
-    const btn = $('#btnUpdateYtdlp');
-    const out = $('#updateResult');
-    btn.disabled = true;
-    btn.textContent = '正在检查更新…';
-    out.className = 'hint-inline';
-    out.textContent = '正在连接 PyPI 检查最新版本…';
-    try {
-      const r = await api('update_ytdlp');
-      out.className = 'hint-inline ' + (r.ok ? 'ok' : 'err');
-      out.textContent = (r.ok ? '✓ ' : '✗ ') + (r.message || '');
-      if (r.ok) {
-        state.boot.ytdlp_version = r.version || state.boot.ytdlp_version;
-        state.boot.ytdlp_ok = true;
-        renderAbout();
-        renderLoginStatus();
-        renderUpdateSection();
-      }
-    } catch (e) {
-      out.className = 'hint-inline err';
-      out.textContent = '更新出错：' + e;
-    }
-    btn.disabled = false;
-    btn.textContent = '检查并更新';
-  };
+
 }
 
 /* ============================================================
@@ -1032,7 +996,7 @@ function renderWizard() {
     const targets = loginTargets();
     body.innerHTML = `
       <div class="wz-title">登录平台账号</div>
-      <p class="wz-desc">选一个要登录的平台 → 应用内会弹出该平台的登录窗口 → 扫码或登录后自动完成。不需要安装插件，也不用手动导出 Cookie。</p>
+      <p class="wz-desc">选择要登录的平台</p>
       ${ls.active ? `<div class="wz-note info">当前已启用登录态：<b>${esc(ls.title.replace('已登录 · ', ''))}</b>。重新登录一次可以刷新登录状态。</div>` : ''}
       <div class="wz-grid">${targets.map((it) => `<button type="button" class="wz-plat ${isLoggedInPlatform(it.name) ? 'on' : ''}" data-plat="${esc(it.name)}"><span class="wz-plat-logo">${logoImg(it)}</span><span class="wz-plat-name">${esc(it.name)}</span>${isLoggedInPlatform(it.name) ? '<span class="wz-on" title="已登录"></span>' : ''}</button>`).join('')}</div>`;
     foot.innerHTML = wizFootDefault();
@@ -1046,7 +1010,7 @@ function renderWizard() {
     const name = p ? p.name : '平台';
     body.innerHTML = `
       <div class="wz-title">在登录窗口中登录 ${esc(name)}</div>
-      <p class="wz-desc">已经为你打开 ${esc(name)} 的登录窗口（在应用内）。直接扫码或输入账号登录，登录成功后程序会自动识别并保存登录态，不需要其他操作。</p>
+      <p class="wz-desc">在弹出的窗口中扫码或登录，自动完成</p>
       <div class="wz-wait">
         <span class="spinner"></span>
         <div class="wz-wait-txt">
@@ -1055,8 +1019,8 @@ function renderWizard() {
         </div>
       </div>
       <div class="wz-steps">
-        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的登录窗口里扫码或输入账号</div><div class="d">登录窗口由应用内置浏览器打开，与系统浏览器互不影响，不用关闭任何浏览器。</div></div></div>
-        <div class="wz-step-item"><span class="n">2</span><div><div class="t">看到登录成功页面后什么都不用做</div><div class="d">程序检测到登录 Cookie 后会自动保存登录态，本窗口自动跳到「完成」。</div></div></div>
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的登录窗口里扫码或输入账号</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">完成登录后自动保存</div></div></div>
       </div>
       ${WIZ.notice ? `<div class="wz-note">${esc(WIZ.notice)}</div>` : ''}
       <div class="wz-actions">
@@ -1080,7 +1044,7 @@ function renderWizard() {
   if (step === 'embedded_closed') {
     body.innerHTML = `
       <div class="wz-title">还没有检测到登录</div>
-      <p class="wz-desc">${esc(WIZ.notice || '登录窗口已关闭，但还没有检测到登录状态。')}</p>
+      <p class="wz-desc">${esc(WIZ.notice || '登录窗口已关闭')}</p>
       <div class="wz-actions">
         <button type="button" class="btn primary big" id="wzReopen">重新打开登录窗口</button>
         <button type="button" class="btn ghost" id="wzBack">换一个平台</button>
@@ -1095,10 +1059,10 @@ function renderWizard() {
     const name = p ? p.name : '平台';
     body.innerHTML = `
       <div class="wz-title">在浏览器中登录 ${esc(name)}</div>
-      <p class="wz-desc">登录页已经为你打开（在系统默认浏览器里）。完成登录后回到这里，点下面的按钮即可。</p>
+      <p class="wz-desc">在浏览器中登录后回到这里</p>
       <div class="wz-steps">
-        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的页面完成登录</div><div class="d">扫码或用账号密码都可以，看到自己的头像或会员标识就是登录成功了。</div></div></div>
-        <div class="wz-step-item"><span class="n">2</span><div><div class="t">回到这里，点「我已登录，读取登录态」</div><div class="d">程序会自动尝试 Edge、Chrome、Firefox 等浏览器，成功后把登录态保存在本机，之后下载不用再开浏览器。</div></div></div>
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的页面完成登录</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">回到这里，点「我已登录，读取登录态」</div></div></div>
       </div>
       ${WIZ.notice ? `<div class="wz-note">${esc(WIZ.notice)}</div>` : ''}
       <div class="wz-actions">
@@ -1118,7 +1082,7 @@ function renderWizard() {
       <div class="wz-reading">
         <span class="spinner lg"></span>
         <div class="wz-title">正在读取登录态…</div>
-        <p class="wz-desc">正在自动尝试已安装的浏览器（Edge / Chrome / Firefox 等），通常只需要几秒钟。</p>
+        <p class="wz-desc">正在读取登录态…</p>
       </div>`;
     return;
   }
@@ -1129,8 +1093,8 @@ function renderWizard() {
       <div class="wz-title">还差一步：先关闭 ${esc(names)}</div>
       <p class="wz-desc">${esc(names)} 正在运行，浏览器会锁住 Cookie 文件，所以暂时读不到。关掉它再点一次就好。</p>
       <div class="wz-steps">
-        <div class="wz-step-item"><span class="n">1</span><div><div class="t">关闭 ${esc(names)} 的所有窗口</div><div class="d">点右上角 × 关闭全部窗口即可。不用担心，重新打开后登录仍然有效。</div></div></div>
-        <div class="wz-step-item"><span class="n">2</span><div><div class="t">回到这里点「我已关闭，重新检测」</div><div class="d">检测通过后会自动保存登录态，之后哪怕浏览器开着也不影响下载。</div></div></div>
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">关闭 ${esc(names)} 的所有窗口</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">回到这里点「我已关闭，重新检测」</div></div></div>
       </div>
       <div class="wz-actions">
         <button type="button" class="btn primary big" id="wzRead">我已关闭，重新检测</button>
@@ -1145,11 +1109,11 @@ function renderWizard() {
   if (step === 'manual') {
     body.innerHTML = `
       <div class="wz-title">用 cookies.txt 文件登录</div>
-      <p class="wz-desc">如果浏览器关不掉，或者自动读取失败，用这个方式也一样简单。</p>
+      <p class="wz-desc">使用 cookies.txt 文件登录</p>
       <div class="wz-steps">
-        <div class="wz-step-item"><span class="n">1</span><div><div class="t">给浏览器装一个导出扩展</div><div class="d"><button type="button" class="link-btn" id="wzExtStore">打开扩展商店搜索页</button>，安装「Get cookies.txt LOCALLY」（Edge / Chrome 通用）。</div></div></div>
-        <div class="wz-step-item"><span class="n">2</span><div><div class="t">打开并登录目标平台，点扩展的 Export 导出</div><div class="d">会下载得到一个 cookies.txt 文件（通常在「下载」文件夹里）。</div></div></div>
-        <div class="wz-step-item"><span class="n">3</span><div><div class="t">选择刚导出的 cookies.txt</div><div class="d">选定后立刻生效，浏览器开着也不影响下载。</div></div></div>
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">安装「Get cookies.txt LOCALLY」扩展</div><div class="d"><button type="button" class="link-btn" id="wzExtStore">打开扩展商店</button></div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">登录后点扩展的 Export 导出 cookies.txt</div></div></div>
+        <div class="wz-step-item"><span class="n">3</span><div><div class="t">选择刚导出的 cookies.txt</div></div></div>
       </div>
       ${WIZ.notice ? `<div class="wz-note">${esc(WIZ.notice)}</div>` : ''}
       <div class="wz-actions">
@@ -1170,7 +1134,7 @@ function renderWizard() {
       <div class="wz-success">
         <div class="ok-badge">${ICON.check}</div>
         <div class="wz-title">登录成功</div>
-        <p class="wz-desc">${esc(r.message || '登录态已生效，现在可以下载更高清的内容了。')}</p>
+        <p class="wz-desc">${esc(r.message || '登录成功')}</p>
         ${src ? `<div class="wz-src"><span class="p-dot" style="--c:var(--ok)"></span>${esc(src)}${esc(cookieTxt)}</div>` : ''}
         <div class="wz-hint">登录态只保存在本机；退出浏览器或重启软件后依然有效，随时可以在「设置」里退出登录。</div>
         <div class="wz-actions" style="justify-content:center;margin-top:6px"><button type="button" class="btn primary" id="wzDone">完成</button></div>
@@ -1433,13 +1397,10 @@ function bindKeys() {
    ============================================================ */
 function setFilter(q, source) {
   state.platformFilter = q;
-  state.extFilter = q;
-  state.extLimit = 240;
   const ss = $('#sideSearch'), ps = $('#platSearch');
   if (ss && source !== 'side') ss.value = q;
   if (ps && source !== 'plat') ps.value = q;
   renderPlatforms();
-  renderExtractors();
 }
 
 function platCardHtml(it) {
@@ -1456,7 +1417,7 @@ function platCardHtml(it) {
       <div class="plat-top"><span class="plat-name">${esc(it.name)}</span>${tag}</div>
       <div class="plat-domain">${esc(it.domain)}</div>
       <div class="plat-note">${esc(it.note || '公开内容可直接解析下载')}</div>
-      <div class="plat-foot"><span>适配 ${it.adapters} 个提取器</span><span class="plat-links">${actions.join('')}</span></div>
+      <div class="plat-foot"><span class="plat-links">${actions.join('')}</span></div>
     </div>
   </div>`;
 }
@@ -1466,10 +1427,8 @@ function renderPlatforms() {
   const ex = state.boot.extractors;
   const all = groups.flatMap((g) => g.items);
   $('#platStats').innerHTML = `
-    <div class="stat clickable" data-goto="groups" title="查看平台列表"><div class="num" data-num="${Number(ex.working)}">${Number(ex.working).toLocaleString()}</div><div class="lbl">可用提取器（站点适配）</div></div>
-    <div class="stat clickable" data-goto="groups" title="查看平台列表"><div class="num" data-num="${all.length}">${all.length}</div><div class="lbl">精选平台目录</div></div>
-    <div class="stat clickable" data-goto="extractors" title="查看全部提取器"><div class="num" data-num="${Number(ex.total)}">${Number(ex.total).toLocaleString()}</div><div class="lbl">提取器总数</div></div>
-    <div class="stat clickable" data-goto="extractors" title="查看全部提取器"><div class="num warn" data-num="${ex.broken}">${ex.broken}</div><div class="lbl">上游标注已失效</div></div>`;
+    <div class="stat clickable" data-goto="groups" title="查看平台"><div class="num" data-num="${all.length}">${all.length}</div><div class="lbl">精选平台</div></div>
+    <div class="stat"><div class="num" data-num="${Number(ex.working)}">${Number(ex.working).toLocaleString()}</div><div class="lbl">支持站点</div></div>`;
   const q = state.platformFilter.trim().toLowerCase();
   const match = (it) => !q || [it.name, it.domain, it.note, it.short, ...(it.match || [])].join(' ').toLowerCase().includes(q);
   const html = [];
@@ -1479,7 +1438,7 @@ function renderPlatforms() {
     html.push(`<div class="group-title">${esc(g.name)}<span class="group-count">${items.length} 个${q ? '匹配' : ''}</span></div>`);
     html.push(`<div class="plat-grid">${items.map(platCardHtml).join('')}</div>`);
   });
-  $('#platformGroups').innerHTML = html.join('') || `<div class="card"><div class="empty-state">没有找到匹配「${esc(state.platformFilter)}」的平台<br>试试搜索 bilibili、youtube、抖音，或查看下方完整提取器列表</div></div>`;
+  $('#platformGroups').innerHTML = html.join('') || `<div class="card"><div class="empty-state">没有找到匹配「${esc(state.platformFilter)}」的平台</div></div>`;
   $$('#platformGroups [data-open-url]').forEach((b) => {
     b.onclick = () => { if (b.dataset.openUrl) api('open_url', b.dataset.openUrl); };
   });
@@ -1488,13 +1447,14 @@ function renderPlatforms() {
   });
   $$('#platStats .stat.clickable').forEach((el) => {
     el.onclick = () => {
-      const target = el.dataset.goto === 'extractors' ? document.querySelector('#extCard') : document.querySelector('#platformGroups');
+      const target = document.querySelector('#platformGroups');
       if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
   });
 }
 
 function renderExtractors() {
+  if (!document.querySelector('#extGrid')) return;
   const ex = state.boot.extractors;
   const items = ex.items || [];
   $('#extTitle').textContent = `全部提取器（${Number(ex.working).toLocaleString()} 个可用 / 共 ${Number(ex.total).toLocaleString()} 个）`;
@@ -1528,13 +1488,6 @@ function bindPlatforms() {
     clearTimeout(pTimer);
     pTimer = setTimeout(() => setFilter(q, 'plat'), 90);
   });
-  $('#extSearch').addEventListener('input', (e) => {
-    state.extFilter = e.target.value;
-    state.extLimit = 240;
-    renderExtractors();
-  });
-  $('#extShowBroken').onchange = (e) => { state.extShowBroken = e.target.checked; renderExtractors(); };
-  $('#btnExtMore').onclick = () => { state.extLimit += 240; renderExtractors(); };
 }
 
 /* ============================================================
@@ -1728,10 +1681,6 @@ function renderBatch() {
       <div class="opt-group">
         <span class="opt-label">批量清晰度</span>
         <select class="input" id="batchQuality">${qopts}</select>
-      </div>
-      <div class="opt-group">
-        <span class="opt-label">&nbsp;</span>
-        <div class="audio-hint">解析成功的条目会按此清晰度一起加入下载队列</div>
       </div>
       <div class="result-action">
         <button type="button" class="btn primary big" id="btnBatchDownload" ${selCount && !b.busy ? '' : 'disabled'}>下载所选 (${selCount})</button>
@@ -1948,7 +1897,7 @@ function renderUpdateSection() {
     else if (info && info.ok && info.has_update) status.textContent = `发现新版本 v${info.latest}`;
     else if (info && info.ok) status.textContent = `已是最新 v${cur}`;
     else if (info && !info.ok) status.textContent = '检查更新失败，稍后重试';
-    else status.textContent = '自动检查 GitHub 更新';
+    else status.textContent = '自动检查更新';
   }
   if (btnCheck) {
     btnCheck.disabled = state.updateChecking || updatePhaseActive();
@@ -2335,7 +2284,7 @@ function sparkHtml(arr) {
 
 let welcomeOpen = false;
 let welcomeStep = 0;
-const WELCOME_TOTAL = 4;
+const WELCOME_TOTAL = 3;
 function renderWelcomeStep() {
   const steps = $$('#welcomeSteps .guide-step');
   steps.forEach((el, i) => el.classList.toggle('current', i === welcomeStep));
