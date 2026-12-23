@@ -14,9 +14,9 @@
     "交付：固定并校验构建资产 SHA-256、发布包排除 downloads 等运行产物、CI 固定依赖并强制包含使用说明与桌面快捷方式脚本；根目录仅保留桌面版、cli 与源码/说明"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.5/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 21062095,
+  "sha256": "a46af7b214f08aaab64bf98476db8601d880d4033446ed37c1cfcd58a26197db",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.5/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop",
-  "full_size": 0
+  "full_size": 165330633
 }
