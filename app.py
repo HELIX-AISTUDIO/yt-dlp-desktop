@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
 
@@ -770,17 +770,19 @@ class DownloadManager:
 
     def add_job(self, spec):
         jid = uuid.uuid4().hex[:10]
-        audio = spec.get("mode") == "audio"
+        mode = spec.get("mode") if spec.get("mode") in ("video", "audio", "subs", "thumb") else "video"
+        default_label = {"audio": "音频", "subs": "仅字幕", "thumb": "仅封面"}.get(mode, "最佳画质")
         job = {
             "id": jid,
             "url": spec.get("url", ""),
             "title": spec.get("title") or "未命名视频",
             "uploader": spec.get("uploader") or "",
             "thumbnail": spec.get("thumbnail") or "",
-            "mode": "audio" if audio else "video",
+            "mode": mode,
             "selector": spec.get("selector") or "bv*+ba/b",
-            "quality_label": spec.get("quality_label") or ("音频" if audio else "最佳画质"),
+            "quality_label": spec.get("quality_label") or default_label,
             "subtitles": bool(spec.get("subtitles")),
+            "sections": str(spec.get("sections") or "").strip()[:40],
             "extractor": spec.get("extractor") or "",
             "status": "queued",
             "stage": "",
@@ -811,7 +813,7 @@ class DownloadManager:
             if not j:
                 return None
             spec = {k: j.get(k) for k in ("url", "title", "uploader", "thumbnail", "mode",
-                                          "selector", "quality_label", "subtitles", "extractor")}
+                                          "selector", "quality_label", "subtitles", "sections", "extractor")}
         return self.add_job(spec)
 
     def cancel_job(self, jid):
@@ -2026,7 +2028,15 @@ class Api:
         if rl:
             args += ["--limit-rate", rl]
         args += self.net_args(s)
-        if job["mode"] == "audio":
+        mode = job.get("mode") or "video"
+        langs = str(s.get("sub_langs") or "zh.*,en.*").strip() or "zh.*,en.*"
+        sections = str(job.get("sections") or "").strip()
+        sec_ok = bool(sections and re.match(r"^\d{1,2}(:\d{2}){1,2}\s*-\s*\d{1,2}(:\d{2}){1,2}$", sections))
+        if mode == "subs":
+            args += ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
+        elif mode == "thumb":
+            args += ["--skip-download", "--write-thumbnail", "--convert-thumbnails", "jpg"]
+        elif mode == "audio":
             afmt = s.get("audio_format", "mp3")
             if afmt == "m4a":
                 args += ["-f", "ba[ext=m4a]/ba/b", "-x", "--audio-format", "m4a"]
@@ -2034,10 +2044,13 @@ class Api:
                 args += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
             if s.get("embed_thumbnail", True):
                 args += ["--embed-thumbnail"]
+            if sec_ok:
+                args += ["--download-sections", "*" + re.sub(r"\s+", "", sections), "--force-keyframes-at-cuts"]
         else:
             args += ["-f", job.get("selector") or "bv*+ba/b", "--merge-output-format", "mp4"]
+            if sec_ok:
+                args += ["--download-sections", "*" + re.sub(r"\s+", "", sections), "--force-keyframes-at-cuts"]
             if job.get("subtitles") or s.get("subtitles"):
-                langs = str(s.get("sub_langs") or "zh.*,en.*").strip() or "zh.*,en.*"
                 args += ["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
                 if s.get("embed_subs"):
                     args += ["--embed-subs"]
