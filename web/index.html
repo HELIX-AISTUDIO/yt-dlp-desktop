@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file: 'unsafe-inline'; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: https: data:; connect-src 'self' file:; object-src 'none'; base-uri 'none'">
 <title>yt-dlp</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -138,7 +139,7 @@
           <div class="skel-line w25"></div>
           <div class="skel-line w70"></div>
           <div class="skel-line w45"></div>
-          <div class="skel-tip"><span class="spinner sm"></span>正在解析链接，请稍候…</div>
+          <div class="skel-tip"><span class="spinner sm"></span><span>正在解析链接，请稍候…</span><span class="grow"></span><button type="button" class="btn ghost sm" id="btnCancelParse">取消解析</button></div>
         </div>
       </div>
 
@@ -161,6 +162,7 @@
           <button type="button" class="btn ghost sm" data-bulk="resume_all">继续</button>
           <button type="button" class="btn ghost sm" data-bulk="retry_failed">重试失败</button>
           <button type="button" class="btn ghost sm" data-bulk="clear_failed">清除失败</button>
+          <button type="button" class="btn ghost sm" data-bulk="clear_canceled">清除已取消</button>
           <button type="button" class="btn ghost sm" data-bulk="clear_finished">清除完成</button>
         </div>
       </div>
@@ -222,8 +224,10 @@
             <button class="btn primary" id="btnOpenLogin">登录平台账号</button>
             <button class="btn ghost danger hidden" id="btnLogout">清除登录数据</button>
             <button class="btn ghost" id="btnCheckHealth">检查登录态</button>
+            <button class="btn ghost" id="btnTestCookies">测试 Cookie 文件</button>
             <span class="hint-inline" id="loginHealth"></span>
           </div>
+          <div class="hint-inline" style="margin-top:8px;line-height:1.6">“已保存”只表示识别到 Cookie 文件；只有在线校验通过的 B 站账号会显示“已验证”。应用内登录仅在登录窗口打开期间使用本机调试接口读取所选平台 Cookie，登录结束即关闭。</div>
           <div id="loginProfiles" class="login-profiles"></div>
         </div>
 
@@ -270,10 +274,10 @@
             <label class="field"><span>字幕语言</span>
               <input id="setSubLangs" class="input" placeholder="zh.*,en.*" spellcheck="false" autocomplete="off">
             </label>
-            <label class="field wide"><span>文件名模板</span>
+            <label class="field wide"><span>文件名模板（仅文件名，不含路径/..，需含 %( 占位符）</span>
               <input id="setFilename" class="input" placeholder="%(uploader).40B - %(title).150B.%(ext)s" spellcheck="false" autocomplete="off">
             </label>
-            <label class="field wide"><span>代理（http / socks5 可选）</span>
+            <label class="field wide"><span>代理（http / socks5 可选，代理密码仅保存在本机且不会随设置导出）</span>
               <div class="input-row">
                 <input id="setProxy" class="input" placeholder="http://127.0.0.1:7890" spellcheck="false" autocomplete="off">
                 <button type="button" class="btn ghost sm" id="btnTestProxy">测试</button>
@@ -281,9 +285,10 @@
               </div>
             </label>
             <label class="check"><input type="checkbox" id="setSubtitles"><span>下载字幕</span></label>
-            <label class="check"><input type="checkbox" id="setEmbedSubs"><span>字幕内嵌</span></label>
+            <label class="check"><input type="checkbox" id="setEmbedSubs"><span>字幕内嵌（需同时下载字幕）</span></label>
             <label class="check"><input type="checkbox" id="setEmbedThumb"><span>音频内嵌封面</span></label>
             <label class="check"><input type="checkbox" id="setAutoRetry"><span>失败自动重试 2 次</span></label>
+            <label class="check"><input type="checkbox" id="setClipboardWatch"><span>前台自动识别剪贴板视频链接</span></label>
           </div>
         </div>
 
@@ -298,6 +303,9 @@
             <button class="btn ghost sm" id="btnClipReset">恢复剪贴板提醒</button>
             <button class="btn ghost sm" id="btnExportSettings">导出设置</button>
             <button class="btn ghost sm" id="btnImportSettings">导入设置</button>
+            <button class="btn ghost sm" id="btnExportDiagnostics">导出诊断包</button>
+            <button class="btn ghost sm" id="btnPinTaskbar">固定到任务栏</button>
+            <button class="btn ghost sm" id="btnUpdateCore">更新 yt-dlp 核心</button>
             <button class="btn ghost sm danger" id="btnResetSettings">恢复默认</button>
           </div>
         </div>
@@ -307,10 +315,11 @@
           <div class="upd-block">
             <div class="upd-row">
               <div class="upd-info">
-                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.3.4</span></div>
+                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.3.5</span></div>
                 <div class="upd-sub" id="appUpdateStatus">自动检查更新</div>
               </div>
               <div class="upd-actions">
+                <button class="btn ghost sm hidden" id="btnClearSkip">恢复自动提醒</button>
                 <button class="btn ghost sm" id="btnCheckUpdate">检查更新</button>
                 <button class="btn primary sm hidden" id="btnDoUpdate">立即更新</button>
               </div>
@@ -373,10 +382,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </div>
-    <div class="clip-sub" id="closeSub">最小化到托盘后会在后台继续下载。</div>
+    <div class="clip-sub" id="closeSub">最小化到托盘后会在后台继续下载；暂停并退出会保留临时文件，下次打开后可点击继续续传。</div>
     <div class="clip-actions">
       <button type="button" class="btn ghost" id="btnCloseCancel">取消</button>
-      <button type="button" class="btn ghost" id="btnCloseQuit">退出并取消</button>
+      <button type="button" class="btn ghost" id="btnCloseQuit">暂停并退出</button>
       <button type="button" class="btn primary" id="btnCloseTray">最小化到托盘</button>
     </div>
   </div>

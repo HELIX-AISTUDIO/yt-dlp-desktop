@@ -1,0 +1,329 @@
+# -*- coding: utf-8 -*-
+import io
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+import app
+
+
+def _manifest(**over):
+    data = {
+        "version": "9.9.0",
+        "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v9.9.0/yt-dlp-desktop-update.zip",
+        "sha256": "a" * 64,
+        "update_size": 1234,
+    }
+    data.update(over)
+    return data
+
+
+def _zip_bytes(version_txt="9.9.0", with_internal=True, with_exe=True):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        if with_exe:
+            z.writestr("yt-dlp.exe", b"MZ")
+        if with_internal:
+            z.writestr("_internal/web/index.html", b"<html></html>")
+        if version_txt is not None:
+            z.writestr("version.txt", version_txt)
+    return buf.getvalue()
+
+
+def test_project_manifest_passes_validation():
+    info = json.loads((Path(app.__file__).resolve().parent / "version.json").read_text(encoding="utf-8"))
+    # Source tree may carry an explicit unpublished placeholder (sha256 == ""); release.py fills it in CI.
+    if info.get("sha256"):
+        assert app._validate_manifest_fields(info) == ""
+    else:
+        assert app._valid_version(info.get("version"))
+        assert info.get("update_size") == 0
+
+
+@pytest.mark.parametrize("over,needle", [
+    ({"sha256": ""}, "sha256"),
+    ({"sha256": "xyz"}, "sha256"),
+    ({"version": "../../../outside9.9"}, "版本"),
+    ({"update_url": "http://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v9.9.0/x.zip"}, "地址"),
+    ({"update_url": "https://evil.example/update.zip"}, "地址"),
+    ({"update_size": 0}, "大小"),
+])
+def test_manifest_validation_rejects(over, needle):
+    assert needle in app._validate_manifest_fields(_manifest(**over))
+
+
+def test_version_traversal_is_rejected_before_path_use():
+    assert app._ver_key("../../../outside9.9") == (9, 9, 0)  # why regex validation is required
+    assert app._valid_version("../../../outside9.9") is False
+    assert app._valid_version("9.9.0") is True
+    assert app._valid_version("2026.12.23") is True
+
+
+def test_safe_extract_zip_rejects_traversal_and_limits(tmp_path):
+    bad = tmp_path / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as z:
+        z.writestr("../evil.txt", b"x")
+    with pytest.raises(RuntimeError):
+        app._safe_extract_zip(bad, tmp_path / "out1")
+
+    bad2 = tmp_path / "bad2.zip"
+    with zipfile.ZipFile(bad2, "w") as z:
+        z.writestr("dir\\..\\evil.txt", b"x")
+    with pytest.raises(RuntimeError):
+        app._safe_extract_zip(bad2, tmp_path / "out2")
+
+    big = tmp_path / "big.zip"
+    with zipfile.ZipFile(big, "w") as z:
+        z.writestr("a.bin", b"x" * 100)
+    with pytest.raises(RuntimeError):
+        app._safe_extract_zip(big, tmp_path / "out3", max_total=10)
+
+    ok = tmp_path / "ok.zip"
+    with zipfile.ZipFile(ok, "w") as z:
+        z.writestr("yt-dlp.exe", b"exe")
+        z.writestr("_internal/web/index.html", b"web")
+    app._safe_extract_zip(ok, tmp_path / "out4")
+    assert (tmp_path / "out4" / "yt-dlp.exe").is_file()
+    assert (tmp_path / "out4" / "_internal" / "web" / "index.html").is_file()
+
+
+def _worker_api(dummy_api):
+    dummy_api._set_update = app.Api._set_update.__get__(dummy_api, app.Api)
+    return dummy_api
+
+
+def test_worker_rejects_missing_sha_without_download(dummy_api, monkeypatch):
+    api = _worker_api(dummy_api)
+    monkeypatch.setattr(app, "_fetch_update_manifest", lambda: (_manifest(sha256=""), "test"))
+    monkeypatch.setattr(app, "_http_download", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not download")))
+    app.Api._update_worker(api)
+    assert api._update_state["phase"] == "error"
+
+
+def test_worker_rejects_traversal_version_without_download(dummy_api, monkeypatch):
+    api = _worker_api(dummy_api)
+    monkeypatch.setattr(app, "_fetch_update_manifest", lambda: (_manifest(version="../../../outside9.9"), "test"))
+    monkeypatch.setattr(app, "_http_download", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not download")))
+    app.Api._update_worker(api)
+    assert api._update_state["phase"] == "error"
+
+
+def test_worker_downloads_verifies_sha_and_requires_version_file(dummy_api, monkeypatch):
+    api = _worker_api(dummy_api)
+    data = _zip_bytes("9.9.0")
+    import hashlib
+    sha = hashlib.sha256(data).hexdigest()
+    man = _manifest(update_size=len(data), sha256=sha)
+    monkeypatch.setattr(app, "_fetch_update_manifest", lambda: (man, "test"))
+    monkeypatch.setattr(app, "_http_download", lambda url, progress=None, timeout=480, expected_size=0: data)
+    app.Api._update_worker(api)
+    assert api._update_state["phase"] == "ready", api._update_state
+    stage = Path(api._update_state["stage"])
+    assert stage.parent == (app.DATA_DIR / "updates").resolve()
+    assert (stage / "version.txt").read_text(encoding="utf-8") == "9.9.0"
+
+    # missing version.txt must fail
+    api._update_state = {"phase": "idle"}
+    data2 = _zip_bytes(None)
+    man2 = _manifest(update_size=len(data2), sha256=hashlib.sha256(data2).hexdigest(), version="9.9.1")
+    monkeypatch.setattr(app, "_fetch_update_manifest", lambda: (man2, "test"))
+    monkeypatch.setattr(app, "_http_download", lambda url, progress=None, timeout=480, expected_size=0: data2)
+    app.Api._update_worker(api)
+    assert api._update_state["phase"] == "error"
+
+    # sha mismatch must fail before extraction
+    api._update_state = {"phase": "idle"}
+    man3 = _manifest(update_size=len(data), sha256="b" * 64, version="9.9.2")
+    monkeypatch.setattr(app, "_fetch_update_manifest", lambda: (man3, "test"))
+    monkeypatch.setattr(app, "_http_download", lambda url, progress=None, timeout=480, expected_size=0: data)
+    app.Api._update_worker(api)
+    assert api._update_state["phase"] == "error"
+    assert "sha256" in api._update_state["message"]
+
+
+def test_worker_uses_cached_manifest_without_refetch(dummy_api, monkeypatch):
+    api = _worker_api(dummy_api)
+    data = _zip_bytes("9.9.0")
+    import hashlib
+    man = _manifest(update_size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(app, "_fetch_update_manifest", lambda: (_ for _ in ()).throw(AssertionError("must use cached manifest")))
+    monkeypatch.setattr(app, "_http_download", lambda url, progress=None, timeout=480, expected_size=0: data)
+    app.Api._update_worker(api, dict(man))
+    assert api._update_state["phase"] == "ready", api._update_state
+
+
+def test_apply_update_is_single_flight_and_validates_stage(dummy_api, monkeypatch, tmp_path):
+    api = _worker_api(dummy_api)
+    monkeypatch.setattr(app, "_app_exe", lambda: str(tmp_path / "app" / "yt-dlp.exe"))
+    api._update_state = {"phase": "applying", "stage": str(tmp_path)}
+    assert app.Api.apply_update(api)["ok"] is False
+
+    api._update_state = {"phase": "ready", "stage": str(tmp_path / "outside")}
+    res = app.Api.apply_update(api)
+    assert res["ok"] is False
+    assert "越界" in res["message"] or "不完整" in res["message"]
+
+    stage = tmp_path / "updates" / "stage-9.9.0"
+    (stage / "_internal").mkdir(parents=True)
+    (stage / "yt-dlp.exe").write_bytes(b"x")
+    called = []
+    monkeypatch.setattr(app.subprocess, "Popen", lambda *a, **k: called.append(a) or object())
+
+    class _NoThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(app.threading, "Thread", _NoThread)
+    api._update_state = {"phase": "ready", "stage": str(stage), "version": "9.9.0"}
+    # If _app_exe doesn't exist the update still stages; script write requires app dir? it only uses path.
+    res = app.Api.apply_update(api)
+    assert res["ok"] is True
+    assert api._update_state["phase"] == "applying"
+    assert len(called) == 1
+
+
+def test_release_skips_runtime_artifacts(tmp_path):
+    root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(root / "tools"))
+    import release
+    app_dir = tmp_path / "app"
+    (app_dir / "_internal" / "web").mkdir(parents=True)
+    (app_dir / "_internal" / "bin").mkdir(parents=True)
+    (app_dir / "_internal" / "web" / "index.html").write_text("ok", encoding="utf-8")
+    (app_dir / "_internal" / "bin" / "ffmpeg.exe").write_bytes(b"bin")
+    (app_dir / "yt-dlp.exe").write_bytes(b"exe")
+    (app_dir / "downloads").mkdir()
+    (app_dir / "downloads" / "private.mp4").write_bytes(b"secret")
+    (app_dir / "app.log").write_text("log", encoding="utf-8")
+    out = tmp_path / "upd.zip"
+    release.make_update_zip(app_dir, out, "9.9.0")
+    with zipfile.ZipFile(out) as z:
+        names = set(z.namelist())
+    assert "yt-dlp.exe" in names and "version.txt" in names
+    assert "_internal/web/index.html" in names
+    assert "_internal/bin/ffmpeg.exe" not in names
+    assert not any("downloads" in n or n.endswith("app.log") for n in names)
+    assert release._skip_rel("downloads/private.mp4") is True
+    assert release._skip_rel("_internal/web/index.html") is False
+
+
+def test_build_assets_lock_validation(tmp_path):
+    root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(root / "tools"))
+    import prepare_build_assets as pba
+    bad = tmp_path / "bad-lock.json"
+    bad.write_text(json.dumps({
+        "yt-dlp.exe": {"url": "https://github.com/x/releases/latest/download/yt-dlp.exe", "sha256": "<set>"},
+        "deno.zip": {"url": "http://example.test/deno.zip", "sha256": "a" * 63},
+        "ffmpeg.zip": {"url": "https://example.test/ffmpeg.zip", "sha256": "b" * 64},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError):
+        pba.load_lock(bad)
+    # The committed lock must now be complete and pinned.
+    repo_lock = pba.load_lock(root / "tools" / "build_assets.lock.json")
+    assert all("latest" not in repo_lock[n]["url"].lower() for n in pba.REQUIRED)
+    good = {}
+    for name in pba.REQUIRED:
+        good[name] = {"url": f"https://example.test/{name}", "sha256": "c" * 64}
+    lock = tmp_path / "lock.json"
+    lock.write_text(json.dumps(good), encoding="utf-8")
+    assert pba.load_lock(lock)["yt-dlp.exe"]["url"].endswith("yt-dlp.exe")
+    good["deno.zip"]["url"] = "https://github.com/denoland/deno/releases/latest/download/deno.zip"
+    lock.write_text(json.dumps(good), encoding="utf-8")
+    with pytest.raises(ValueError):
+        pba.load_lock(lock)
+
+
+def test_curl_exe_prefers_system32(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    sys32 = tmp_path / "System32"
+    sys32.mkdir()
+    curl = sys32 / "curl.exe"
+    curl.write_bytes(b"x")
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert app._curl_exe().lower() == str(curl).lower()
+
+
+def test_build_download_cmd_hardening(dummy_api, tmp_path, monkeypatch):
+    api = dummy_api
+    api._settings["output_dir"] = str(tmp_path / "out")
+    api._settings["filename_template"] = "../evil-%(title)s.%(ext)s"
+    monkeypatch.setattr(app, "YTDLP", Path("yt-dlp.exe"))
+    monkeypatch.setattr(app, "FFMPEG_DIR", tmp_path)
+    cmd = app.Api.build_download_cmd(api, {
+        "url": "https://example.test/v", "mode": "video", "selector": "x;evil", "sections": "00:99-00:01",
+        "title": "t",
+    })
+    assert "--" in cmd and cmd[-1] == "https://example.test/v"
+    assert "--no-overwrites" in cmd
+    assert cmd[cmd.index("-o") + 1] == app.DEFAULT_SETTINGS["filename_template"]
+    assert cmd[cmd.index("-f") + 1] == "bv*+ba/b"
+    assert "--download-sections" not in cmd
+
+    cmd2 = app.Api.build_download_cmd(api, {"url": "https://example.test/v", "sections": "00:30-02:10"})
+    assert "--download-sections" in cmd2 and cmd2[cmd2.index("--download-sections") + 1] == "*00:30-02:10"
+
+
+def test_parse_sections_strict():
+    assert app._parse_sections_strict("") == ""
+    assert app._parse_sections_strict("00:30-02:10") == "00:30-02:10"
+    assert app._parse_sections_strict("01:00:00-01:02:03") == "01:00:00-01:02:03"
+    assert app._parse_sections_strict("00:99-00:10") is None
+    assert app._parse_sections_strict("02:00-01:00") is None
+    assert app._parse_sections_strict("bad") is None
+
+
+def test_update_ytdlp_refuses_without_official_sums(dummy_api, api_env, monkeypatch):
+    target = api_env / "_internal" / "bin" / "yt-dlp.exe"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old")
+    monkeypatch.setattr(app, "YTDLP", target)
+    dummy_api._ytdlp_version = "2025.01.01"
+    monkeypatch.setattr(app, "_latest_ytdlp_version", lambda: ("2026.01.01", None))
+    monkeypatch.setattr(app, "_curl_bytes", lambda *a, **k: b"")
+    monkeypatch.setattr(app, "_urllib_bytes", lambda *a, **k: b"")
+    monkeypatch.setattr(app, "_download_file", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not download")))
+    res = dummy_api.update_ytdlp()
+    assert res["ok"] is False
+    assert "SHA2-256SUMS" in res["message"]
+    assert target.read_bytes() == b"old"
+
+
+def test_update_ytdlp_verifies_hash_and_never_runs_unverified(dummy_api, api_env, monkeypatch):
+    target = api_env / "_internal" / "bin" / "yt-dlp.exe"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old")
+    monkeypatch.setattr(app, "YTDLP", target)
+    dummy_api._ytdlp_version = "2025.01.01"
+    monkeypatch.setattr(app, "_latest_ytdlp_version", lambda: ("2026.01.01", None))
+    good_sum = "a" * 64
+    sums = f"{good_sum}  yt-dlp.exe\n".encode("utf-8")
+    monkeypatch.setattr(app, "_curl_bytes", lambda *a, **k: sums)
+    calls = []
+    monkeypatch.setattr(app, "_download_file", lambda url, dest, attempts=2, expected_sha256="": calls.append(expected_sha256) or (False, RuntimeError("hash mismatch")))
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unverified exe must not be executed")))
+    res = dummy_api.update_ytdlp()
+    assert res["ok"] is False
+    assert calls == [good_sum]
+    assert target.read_bytes() == b"old"
+
+    # success path: hash verified by _download_file, exact version then copied
+    def fake_download(url, dest, attempts=2, expected_sha256=""):
+        assert expected_sha256 == good_sum
+        Path(dest).write_bytes(b"new-binary")
+        return True, None
+
+    monkeypatch.setattr(app, "_download_file", fake_download)
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (0, "2026.01.01\n"))
+    res = dummy_api.update_ytdlp()
+    assert res["ok"] is True and res["updated"] is True
+    assert target.read_bytes() == b"new-binary"
+    assert target.with_name(target.name + ".backup").read_bytes() == b"old"

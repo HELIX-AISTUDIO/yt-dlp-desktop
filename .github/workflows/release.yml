@@ -23,8 +23,8 @@ jobs:
           python-version: "3.12"
           architecture: "x64"
 
-      - name: Install build & test dependencies
-        run: python -m pip install --upgrade pip pywebview pythonnet pyinstaller pystray pillow pytest
+      - name: Install build & test dependencies (hash-locked)
+        run: python -m pip install --require-hashes -r tools/requirements-build.txt
 
       - name: Verify version consistency (tag == APP_VERSION == version.json)
         shell: pwsh
@@ -35,20 +35,14 @@ jobs:
       - name: Run unit tests
         run: python -m pytest -q
 
-      - name: Download yt-dlp / ffmpeg / deno
-        shell: pwsh
+      - name: Install and run frontend tests
         run: |
-          New-Item -ItemType Directory -Force -Path build_assets | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "build_assets/yt-dlp.exe"
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "build_assets/ffmpeg.zip"
-          Expand-Archive -Path "build_assets/ffmpeg.zip" -DestinationPath "build_assets/ffmpeg" -Force
-          $ff = Get-ChildItem "build_assets/ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
-          $fp = Get-ChildItem "build_assets/ffmpeg" -Recurse -Filter ffprobe.exe | Select-Object -First 1
-          Copy-Item $ff.FullName "build_assets/ffmpeg.exe"
-          Copy-Item $fp.FullName "build_assets/ffprobe.exe"
-          Invoke-WebRequest -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile "build_assets/deno.zip"
-          Expand-Archive -Path "build_assets/deno.zip" -DestinationPath "build_assets/deno" -Force
-          Copy-Item "build_assets/deno/deno.exe" "build_assets/deno.exe"
+          npm ci --no-audit --no-fund
+          npm run test:frontend
+
+      - name: Download pinned and SHA-256 verified yt-dlp / ffmpeg / deno
+        shell: pwsh
+        run: python tools/prepare_build_assets.py
 
       - name: Build app with PyInstaller
         shell: pwsh
@@ -64,13 +58,22 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$appDir/_internal/bin" | Out-Null
           Copy-Item "dist/yt-dlp/*" $appDir -Recurse -Force
           Copy-Item "build_assets/yt-dlp.exe","build_assets/ffmpeg.exe","build_assets/ffprobe.exe","build_assets/deno.exe" "$appDir/_internal/bin/" -Force
-          if (Test-Path "使用说明.txt") { Copy-Item "使用说明.txt" "$appDir/使用说明.txt" -Force }
+          if (-not (Test-Path "使用说明.txt")) { throw "missing 使用说明.txt in repo root" }
+          if (-not (Test-Path "创建桌面快捷方式.vbs")) { throw "missing 创建桌面快捷方式.vbs in repo root" }
+          Copy-Item "使用说明.txt" "$appDir/使用说明.txt" -Force
+          Copy-Item "创建桌面快捷方式.vbs" "$appDir/创建桌面快捷方式.vbs" -Force
+          if (Test-Path "$appDir/downloads") { Remove-Item "$appDir/downloads" -Recurse -Force }
+          if (-not (Test-Path "$appDir/yt-dlp.exe") -or -not (Test-Path "$appDir/使用说明.txt") -or -not (Test-Path "$appDir/创建桌面快捷方式.vbs")) { throw "package layout incomplete" }
 
       - name: Package and publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
         run: |
-          $ver = "${{ github.event.inputs.version }}"
-          if (-not $ver) { $ver = "${{ github.ref_name }}" }
-          python tools/release.py --app-dir "pack/yt-dlp-desktop" --version "$ver" --publish
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          $args = @("--app-dir", "pack/yt-dlp-desktop", "--version", $env:RELEASE_VERSION, "--publish")
+          if ($env:RELEASE_REF_TYPE -eq "tag") { $args += "--push-manifest" }
+          python tools/release.py @args

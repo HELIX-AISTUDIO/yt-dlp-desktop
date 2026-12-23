@@ -33,13 +33,24 @@ def app_version() -> str:
     return m.group(1)
 
 
+def _skip_rel(rel: str) -> bool:
+    parts = [p.lower() for p in rel.replace("\\", "/").split("/") if p]
+    if any(p in ("downloads", "__pycache__", ".git", ".pytest_cache") for p in parts):
+        return True
+    if parts and parts[-1].endswith((".log", ".part", ".tmp", ".bak")):
+        return True
+    return False
+
+
 def make_update_zip(app_dir: Path, dst: Path, version: str) -> None:
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(app_dir / "yt-dlp.exe", "yt-dlp.exe")
         for p in sorted((app_dir / "_internal").rglob("*")):
             rel = str(p.relative_to(app_dir)).replace("\\", "/")
-            if rel.startswith("_internal/bin/") or rel.startswith("_internal\bin\\"):
+            if rel.startswith("_internal/bin/"):
                 continue  # core binaries stay in place; updates only replace the app itself
+            if _skip_rel(rel):
+                continue
             if p.is_file():
                 z.write(p, rel)
         # the client verifies this file against the manifest version before applying
@@ -61,7 +72,7 @@ def main() -> int:
     ap.add_argument("--notes", default="", help="release notes text; use '\\n' separated lines or a file path")
     ap.add_argument("--out-dir", default=str(ROOT / "release-assets"))
     ap.add_argument("--publish", action="store_true", help="create GitHub release and upload assets via gh CLI")
-    ap.add_argument("--push-manifest", action="store_true", help="git commit & push version.json to main before publishing")
+    ap.add_argument("--push-manifest", action="store_true", help="after a successful publish, git commit & push version.json to main")
     args = ap.parse_args()
 
     app_dir = Path(args.app_dir)
@@ -99,9 +110,13 @@ def main() -> int:
         full.unlink()
     with zipfile.ZipFile(full, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for p in sorted(app_dir.rglob("*")):
+            rel = str(p.relative_to(app_dir)).replace("\\", "/")
+            if _skip_rel(rel):
+                continue
             if p.is_file():
-                z.write(p, "yt-dlp-desktop/" + str(p.relative_to(app_dir)).replace("\\", "/"))
+                z.write(p, "yt-dlp-desktop/" + rel)
 
+    import datetime
     manifest.update({
         "version": version,
         "repo": REPO,
@@ -110,22 +125,18 @@ def main() -> int:
         "sha256": sha256_of(upd),
         "download_url": f"{base}/yt-dlp-desktop-win64.zip",
         "full_size": full.stat().st_size,
+        "published_at": datetime.date.today().isoformat(),
     })
-    if not manifest.get("published_at"):
-        import datetime
-        manifest["published_at"] = datetime.date.today().isoformat()
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out_dir / "version.json").write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8")
     log(f"      version: {version} | update zip: {manifest['update_size']} bytes | sha256: {manifest['sha256'][:16]}...")
     log(f"      full zip: {manifest['full_size']} bytes")
 
-    if args.push_manifest:
-        log("[3/4] committing version.json to main ...")
-        subprocess.run(["git", "add", "version.json"], cwd=str(ROOT), check=True)
-        subprocess.run(["git", "commit", "-m", f"release: update manifest for {tag}"], cwd=str(ROOT), check=False)
-        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=str(ROOT), check=True)
+    if args.push_manifest and not args.publish:
+        log("[error] --push-manifest requires --publish (never push a manifest before its release exists)")
+        return 2
     if args.publish:
-        log("[4/4] creating GitHub release ...")
+        log("[3/4] creating GitHub release ...")
         notes_txt = "\n".join(f"- {n}" for n in manifest.get("notes", [])) or f"Release {tag}"
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
             tf.write(notes_txt + "\n")
@@ -140,11 +151,16 @@ def main() -> int:
         except OSError:
             pass
         if rc != 0:
-            log("[error] gh release create failed")
+            log("[error] gh release create failed; manifest was NOT pushed")
             return rc
         log(f"      published: https://github.com/{REPO}/releases/tag/{tag}")
     else:
         log("[3/4] skipped publish (--publish not set)")
+    if args.push_manifest:
+        log("[4/4] committing version.json to main ...")
+        subprocess.run(["git", "add", "version.json"], cwd=str(ROOT), check=True)
+        subprocess.run(["git", "commit", "-m", f"release: update manifest for {tag}"], cwd=str(ROOT), check=False)
+        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=str(ROOT), check=True)
     log("done")
     return 0
 

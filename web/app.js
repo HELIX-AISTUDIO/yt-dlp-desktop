@@ -10,10 +10,13 @@ const state = {
   result: null,
   selected: new Set(),
   parseOpts: { qualityIdx: 0, mode: 'video', subs: false, sections: '' },
+  parseToken: null,
+  parseCancel: false,
   jobs: [],
   jobsJson: '',
   prevStatus: {},
   parsing: false,
+  health: {},
   extFilter: '',
   extShowBroken: false,
   extLimit: 240,
@@ -22,7 +25,7 @@ const state = {
   activePage: 'download',
   urlMode: 'single',
   batch: null,
-  batchOpts: { quality: 'auto' },
+  batchOpts: { quality: 'auto', mode: 'video', subs: false, sections: '' },
   speedHist: {},
   jobFilter: 'all',
   updateInfo: null,
@@ -31,6 +34,7 @@ const state = {
   updateState: null,
   updPoll: null,
   updModalOpen: false,
+  modalReturnFocus: null,
 };
 
 const QUICK_PLATFORMS = ['哔哩哔哩', 'YouTube', '抖音', '小红书', '微博', 'TikTok', 'X（Twitter）', '网易云音乐'];
@@ -61,6 +65,24 @@ const BATCH_QUALITIES = [
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+function safeThumb(u) {
+  const s = String(u || '').trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(s) ? s : '';
+}
+function safeColor(c) {
+  const s = String(c || '').trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : '#8f8f8f';
+}
+function safeLogo(s) {
+  const v = String(s || '').trim();
+  return /^[\w.-]+\.(png|svg|webp)$/i.test(v) ? v : '';
+}
+document.addEventListener('error', (e) => {
+  const t = e.target;
+  if (t && t.tagName === 'IMG' && t.dataset.thumbErr === '1') {
+    try { t.remove(); } catch (_) { /* ignore */ }
+  }
+}, true);
 function api(name, ...args) {
   return window.pywebview.api[name](...args);
 }
@@ -76,6 +98,7 @@ function humanBytes(n) {
 function toast(msg, type = 'info') {
   const box = $('#toasts');
   if (!box) return;
+  while (box.children.length >= 4) { try { box.removeChild(box.firstElementChild); } catch (_) { break; } }
   const el = document.createElement('div');
   el.className = 'toast ' + type;
   el.innerHTML = '<span class="t-dot"></span><span>' + esc(msg) + '</span>';
@@ -166,6 +189,9 @@ async function boot() {
   }
   pollOnce();
   setInterval(pollOnce, 500);
+  if (Number(state.boot.interrupted_jobs || 0) > 0) {
+    setTimeout(() => toast(`上次退出时有 ${state.boot.interrupted_jobs} 个任务已暂停，点击对应任务的「继续」可恢复下载`, 'warn'), 600);
+  }
   if (!state.boot.ytdlp_ok) toast('未找到 yt-dlp 核心组件，下载功能不可用', 'err');
 }
 
@@ -245,6 +271,14 @@ function loggedPlatformNames() {
 function isLoggedInPlatform(name) {
   return !!(state.loginInfo && state.loginInfo.platforms && state.loginInfo.platforms[name]);
 }
+function isVerifiedPlatform(name) {
+  const h = (state.health || {})[name];
+  return !!(h && h.checked && h.valid === true);
+}
+function isExpiredPlatform(name) {
+  const h = (state.health || {})[name];
+  return !!(h && h.checked && h.valid === false);
+}
 async function refreshLoginOverview() {
   try {
     const ov = await api('login_overview');
@@ -271,8 +305,8 @@ function loginState() {
       };
     }
     return {
-      active: true, configured: true, source: lbl, short: `已登录 · ${names.length} 平台`, title: `已登录 · ${namesTxt}`,
-      detail: `来源 ${lbl}`,
+      active: true, configured: true, source: lbl, short: `已保存 · ${names.length} 平台（未验证）`, title: `已检测到 Cookie（未在线验证）· ${namesTxt}`,
+      detail: `来源 ${lbl} · 可在设置中「检查登录态」`,
     };
   }
   if (s.cookie_mode === 'file') {
@@ -287,8 +321,8 @@ function loginState() {
     }
     return {
       active: true, configured: true, source: embedded ? '应用内登录' : 'cookies.txt',
-      short: `已登录 · ${names.length} 平台`, title: `已登录 · ${namesTxt}`,
-      detail: embedded ? '应用内登录 · 本机保存' : 'cookies.txt 文件',
+      short: `已保存 · ${names.length} 平台（未验证）`, title: `已检测到 Cookie（未在线验证）· ${namesTxt}`,
+      detail: embedded ? '应用内登录 · 本机保存 · 可在设置中检查登录态' : 'cookies.txt 文件 · 可在设置中检查登录态',
     };
   }
   return {
@@ -297,25 +331,34 @@ function loginState() {
   };
 }
 function logoImg(it, cls = '') {
-  const src = (it && it.logo) ? String(it.logo) : '';
-  if (!src) return `<span class="p-dot" style="--c:${esc((it && it.color) || '#8f8f8f')}"></span>`;
+  const src = safeLogo(it && it.logo);
+  if (!src) return `<span class="p-dot" style="--c:${safeColor(it && it.color)}"></span>`;
   return `<img class="logo-img ${cls}" src="logos/${esc(src)}" alt="" draggable="false">`;
 }
 function renderSideStatus() {
   const ls = loginState();
+  const verified = loggedPlatformNames().filter(isVerifiedPlatform).length;
   const el = $('#sideStatus');
-  if (el) el.innerHTML = '<div class="group-label">状态</div>' + stRow(ls.active ? 'green' : 'gray', '登录态', ls.short, ls.detail, 'login');
+  if (el) el.innerHTML = '<div class="group-label">状态</div>' + stRow(ls.active ? (verified ? 'green' : 'gray') : 'gray', '登录态', ls.short, ls.detail, 'login');
 }
-
 function renderAbout() { /* backend info hidden from UI */ }
 
 function renderLoginStatus() {
   const ls = loginState();
+  const names = loggedPlatformNames();
+  const verified = names.filter(isVerifiedPlatform);
   const row = $('#loginStatusRow');
   if (row) {
-    row.innerHTML = `<span class="st-dot ${ls.active ? 'green' : 'gray'}"></span><div class="login-txt"><div class="login-ttl">${esc(ls.title)}</div><div class="login-sub">${esc(ls.detail)}</div></div>`;
+    row.innerHTML = `<span class="st-dot ${ls.active ? (verified.length ? 'green' : 'gray') : 'gray'}"></span><div class="login-txt"><div class="login-ttl">${esc(ls.title)}</div><div class="login-sub">${esc(ls.detail)}</div></div>`;
   }
-  const tag = $('#loginTag'); if (tag) tag.classList.toggle('hidden', !ls.active);
+  const tag = $('#loginTag');
+  if (tag) {
+    tag.classList.toggle('hidden', !ls.active);
+    if (ls.active) {
+      tag.textContent = verified.length ? `已验证 ${verified.length} 个平台` : '已保存 Cookie（未在线验证）';
+      tag.className = 'tag ' + (verified.length ? 'ok' : 'mute');
+    }
+  }
   const lo = $('#btnLogout'); if (lo) lo.classList.toggle('hidden', !(ls.active || ls.configured));
   const btn = $('#btnOpenLogin'); if (btn) btn.textContent = ls.active ? '刷新 / 更换账号' : '登录平台账号';
   renderSideStatus();
@@ -357,13 +400,21 @@ function findPlatform(extractor) {
 
 function showParseError(res) {
   const box = $('#parseError');
+  if (res && res.cancelled) { box.classList.add('hidden'); return; }
   const action = res.error_action || '';
+  const kind = res.error_kind || '';
   const login = !!res.login || action === 'login';
   const detail = String(res.detail || '').trim();
   const btns = [];
   if (login) btns.push('<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>');
-  if (action === 'proxy' || action === 'settings') btns.push(`<button type="button" class="btn ghost" data-err-action="settings">${action === 'proxy' ? '去设置代理' : '去设置'}</button>`);
+  if (action === 'proxy' || action === 'settings' || action === 'output') {
+    const lbl = action === 'proxy' ? '去设置代理' : action === 'output' ? '更改保存位置' : '去设置';
+    btns.push(`<button type="button" class="btn ghost" data-err-action="${action === 'output' ? 'output' : 'settings'}">${lbl}</button>`);
+  }
   if (action === 'retry') btns.push('<button type="button" class="btn ghost" data-err-action="retry">重试</button>');
+  if (['drm', 'unsupported', 'notfound', 'live'].includes(kind)) {
+    btns.push('<button type="button" class="btn ghost" data-err-action="unsupported">查看不支持说明</button>');
+  }
   box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>${btns.join('')}</div>` +
     (detail ? `<details class="alert-detail"><summary>查看技术详情</summary><pre>${esc(detail)}</pre></details>` : '');
   box.classList.remove('hidden');
@@ -373,8 +424,21 @@ function showParseError(res) {
     switchPage('settings');
     if (action === 'proxy') setTimeout(() => { const el = $('#setProxy'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, 120);
   };
+  const oa = box.querySelector('[data-err-action="output"]');
+  if (oa) oa.onclick = () => {
+    switchPage('settings');
+    setTimeout(() => { const el = $('#setOutputDir'); if (el) { el.scrollIntoView({ block: 'center' }); try { el.focus(); } catch (_) {} } }, 120);
+  };
   const rt = box.querySelector('[data-err-action="retry"]');
   if (rt) rt.onclick = () => doParse();
+  const un = box.querySelector('[data-err-action="unsupported"]');
+  if (un) un.onclick = () => {
+    switchPage('platforms');
+    setTimeout(() => {
+      const card = $('#unsupportedCard');
+      if (card) { card.open = true; card.scrollIntoView({ block: 'start', behavior: 'smooth' }); }
+    }, 120);
+  };
 }
 function setParseBtnLoading(on) {
   const btn = $('#btnParse');
@@ -382,19 +446,36 @@ function setParseBtnLoading(on) {
   btn.innerHTML = on ? '<span class="spinner"></span>解析中' : '解析';
 }
 
+function cancelParse() {
+  if (!state.parsing) return;
+  state.parseCancel = true;
+  const btn = $('#btnCancelParse');
+  if (btn) { btn.disabled = true; btn.textContent = '正在取消…'; }
+  const token = state.parseToken;
+  if (token) { try { api('cancel_parse', token); } catch (_) { /* ignore */ } }
+}
+
 async function doParse() {
   if (state.parsing) return;
   const url = $('#urlInput').value.trim();
   if (!url) { toast('请先粘贴视频链接', 'warn'); $('#urlInput').focus(); return; }
   state.parsing = true;
+  state.parseCancel = false;
+  const token = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  state.parseToken = token;
   $('#parseError').classList.add('hidden');
   $('#resultArea').innerHTML = '';
-  if (state.batch) { state.batch = null; renderBatch(); }
   $('#parseLoading').classList.remove('hidden');
+  const cancelBtn = $('#btnCancelParse');
+  if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.textContent = '取消解析'; }
   setParseBtnLoading(true);
   try {
-    const res = await api('parse_url', url);
-    if (res && res.ok) {
+    const res = await api('parse_url', url, token);
+    if (state.parseCancel || (res && res.cancelled)) {
+      state.result = null;
+      $('#resultArea').innerHTML = '';
+      toast('已取消解析', 'info');
+    } else if (res && res.ok) {
       state.result = res;
       state.selected = new Set();
       if (res.kind === 'playlist') res.entries.forEach((_, i) => state.selected.add(i));
@@ -408,17 +489,24 @@ async function doParse() {
     }
   } catch (e) {
     state.result = null;
-    showParseError({ error: '解析过程出现异常：' + e, detail: '' });
+    if (state.parseCancel) toast('已取消解析', 'info');
+    else showParseError({ error: '解析过程出现异常：' + e, detail: '' });
   } finally {
     state.parsing = false;
+    state.parseToken = null;
+    state.parseCancel = false;
     $('#parseLoading').classList.add('hidden');
     setParseBtnLoading(false);
+    if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.textContent = '取消解析'; }
   }
 }
 
 function renderResult() {
   const area = $('#resultArea');
   const res = state.result;
+  const prevPl = $('#plList');
+  const prevScroll = prevPl ? prevPl.scrollTop : 0;
+  const prevWasPlaylist = !!(state.result && state.result.kind === 'playlist');
   if (!res) { area.innerHTML = ''; return; }
   if (res.kind === 'video') {
     area.innerHTML = videoResultHtml(res);
@@ -426,6 +514,10 @@ function renderResult() {
   } else {
     area.innerHTML = playlistResultHtml(res);
     bindPlaylistEvents();
+    if (prevWasPlaylist) {
+      const list = $('#plList');
+      if (list) list.scrollTop = prevScroll;
+    }
   }
 }
 
@@ -447,7 +539,7 @@ function videoResultHtml(res) {
   <div class="card result-card" id="videoCard">
     <div class="thumb-wrap">
       <span class="thumb-fallback">${ICON.play}</span>
-      ${res.thumbnail ? `<img src="${esc(res.thumbnail)}" alt="" onerror="this.remove()">` : ''}
+      ${safeThumb(res.thumbnail) ? `<img src="${esc(safeThumb(res.thumbnail))}" data-thumb-err="1" alt="">` : ''}
     </div>
     <div class="result-info">
       <div class="badges">
@@ -570,7 +662,7 @@ function playlistResultHtml(res) {
     <label class="pl-row">
       <input type="checkbox" data-idx="${i}" ${state.selected.has(i) ? 'checked' : ''}>
       <span class="pl-idx">${e.index || (i + 1)}</span>
-      <div class="pl-thumb">${e.thumbnail ? `<img src="${esc(e.thumbnail)}" loading="lazy" alt="" onerror="this.remove()">` : ICON.play}</div>
+      <div class="pl-thumb">${safeThumb(e.thumbnail) ? `<img src="${esc(safeThumb(e.thumbnail))}" loading="lazy" data-thumb-err="1" alt="">` : ICON.play}</div>
       <div class="pl-txt">
         <div class="pl-title" title="${esc(e.title)}">${esc(e.title)}</div>
         <div class="pl-sub">${esc([e.uploader, e.duration_text].filter(Boolean).join(' · ') || '时长未知')}</div>
@@ -786,7 +878,8 @@ function updateBulkButtons(jobs) {
     pause_all: has((j) => ['running', 'queued'].includes(j.status)),
     resume_all: has((j) => j.status === 'paused'),
     retry_failed: has((j) => j.status === 'error'),
-    clear_failed: has((j) => ['error', 'canceled'].includes(j.status)),
+    clear_failed: has((j) => j.status === 'error'),
+    clear_canceled: has((j) => j.status === 'canceled'),
     clear_finished: has((j) => j.status === 'done'),
   };
   $$('.jobs-bulk [data-bulk]').forEach((b) => { b.disabled = !map[b.dataset.bulk]; });
@@ -795,6 +888,16 @@ function updateBulkButtons(jobs) {
 function renderJobs() {
   const box = $('#jobList');
   if (!box) return;
+  const openDetails = new Set();
+  $$('#jobList .job-detail[open]').forEach((d) => {
+    const card = d.closest('.job-card');
+    if (card && card.dataset.id) openDetails.add(card.dataset.id);
+  });
+  let focusInfo = null;
+  const ae = document.activeElement;
+  if (ae && box.contains(ae) && ae.dataset && ae.dataset.jobAction && ae.dataset.id) {
+    focusInfo = { id: ae.dataset.id, action: ae.dataset.jobAction };
+  }
   const jobs = state.jobs || [];
   const filter = state.jobFilter || 'all';
   const matchFilter = (x) => filter === 'all' ? true
@@ -834,6 +937,16 @@ function renderJobs() {
     return;
   }
   box.innerHTML = shown.map(jobHtml).join('');
+  openDetails.forEach((jid) => {
+    const card = $$('#jobList .job-card').find((c) => c.dataset.id === jid);
+    if (!card) return;
+    const d = card.querySelector('.job-detail');
+    if (d) d.open = true;
+  });
+  if (focusInfo) {
+    const target = $$('#jobList [data-job-action]').find((b) => b.dataset.id === focusInfo.id && b.dataset.jobAction === focusInfo.action);
+    if (target) { try { target.focus({ preventScroll: true }); } catch (_) { /* ignore */ } }
+  }
 }
 
 function jobHtml(job) {
@@ -849,7 +962,7 @@ function jobHtml(job) {
   let sub = [job.quality_label, job.uploader].filter(Boolean).join(' · ');
   if (st === 'running') sub = [sub, job.stage || '下载中…'].filter(Boolean).join(' · ');
   else if (st === 'queued') sub += ' · 排队中';
-  else if (st === 'paused') sub = [sub, job.stage || '已暂停'].filter(Boolean).join(' · ');
+  else if (st === 'paused') sub = [sub, job.stage || '已暂停（可点击继续续传）'].filter(Boolean).join(' · ');
   else if (st === 'done') sub += ' · 已完成';
   else if (st === 'canceled') sub += ' · 已取消';
 
@@ -882,7 +995,11 @@ function jobHtml(job) {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="reveal" data-id="${esc(job.id)}" data-path="${esc(job.filepath || '')}">打开文件夹</button>`);
   }
   if (st === 'error') {
+    if ((job.stage || '').includes('秒后自动重试')) {
+      actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">停止重试</button>`);
+    }
     if (job.error_action === 'login') actions.push(`<button type="button" class="btn ghost sm" data-job-action="login" data-id="${esc(job.id)}">去登录</button>`);
+    else if (job.error_action === 'output') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="output" data-id="${esc(job.id)}">更改保存位置</button>`);
     else if (job.error_action === 'settings') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-id="${esc(job.id)}">去设置</button>`);
     else if (job.error_action === 'proxy') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="proxy" data-id="${esc(job.id)}">去设置代理</button>`);
     actions.push(`<button type="button" class="btn primary sm" data-job-action="resume" data-id="${esc(job.id)}">重试</button>`);
@@ -895,8 +1012,8 @@ function jobHtml(job) {
     : '';
   const barPct = st === 'done' ? 100 : (st === 'running' || st === 'paused') ? pct : 0;
   return `
-  <div class="job-card ${esc(st)}">
-    <div class="job-thumb">${job.thumbnail ? `<img src="${esc(job.thumbnail)}" alt="" onerror="this.remove()">` : ICON.play}</div>
+  <div class="job-card ${esc(st)}" data-id="${esc(job.id)}">
+    <div class="job-thumb">${safeThumb(job.thumbnail) ? `<img src="${esc(safeThumb(job.thumbnail))}" data-thumb-err="1" alt="">` : ICON.play}</div>
     <div class="job-main">
       <div class="job-top">
         <div class="job-title" title="${esc(job.title)}">${esc(job.title)}</div>
@@ -914,6 +1031,7 @@ function jobHtml(job) {
 function bindDownload() {
   $('#btnParse').onclick = doParse;
   $('#urlInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') doParse(); });
+  const cp = $('#btnCancelParse'); if (cp) cp.onclick = () => cancelParse();
   $('#btnPaste').onclick = async () => {
     try {
       const t = await navigator.clipboard.readText();
@@ -948,7 +1066,8 @@ function bindDownload() {
     else if (action === 'login') { openLoginWizard(); }
     else if (action === 'settings') {
       switchPage('settings');
-      if (btn.dataset.focus === 'proxy') setTimeout(() => { const el = $('#setProxy'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, 120);
+      const focusId = btn.dataset.focus === 'proxy' ? '#setProxy' : (btn.dataset.focus === 'output' ? '#setOutputDir' : '');
+      if (focusId) setTimeout(() => { const el = $(focusId); if (el) { el.scrollIntoView({ block: 'center' }); try { el.focus(); } catch (_) {} } }, 120);
     }
     pollOnce();
   });
@@ -961,16 +1080,20 @@ async function setSetting(key, value, opts = {}) {
   const prev = state.settings[key];
   state.settings[key] = value;
   let ok = false;
+  let res = null;
   try {
-    const res = await api('save_settings', { [key]: value });
+    res = await api('save_settings', { [key]: value });
     if (res && res.ok) { state.settings = res.settings; ok = true; }
-    else { state.settings[key] = prev; toast('保存设置失败，已恢复原值', 'err'); }
+    else { state.settings[key] = prev; toast((res && res.error) || '保存设置失败，已恢复原值', 'err'); }
   } catch (e) {
     state.settings[key] = prev;
     toast('保存设置失败，已恢复原值：' + e, 'err');
   }
   applyTheme();
   applySettingsToUI();
+  if (ok && res && Array.isArray(res.warnings) && res.warnings.length) {
+    toast('部分设置已自动规范化：' + res.warnings.join('、'), 'warn');
+  }
   if (ok && !opts.silent) toastThrottled('设置已保存', 'ok');
   return ok;
 }
@@ -991,10 +1114,12 @@ function applySettingsToUI() {
   setVal('#setFilename', s.filename_template || '');
   setChk('#setSubtitles', s.subtitles);
   setChk('#setEmbedSubs', s.embed_subs);
+  const es = $('#setEmbedSubs'); if (es) es.disabled = !s.subtitles;
   setChk('#setEmbedThumb', s.embed_thumbnail !== false);
   setChk('#setAutoRetry', s.auto_retry !== false);
   setChk('#setAutostart', !!(state.boot && state.boot.autostart_enabled));
   setChk('#setAutoUpdate', s.auto_check_update !== false);
+  setChk('#setClipboardWatch', s.clipboard_watch !== false);
 }
 
 function bindSettings() {
@@ -1015,6 +1140,7 @@ function bindSettings() {
       const r = await api('logout');
       if (r && r.ok) {
         state.settings = r.settings;
+        state.health = {};
         await refreshLoginOverview();
         applySettingsToUI();
         toast('已清除登录数据', 'ok');
@@ -1032,6 +1158,8 @@ function bindSettings() {
   };
   $('#setSubtitles').onchange = (e) => setSetting('subtitles', e.target.checked);
   $('#setEmbedThumb').onchange = (e) => setSetting('embed_thumbnail', e.target.checked);
+  const cw = $('#setClipboardWatch');
+  if (cw) cw.onchange = (e) => setSetting('clipboard_watch', e.target.checked);
   $('#setProxy').onchange = (e) => {
     const v = e.target.value.trim();
     if (v && !/^(https?|socks5h?):\/\/[^\s]+$/i.test(v)) {
@@ -1069,6 +1197,7 @@ function stopEmbeddedPolling() {
 }
 
 function openLoginWizard(presetName) {
+  state.modalReturnFocus = document.activeElement;
   WIZ.open = true;
   WIZ.step = 'pick';
   WIZ.result = null;
@@ -1094,14 +1223,17 @@ function closeLoginWizard() {
   const m = $('#loginModal');
   if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
   try { api('embedded_login_cancel'); } catch (e) { /* ignore */ }
+  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
+  state.modalReturnFocus = null;
 }
 
 function finishWizardAndRefresh() {
   if (!WIZ.open) return;
+  const unverified = !!(WIZ.result && WIZ.result.unverified);
   closeLoginWizard();
   renderLoginStatus();
   applySettingsToUI();
-  toast('登录态已生效，可以下载更高清了', 'ok');
+  toast(unverified ? 'cookies.txt 已保存（仅识别格式与平台域，未在线验证）' : '登录态已保存，可以下载更高清了', unverified ? 'warn' : 'ok');
   const url = $('#urlInput').value.trim();
   if (url && !state.parsing) doParse();
 }
@@ -1115,7 +1247,7 @@ function afterLoginSuccess() {
 }
 
 function wizFootDefault() {
-  return '<span>登录态只保存在本机，不会上传</span><span class="grow"></span>' +
+  return '<span>登录态只保存在本机；应用内登录仅在登录窗口存活时通过本机调试接口读取所选平台 Cookie，结束即关闭</span><span class="grow"></span>' +
     '<button type="button" class="link-btn muted" id="wzBrowserLink">用系统浏览器登录（备选）</button>' +
     '<button type="button" class="link-btn muted" id="wzManualLink">改用 cookies.txt 文件</button>';
 }
@@ -1275,7 +1407,7 @@ function renderWizard() {
     body.innerHTML = `
       <div class="wz-success">
         <div class="ok-badge">${ICON.check}</div>
-        <div class="wz-title">登录成功</div>
+        <div class="wz-title">${r.unverified ? 'cookies.txt 已读取（未在线验证）' : '登录成功'}</div>
         <p class="wz-desc">${esc(r.message || '登录成功')}</p>
         ${src ? `<div class="wz-src"><span class="p-dot" style="--c:var(--ok)"></span>${esc(src)}${esc(cookieTxt)}</div>` : ''}
         <div class="wz-hint">登录态只保存在本机；退出浏览器或重启软件后依然有效，随时可以在「设置」里退出登录。</div>
@@ -1432,18 +1564,27 @@ async function wizardChooseFile() {
     f = null;
   }
   if (!f) return;
+  let check = null;
+  try { check = await api('validate_cookies_file', f); } catch (e) { check = null; }
+  if (!check || !check.ok) {
+    WIZ.notice = (check && check.message) || '没有解析到有效的 cookies.txt，请检查文件内容或格式。';
+    WIZ.step = 'manual';
+    renderWizard();
+    return;
+  }
   try {
     const saved = await api('save_settings', { cookie_mode: 'file', cookies_file: f, login_origin: 'file' });
     if (saved && saved.ok) {
       state.settings = saved.settings;
+      state.health = {};
       WIZ.result = {
-        ok: true, browser_name: 'cookies.txt', cookies: null,
-        message: '已使用 cookies.txt 文件登录，登录态现在可以用了。',
+        ok: true, unverified: true, browser_name: 'cookies.txt', cookies: check.count,
+        message: (check.message || '已读取 cookies.txt') + '。仅表示文件格式与平台域可识别，是否有效请在设置中检查登录态。',
       };
       WIZ.step = 'success';
       WIZ.notice = '';
       renderWizard();
-      afterLoginSuccess();
+      afterLoginSuccess(true);
       return;
     }
   } catch (e) { /* fallthrough */ }
@@ -1487,8 +1628,23 @@ function bindKeys() {
     const tag = ((document.activeElement && document.activeElement.tagName) || '').toLowerCase();
     const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
     const anyModal = anyModalOpen();
+    if (e.key === 'Tab') {
+      const visibleModals = $$('.modal').filter((m) => !m.classList.contains('hidden'));
+      const top = visibleModals[visibleModals.length - 1];
+      if (top) {
+        const focusables = $$('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])', top)
+          .filter((el) => !el.disabled && el.offsetParent !== null);
+        if (focusables.length) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (!top.contains(document.activeElement)) { e.preventDefault(); first.focus(); return; }
+          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); return; }
+          if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); return; }
+        }
+      }
+    }
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
-      if (anyModal) return;
+      if (anyModal || typing) return;
       e.preventDefault(); api('open_output_dir'); return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !typing && !anyModal) {
@@ -1506,7 +1662,7 @@ function bindKeys() {
       }
       if (k === 'v') {
         e.preventDefault();
-        api('clipboard_read').then((r) => {
+        api('clipboard_read', true).then((r) => {
           const txt = String((r && r.text) || '').trim();
           if (!txt) { toast('剪贴板是空的', 'warn'); return; }
           const lines = txt.split(/\r?\n/).filter((x) => x.trim());
@@ -1527,7 +1683,7 @@ function bindKeys() {
     }
     if (e.key === '?' && !typing && !anyModal) { e.preventDefault(); openWelcome(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-      if (anyModal) return;
+      if (anyModal || typing) return;
       e.preventDefault();
       if (state.activePage !== 'platforms') switchPage('platforms');
       const s = $('#platSearch');
@@ -1538,7 +1694,7 @@ function bindKeys() {
       if (confirmOpen) { resolveConfirm(false); return; }
       const cm = $('#closeModal');
       if (cm && !cm.classList.contains('hidden')) { cm.classList.add('hidden'); cm.setAttribute('aria-hidden', 'true'); return; }
-      if (welcomeOpen) return; // guide: close via X or finish the steps
+      if (welcomeOpen) { closeWelcome(true); return; }
       if (state.updModalOpen) { closeUpdateModal(false); return; }
       if (clipPromptOpen) { closeClipPrompt('session'); return; }
       if (WIZ.open) { if (WIZ.step !== 'reading') closeLoginWizard(); return; }
@@ -1563,12 +1719,17 @@ function setFilter(q, source) {
 
 function platCardHtml(it) {
   const logged = isLoggedInPlatform(it.name);
+  const verified = isVerifiedPlatform(it.name);
+  const expired = isExpiredPlatform(it.name);
   const actions = [];
   if (it.login_url) actions.push(`<button type="button" class="link-btn muted" data-login-plat="${esc(it.name)}" title="${logged ? '重新登录 / 切换账号' : '一键登录，解锁最高清画质'}">${logged ? '切换' : '登录'}</button>`);
   if (it.url) actions.push(`<button type="button" class="link-btn muted" data-open-url="${esc(it.url)}" title="打开网站">官网</button>`);
   let tag = '';
-  if (logged) tag = '<span class="mini-tag ok">已登录</span>';
-  else if (it.login) tag = '<span class="mini-tag" title="需要登录才能解锁最高清画质">登录解锁最高清</span>';
+  if (logged) {
+    if (verified) tag = '<span class="mini-tag ok">已验证</span>';
+    else if (expired) tag = '<span class="mini-tag warn">已失效/过期</span>';
+    else tag = '<span class="mini-tag warn" title="仅检测到 Cookie，尚未在线验证">已保存（未验证）</span>';
+  } else if (it.login) tag = '<span class="mini-tag" title="需要登录才能解锁最高清画质">登录解锁最高清</span>';
   return `<div class="plat-card ${logged ? 'logged' : ''}">
     <div class="plat-logo">${logoImg(it)}</div>
     <div class="plat-body">
@@ -1660,22 +1821,27 @@ function bindUrlModes() {
   });
   const card = document.querySelector('.url-card');
   if (card) {
-    ['dragenter', 'dragover'].forEach((ev) => card.addEventListener(ev, (e) => {
-      e.preventDefault(); e.stopPropagation(); card.classList.add('dragover');
+    ['dragenter', 'dragover'].forEach((ev) => window.addEventListener(ev, (e) => {
+      e.preventDefault(); card.classList.add('dragover');
     }));
-    ['dragleave', 'dragend'].forEach((ev) => card.addEventListener(ev, (e) => {
-      if (ev === 'dragleave' && card.contains(e.relatedTarget)) return;
+    ['dragleave', 'dragend'].forEach((ev) => window.addEventListener(ev, (e) => {
+      if (ev === 'dragleave' && e.relatedTarget && card.contains(e.relatedTarget)) return;
       card.classList.remove('dragover');
     }));
-    card.addEventListener('drop', async (e) => {
-      e.preventDefault(); e.stopPropagation(); card.classList.remove('dragover');
+    window.addEventListener('drop', async (e) => {
+      e.preventDefault(); card.classList.remove('dragover');
       const dt = e.dataTransfer;
       let txt = String((dt && (dt.getData('text/plain') || dt.getData('text/uri-list'))) || '').trim();
       const files = dt && dt.files ? Array.from(dt.files) : [];
       if (files.length) {
         for (const f of files.slice(0, 4)) {
           if (/\.(txt|list|m3u8?|csv)$/i.test(f.name) || (f.type && f.type.indexOf('text/') === 0)) {
-            try { txt += '\n' + (await f.text()); } catch (err) { /* ignore */ }
+            if (Number(f.size || 0) > 5 * 1024 * 1024) { toast(`文件「${f.name}」超过 5MB，已跳过`, 'warn'); continue; }
+            try {
+              const part = await f.text();
+              if (txt.length + part.length > 2 * 1024 * 1024) { toast('拖入的文本总大小超过 2MB，已截断', 'warn'); break; }
+              txt += '\n' + part;
+            } catch (err) { /* ignore */ }
           }
         }
         txt = txt.trim();
@@ -1696,14 +1862,26 @@ function bindUrlModes() {
         doParse();
       }
     });
-    window.addEventListener('dragover', (e) => e.preventDefault());
-    window.addEventListener('drop', (e) => e.preventDefault());
+  }
+}
+
+async function cancelBatchParsing(batchRef) {
+  if (!batchRef) return;
+  batchRef.canceled = true;
+  for (const it of batchRef.items) {
+    if (it.status === 'parsing' && it.token) {
+      try { api('cancel_parse', it.token); } catch (_) { /* ignore */ }
+    }
   }
 }
 
 async function runBatchFromText(text) {
   const t = String(text || '').trim();
   if (!t) { toast('请先粘贴链接或网页文本', 'warn'); const ta = $('#urlBatch'); if (ta) ta.focus(); return; }
+  if (t.length > 2 * 1024 * 1024) { toast('文本超过 2MB，请拆分后再解析', 'warn'); return; }
+  if (state.batch && state.batch.busy) {
+    try { await cancelBatchParsing(state.batch); } catch (_) { /* ignore */ }
+  }
   let r = null;
   try { r = await api('extract_batch_links', t); } catch (e) { r = null; }
   if (!r || !r.ok || !r.urls || !r.urls.length) {
@@ -1714,30 +1892,37 @@ async function runBatchFromText(text) {
   }
   $('#parseError').classList.add('hidden');
   state.result = null; renderResult();
-  state.batchOpts = { quality: 'auto' };
+  state.batchOpts = { quality: 'auto', mode: 'video', subs: !!state.settings.subtitles, sections: '' };
   state.batch = {
-    items: r.urls.map((u) => ({ url: u, status: 'pending', data: null, error: '', checked: false })),
-    busy: true, total: r.urls.length, truncated: !!r.truncated, grandTotal: Number(r.total) || r.urls.length,
+    items: r.urls.map((u) => ({ url: u, status: 'pending', data: null, error: '', checked: false, token: '' })),
+    busy: true, canceled: false, total: r.urls.length, truncated: !!r.truncated, grandTotal: Number(r.total) || r.urls.length,
   };
+  const bp = $('#btnBatchParse'); if (bp) bp.disabled = true;
   if (r.truncated) toast(`共识别到 ${r.total} 条链接，仅解析前 ${r.urls.length} 条`, 'warn');
   renderBatch();
   const batchRef = state.batch;
   let idx = 0;
   const worker = async () => {
-    while (state.batch === batchRef) {
+    while (state.batch === batchRef && !batchRef.canceled) {
       const my = idx++;
       if (my >= batchRef.items.length) break;
       const it = batchRef.items[my];
       it.status = 'parsing';
+      it.token = `bt${Date.now().toString(36)}_${my}_${Math.random().toString(36).slice(2, 7)}`;
       renderBatch();
       let res = null;
-      try { res = await api('parse_url', it.url); } catch (e) { res = { ok: false, error: '解析异常：' + e }; }
+      try { res = await api('parse_url', it.url, it.token); } catch (e) { res = { ok: false, error: '解析异常：' + e }; }
       if (state.batch !== batchRef) return;
+      if (batchRef.canceled || (res && res.cancelled)) {
+        it.status = 'error'; it.error = '已停止解析'; it.checked = false;
+        renderBatch();
+        continue;
+      }
       if (res && res.ok && res.kind === 'video') {
         it.status = 'ok'; it.data = res; it.checked = true;
       } else if (res && res.ok && res.kind === 'playlist') {
         it.status = 'error'; it.kind = 'playlist';
-        it.error = '这是合集/播放列表链接，请用「单条打开」后勾选下载';
+        it.error = '这是合集/播放列表链接，请点「单条打开」后勾选下载（批量结果会保留）';
         it.checked = false;
       } else {
         it.status = 'error'; it.error = (res && res.error) || '解析失败';
@@ -1750,9 +1935,16 @@ async function runBatchFromText(text) {
   await Promise.all(Array.from({ length: n }, () => worker()));
   if (state.batch === batchRef) {
     batchRef.busy = false;
-    renderBatch();
-    const okN = batchRef.items.filter((x) => x.status === 'ok').length;
-    toast(okN ? `批量解析完成：成功 ${okN} 个` : '批量解析完成，但没有解析成功的链接', okN ? 'ok' : 'warn');
+    if (bp) bp.disabled = false;
+    if (batchRef.canceled) {
+      batchRef.items.forEach((it) => { if (it.status === 'pending' || it.status === 'parsing') { it.status = 'error'; it.error = '已停止解析'; it.checked = false; } });
+      renderBatch();
+      toast('已停止批量解析', 'info');
+    } else {
+      renderBatch();
+      const okN = batchRef.items.filter((x) => x.status === 'ok').length;
+      toast(okN ? `批量解析完成：成功 ${okN} 个` : '批量解析完成，但没有解析成功的链接', okN ? 'ok' : 'warn');
+    }
   }
 }
 
@@ -1760,10 +1952,16 @@ function renderBatch() {
   const box = $('#batchArea');
   if (!box) return;
   const b = state.batch;
-  if (!b) { box.innerHTML = ''; return; }
+  if (!b) {
+    box.innerHTML = '';
+    const bp = $('#btnBatchParse'); if (bp) bp.disabled = false;
+    return;
+  }
   const prevList = $('#batchList');
   const prevScroll = prevList ? prevList.scrollTop : 0;
   const items = b.items;
+  const bo = state.batchOpts || { quality: 'auto', mode: 'video', subs: false, sections: '' };
+  state.batchOpts = bo;
   const okCount = items.filter((i) => i.status === 'ok').length;
   const errCount = items.filter((i) => i.status === 'error').length;
   const done = items.filter((i) => i.status === 'ok' || i.status === 'error').length;
@@ -1782,7 +1980,7 @@ function renderBatch() {
       statusIcon = '<span class="pl-status ok">' + ICON.check + '</span>';
       const d = it.data || {};
       title = d.title || it.url;
-      thumb = d.thumbnail ? `<img src="${esc(d.thumbnail)}" loading="lazy" alt="" onerror="this.remove()">` : ICON.play;
+      thumb = safeThumb(d.thumbnail) ? `<img src="${esc(safeThumb(d.thumbnail))}" loading="lazy" data-thumb-err="1" alt="">` : ICON.play;
       const topQ = (d.qualities || []).length ? `最高 ${d.qualities[0].label}` : '';
       sub = [d.uploader, d.duration_text, topQ].filter(Boolean).join(' · ') || '解析成功';
     } else if (it.status === 'error') {
@@ -1814,6 +2012,7 @@ function renderBatch() {
         ${b.busy ? `<span class="badge">解析中 ${done}/${items.length}</span>` : ''}
       </div>
       <div class="batch-head-info">
+        ${b.busy ? '<button type="button" class="btn ghost sm danger" id="btnBatchStop">停止解析</button>' : ''}
         <button type="button" class="btn ghost sm" id="btnBatchSelAll" ${b.busy ? 'disabled' : ''}>全选</button>
         <button type="button" class="btn ghost sm" id="btnBatchSelNone" ${b.busy ? 'disabled' : ''}>取消全选</button>
         <button type="button" class="btn ghost sm" id="btnBatchClose" ${b.busy ? 'disabled' : ''}>清空</button>
@@ -1821,8 +2020,26 @@ function renderBatch() {
     </div>
     <div class="opt-row" style="margin-top:12px">
       <div class="opt-group">
+        <span class="opt-label">下载模式</span>
+        <select class="input" id="batchMode">
+          <option value="video" ${bo.mode === 'video' ? 'selected' : ''}>视频</option>
+          <option value="audio" ${bo.mode === 'audio' ? 'selected' : ''}>仅音频</option>
+          <option value="subs" ${bo.mode === 'subs' ? 'selected' : ''}>仅字幕</option>
+          <option value="thumb" ${bo.mode === 'thumb' ? 'selected' : ''}>仅封面</option>
+        </select>
+      </div>
+      <div class="opt-group ${bo.mode === 'video' ? '' : 'hidden'}" id="batchQualityGroup">
         <span class="opt-label">批量清晰度</span>
         <select class="input" id="batchQuality">${qopts}</select>
+      </div>
+      <div class="opt-group ${bo.mode === 'video' || bo.mode === 'audio' ? '' : 'hidden'}" id="batchSectionGroup">
+        <span class="opt-label">片段</span>
+        <input class="input" id="batchSection" placeholder="00:30-02:10" value="${esc(bo.sections || '')}" spellcheck="false" style="width:140px">
+        <span class="field-err hidden" id="batchSectionErr"></span>
+      </div>
+      <div class="opt-group ${bo.mode === 'video' ? '' : 'hidden'}" id="batchSubsGroup">
+        <span class="opt-label">字幕</span>
+        <label class="check" style="height:36px"><input type="checkbox" id="batchSubs" ${bo.subs ? 'checked' : ''}><span>同时下载字幕</span></label>
       </div>
       <div class="result-action">
         <button type="button" class="btn primary big" id="btnBatchDownload" ${selCount && !b.busy ? '' : 'disabled'}>下载所选 (${selCount})</button>
@@ -1845,6 +2062,30 @@ function renderBatch() {
   }
   const q = $('#batchQuality');
   if (q) q.onchange = () => { state.batchOpts.quality = q.value || 'auto'; };
+  const bm = $('#batchMode');
+  if (bm) bm.onchange = () => { state.batchOpts.mode = bm.value || 'video'; renderBatch(); };
+  const bs = $('#batchSubs');
+  if (bs) bs.onchange = () => { state.batchOpts.subs = bs.checked; };
+  const bsec = $('#batchSection');
+  if (bsec) {
+    const validateBatchSection = () => {
+      const raw = bsec.value.trim();
+      state.batchOpts.sections = raw;
+      const rr = parseSections(raw);
+      bsec.classList.toggle('invalid', !rr.ok);
+      const err = $('#batchSectionErr');
+      if (err) { err.textContent = rr.ok ? '' : rr.msg; err.classList.toggle('hidden', rr.ok); }
+    };
+    bsec.oninput = validateBatchSection;
+    validateBatchSection();
+  }
+  const stopB = $('#btnBatchStop');
+  if (stopB) stopB.onclick = () => {
+    if (!state.batch) return;
+    stopB.disabled = true;
+    stopB.textContent = '正在停止…';
+    cancelBatchParsing(state.batch);
+  };
   const selAll = $('#btnBatchSelAll');
   if (selAll) selAll.onclick = () => { if (!state.batch || state.batch.busy) return; state.batch.items.forEach((i) => { if (i.status === 'ok') i.checked = true; }); renderBatch(); };
   const selNone = $('#btnBatchSelNone');
@@ -1875,18 +2116,30 @@ function renderBatch() {
 async function queueBatchDownload() {
   const b = state.batch;
   if (!b || b.busy) return;
-  const qsel = BATCH_QUALITIES.find((q) => q.id === (state.batchOpts.quality || 'auto')) || BATCH_QUALITIES[0];
+  const bo = state.batchOpts || { quality: 'auto', mode: 'video', subs: false, sections: '' };
+  const mode = ['video', 'audio', 'subs', 'thumb'].includes(bo.mode) ? bo.mode : 'video';
+  const qsel = BATCH_QUALITIES.find((q) => q.id === (bo.quality || 'auto')) || BATCH_QUALITIES[0];
+  let sections = '';
+  if ((mode === 'video' || mode === 'audio') && String(bo.sections || '').trim()) {
+    const sec = parseSections(bo.sections);
+    if (!sec.ok) { toast(sec.msg, 'warn'); return; }
+    sections = sec.value;
+  }
   const picked = b.items.filter((i) => i.status === 'ok' && i.checked && i.data);
   if (!picked.length) { toast('请先勾选解析成功的视频', 'warn'); return; }
+  const afmt = (state.settings.audio_format || 'mp3').toUpperCase();
+  const secTxt = sections ? ` · 片段 ${sections}` : '';
+  const qualityLabel = mode === 'audio' ? `音频 · ${afmt}${secTxt}` : mode === 'subs' ? '仅字幕' : mode === 'thumb' ? '仅封面' : qsel.label + secTxt;
   const items = picked.map((it) => ({
     url: it.data.url || it.url,
     title: it.data.title || it.url,
     uploader: it.data.uploader || '',
     thumbnail: it.data.thumbnail || '',
-    mode: 'video',
+    mode,
     selector: qsel.selector,
-    quality_label: qsel.label,
-    subtitles: !!state.settings.subtitles,
+    quality_label: qualityLabel,
+    subtitles: mode === 'video' && !!bo.subs,
+    sections,
     extractor: it.data.extractor || '',
   }));
   const btn = $('#btnBatchDownload');
@@ -1924,11 +2177,11 @@ function startClipboardWatch() {
 
 async function clipTick() {
   if (clipPromptOpen || clipBusy) return;
+  if (state.settings.clipboard_watch === false) return;
   // Only watch while our own window is open, visible and focused — never in the background.
   if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
-  if (WIZ.open || state.parsing) return;
+  if (anyModalOpen() || state.parsing) return;
   if (state.batch && state.batch.busy) return;
-  if (state.updModalOpen) return;
   clipBusy = true;
   let r = null;
   try { r = await api('clipboard_peek'); } catch (e) { r = null; }
@@ -1939,17 +2192,19 @@ async function clipTick() {
     const u = r.urls[0];
     if ((($('#urlInput') || {}).value || '').trim() === u) return;
     if (state.result && state.result.url === u) return;
-    if (state.batch && state.batch.items.some((it) => it.url === u || (it.data && it.data.url === u))) return;
   }
+  if (state.batch && r.urls.every((u) => state.batch.items.some((it) => it.url === u || (it.data && it.data.url === u)))) return;
   showClipPrompt(r);
 }
 
 function showClipPrompt(data) {
+  state.modalReturnFocus = document.activeElement;
   clipCurrent = data;
   clipPromptOpen = true;
   const plat = data.platform || {};
   const ico = $('#clipIco');
-  if (plat.logo) ico.innerHTML = `<span class="clip-logo"><img class="logo-img" src="logos/${esc(plat.logo)}" alt=""></span>`;
+  const logo = safeLogo(plat.logo);
+  if (logo) ico.innerHTML = `<span class="clip-logo"><img class="logo-img" src="logos/${esc(logo)}" alt=""></span>`;
   else ico.innerHTML = `<span class="clip-logo clip-logo-generic">${ICON.link}</span>`;
   const multi = data.count > 1;
   $('#clipTitle').textContent = multi ? `检测到剪贴板中的 ${data.count} 个视频链接` : '检测到剪贴板中的视频链接';
@@ -1976,6 +2231,8 @@ function closeClipPrompt(mode) {
   clipCurrent = null;
   const el = $('#clipModal');
   if (el) { el.classList.add('hidden'); el.setAttribute('aria-hidden', 'true'); }
+  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
+  state.modalReturnFocus = null;
 }
 
 function clipAccept() {
@@ -2008,7 +2265,7 @@ function bindClipboard() {
    Cloud self-update (GitHub manifest + notification popup)
    ============================================================ */
 function appVersion() { return (state.boot && state.boot.app && state.boot.app.version) || ''; }
-function updatePhaseActive() { return ['checking', 'downloading', 'verifying', 'extracting', 'ready'].includes(state.updatePhase); }
+function updatePhaseActive() { return ['checking', 'downloading', 'verifying', 'extracting', 'ready', 'applying'].includes(state.updatePhase); }
 
 function setUpdateProgressUI(percent, msg, visible) {
   const p = $('#appUpdateProgress');
@@ -2050,11 +2307,14 @@ function renderUpdateSection() {
   const status = $('#appUpdateStatus');
   const btnCheck = $('#btnCheckUpdate');
   const btnDo = $('#btnDoUpdate');
+  const btnClearSkip = $('#btnClearSkip');
   const notesBox = $('#appUpdateNotes');
+  const skippedNow = !!(info && info.ok && info.has_update && state.settings.update_skipped_version === info.latest);
+  if (btnClearSkip) btnClearSkip.classList.toggle('hidden', !state.settings.update_skipped_version);
   if (status) {
     if (state.updateChecking) status.textContent = '正在检查 GitHub 上的最新版本…';
     else if (updatePhaseActive() && state.updateState) status.textContent = state.updateState.message || '正在更新…';
-    else if (info && info.ok && info.has_update) status.textContent = `发现新版本 v${info.latest}`;
+    else if (info && info.ok && info.has_update) status.textContent = skippedNow ? `发现新版本 v${info.latest}（已跳过自动提醒）` : `发现新版本 v${info.latest}`;
     else if (info && info.ok) status.textContent = `已是最新 v${cur}`;
     else if (info && !info.ok) status.textContent = '检查更新失败，稍后重试';
     else status.textContent = '自动检查更新';
@@ -2078,6 +2338,7 @@ function renderUpdateSection() {
 
 function openUpdateModal(info) {
   if (info) state.updateInfo = info;
+  state.modalReturnFocus = document.activeElement;
   state.updModalOpen = true;
   const title = $('#updModalTitle');
   if (title) title.textContent = `发现新版本 v${(info && info.latest) || ''}`;
@@ -2096,6 +2357,9 @@ function closeUpdateModal(permanent) {
   state.updModalOpen = false;
   const m = $('#updateModal');
   if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
+  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
+  state.modalReturnFocus = null;
+  renderUpdateSection();
 }
 
 async function checkAppUpdate(manual) {
@@ -2165,16 +2429,28 @@ function updatePollTick() {
   }).catch(() => {});
 }
 
-async function startAppUpdate() {
+async function startAppUpdate(force = false) {
   if (updatePhaseActive()) return;
   if (!state.updateInfo || !state.updateInfo.has_update) { toast('当前没有可用更新', 'warn'); return; }
+  if (!force) {
+    const active = (state.jobs || []).filter((j) => ['running', 'queued'].includes(j.status)).length;
+    if (active > 0) {
+      const ok = await appConfirm({
+        title: '有下载任务正在进行',
+        message: `继续更新会暂停并中断当前 ${active} 个下载任务。确定立即更新吗？`,
+        okText: '仍要更新', danger: true,
+      });
+      if (!ok) return;
+      force = true;
+    }
+  }
   state.updatePhase = 'checking';
   state.updateState = { phase: 'checking', message: '正在准备更新…' };
   setUpdateProgressUI(0, '正在准备更新…', true);
   renderUpdateSection();
   renderUpdateModalBody();
   let r = null;
-  try { r = await api('start_update'); } catch (e) { r = { ok: false, message: '启动更新失败：' + e }; }
+  try { r = await api('start_update', !!force); } catch (e) { r = { ok: false, message: '启动更新失败：' + e }; }
   if (!r || !r.ok) {
     state.updatePhase = 'idle';
     setUpdateProgressUI(0, '', false);
@@ -2192,11 +2468,14 @@ async function applyAppUpdate() {
   let r = null;
   try { r = await api('apply_update'); } catch (e) { r = { ok: false, message: '应用更新失败：' + e }; }
   if (r && r.ok) {
+    state.updatePhase = 'applying';
     setUpdateProgressUI(100, '更新完成，正在重启应用…', true);
   } else {
     state.updatePhase = 'error';
-    setUpdateProgressUI(0, (r && r.message) || '应用更新失败', true);
+    state.updateState = { phase: 'error', message: (r && r.message) || '应用更新失败' };
+    setUpdateProgressUI(0, state.updateState.message, true);
     renderUpdateSection();
+    renderUpdateModalBody();
     toast((r && r.message) || '应用更新失败', 'err');
   }
 }
@@ -2213,6 +2492,11 @@ function bindUpdateUI() {
   const later = $('#btnUpdLater'); if (later) later.onclick = () => closeUpdateModal(false);
   const skip = $('#btnUpdSkip'); if (skip) skip.onclick = () => closeUpdateModal(true);
   const cl = $('#btnUpdClose'); if (cl) cl.onclick = () => closeUpdateModal(false);
+  const cs = $('#btnClearSkip');
+  if (cs) cs.onclick = async () => {
+    const ok = await setSetting('update_skipped_version', '', { silent: true });
+    if (ok) { toast('已恢复该版本的自动更新提醒', 'ok'); renderUpdateSection(); }
+  };
   const m = $('#updateModal');
   if (m) m.addEventListener('click', (e) => { if (e.target.id === 'updateModal') closeUpdateModal(false); });
   const au = $('#setAutoUpdate');
@@ -2252,6 +2536,7 @@ function appConfirm(opts = {}) {
   const m = $('#confirmModal');
   if (!m) return Promise.resolve(window.confirm(opts.message || opts.title || '确认？'));
   return new Promise((resolve) => {
+    state.modalReturnFocus = document.activeElement;
     confirmOpen = true;
     confirmResolve = resolve;
     const t = $('#confirmTitle'); if (t) t.textContent = opts.title || '请确认';
@@ -2274,6 +2559,8 @@ function resolveConfirm(val) {
   const fn = confirmResolve;
   confirmResolve = null;
   if (fn) fn(!!val);
+  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
+  state.modalReturnFocus = null;
 }
 function bindConfirm() {
   const ok = $('#btnConfirmOk'); if (ok) ok.onclick = () => resolveConfirm(true);
@@ -2295,7 +2582,7 @@ function bindCloseModal() {
   window.__onCloseRequest = () => {
     const active = (state.jobs || []).filter((x) => ['running', 'queued'].includes(x.status)).length;
     const sub = $('#closeSub');
-    if (sub) sub.textContent = `${active} 个任务进行中 · 最小化到托盘后后台继续`;
+    if (sub) sub.textContent = `${active} 个任务进行中 · 最小化到托盘后台继续；暂停并退出会保留临时文件，重启后点击「继续」续传`;
     m.classList.remove('hidden');
     m.setAttribute('aria-hidden', 'false');
   };
@@ -2310,12 +2597,18 @@ async function renderLoginProfiles() {
   if (!plats.length) { box.innerHTML = ''; return; }
   box.innerHTML = plats.map((p) => {
     const active = p.profiles.find((x) => x.active) || p.profiles[0];
-    return `<div class="lp-row"><span class="lp-plat">${esc(p.platform)}</span><select class="input lp-sel" data-lp-plat="${esc(p.platform)}">${p.profiles.map((x) => `<option value="${esc(x.id)}" ${x.id === active.id ? 'selected' : ''}>${esc(x.label)}${x.saved_at ? ' · ' + esc(x.saved_at) : ''}</option>`).join('')}</select><button type="button" class="btn ghost sm danger" data-lp-del="${esc(p.platform)}" data-lp-id="${esc(active.id)}">删除</button></div>`;
+    return `<div class="lp-row"><span class="lp-plat">${esc(p.platform)}</span><select class="input lp-sel" data-lp-plat="${esc(p.platform)}">${p.profiles.map((x) => `<option value="${esc(x.id)}" ${x.id === active.id ? 'selected' : ''}>${esc(x.label)}${x.saved_at ? ' · ' + esc(x.saved_at) : ''}</option>`).join('')}</select><button type="button" class="btn ghost sm danger" data-lp-del="${esc(p.platform)}">删除</button></div>`;
   }).join('');
   $$('#loginProfiles .lp-sel').forEach((sel) => {
+    sel.dataset.prev = sel.value;
     sel.onchange = async () => {
+      const want = sel.value;
+      sel.disabled = true;
+      const row = sel.closest('.lp-row');
+      const delBtn = row && row.querySelector('[data-lp-del]');
+      if (delBtn) delBtn.disabled = true;
       let rr = null;
-      try { rr = await api('switch_profile', sel.dataset.lpPlat, sel.value); } catch (e) { rr = null; }
+      try { rr = await api('switch_profile', sel.dataset.lpPlat, want); } catch (e) { rr = null; }
       if (rr && rr.ok) {
         if (rr.settings) state.settings = rr.settings;
         if (rr.overview) state.loginInfo = rr.overview;
@@ -2323,14 +2616,21 @@ async function renderLoginProfiles() {
         renderPlatforms();
         await renderLoginProfiles();
         toast('已切换账号', 'ok');
-      } else toast('切换失败', 'err');
+      } else {
+        sel.value = sel.dataset.prev || '';
+        sel.disabled = false;
+        if (delBtn) delBtn.disabled = false;
+        toast((rr && rr.message) || '切换失败', 'err');
+      }
     };
   });
   $$('#loginProfiles [data-lp-del]').forEach((b) => {
     b.onclick = async () => {
       const row = b.closest('.lp-row');
       const sel = row && row.querySelector('select');
-      const label = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : b.dataset.lpId;
+      const targetId = sel ? sel.value : '';
+      if (!targetId) return;
+      const label = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : targetId;
       const ok = await appConfirm({
         title: `删除 ${b.dataset.lpDel} 账号？`,
         message: `将删除该平台保存的账号档案「${label}」，删除后需要重新登录。`,
@@ -2338,7 +2638,7 @@ async function renderLoginProfiles() {
       });
       if (!ok) return;
       let rr = null;
-      try { rr = await api('delete_profile', b.dataset.lpDel, b.dataset.lpId); } catch (e) { rr = null; }
+      try { rr = await api('delete_profile', b.dataset.lpDel, targetId); } catch (e) { rr = null; }
       if (rr && rr.ok) {
         if (rr.settings) state.settings = rr.settings;
         if (rr.overview) state.loginInfo = rr.overview;
@@ -2346,6 +2646,8 @@ async function renderLoginProfiles() {
         renderPlatforms();
         await renderLoginProfiles();
         toast('已删除账号', 'ok');
+      } else {
+        toast((rr && rr.message) || '删除失败', 'err');
       }
     };
   });
@@ -2362,42 +2664,30 @@ async function checkLoginHealth() {
     return;
   }
   const plats = r.platforms || {};
+  state.health = plats;
   const keys = Object.keys(plats);
+  renderLoginStatus();
+  renderPlatforms();
   if (!keys.length) {
-    if (out) { out.className = 'hint-inline'; out.textContent = '未识别到已登录平台'; }
-    toast('未识别到已登录平台', 'warn');
+    if (out) { out.className = 'hint-inline'; out.textContent = '未识别到已保存 Cookie 的平台'; }
+    toast('未识别到已保存 Cookie 的平台', 'warn');
     return;
   }
   const expired = keys.filter((k) => plats[k].checked && plats[k].valid === false);
   const verified = keys.filter((k) => plats[k].checked && plats[k].valid === true);
-  const unchecked = keys.filter((k) => !plats[k].checked);
+  const failed = keys.filter((k) => !plats[k].checked && plats[k].reason === 'network');
+  const unchecked = keys.filter((k) => !plats[k].checked && plats[k].reason !== 'network');
   const accounts = verified.map((k) => plats[k].account || k);
+  const parts = [];
   let cls = 'hint-inline';
-  let txt = '';
-  let toastMsg = '';
-  let toastType = 'ok';
-  if (expired.length) {
-    cls += ' err';
-    txt = '已过期：' + expired.join('、');
-    if (unchecked.length) txt += ` · ${unchecked.join('、')} 暂不支持在线校验`;
-    toastMsg = '登录已过期：' + expired.join('、');
-    toastType = 'err';
-  } else if (verified.length) {
-    cls += ' ok';
-    txt = '已验证有效' + (accounts.length ? ' · ' + accounts.join('、') : '');
-    if (unchecked.length) {
-      txt += ` · ${unchecked.join('、')} 暂不支持在线校验`;
-      toastMsg = `已验证 ${verified.length} 个平台有效，${unchecked.length} 个平台暂不支持在线校验`;
-    } else {
-      toastMsg = '登录态正常';
-    }
-  } else {
-    txt = `${unchecked.join('、')} 暂不支持在线校验`;
-    toastMsg = '已保存登录态，但暂不支持在线校验有效性';
-    toastType = 'warn';
-  }
+  if (expired.length) { cls += ' err'; parts.push('已失效/过期：' + expired.join('、')); }
+  if (verified.length) { cls += ' ok'; parts.push('已验证有效：' + (accounts.join('、') || verified.join('、'))); }
+  if (failed.length) { cls += ' err'; parts.push('在线校验失败（网络）：' + failed.join('、')); }
+  if (unchecked.length) parts.push('已保存未验证（暂不支持在线校验）：' + unchecked.join('、'));
+  const txt = parts.join(' · ');
   if (out) { out.className = cls; out.textContent = txt; }
-  toast(toastMsg, toastType);
+  const toastType = expired.length || failed.length ? 'err' : (verified.length ? 'ok' : 'warn');
+  toast(txt, toastType);
 }
 
 function bindExtraSettings() {
@@ -2430,6 +2720,12 @@ function bindExtraSettings() {
   };
   const health = $('#btnCheckHealth');
   if (health) health.onclick = () => checkLoginHealth();
+  const testCk = $('#btnTestCookies');
+  if (testCk) testCk.onclick = async () => {
+    let r = null;
+    try { r = await api('test_cookies'); } catch (e) { r = { ok: false, message: '测试失败：' + e }; }
+    toast((r && r.message) || '测试完成', r && r.ok ? (r.verified ? 'ok' : 'warn') : 'err');
+  };
   const clipReset = $('#btnClipReset');
   if (clipReset) clipReset.onclick = async () => {
     try { await api('clipboard_clear_ignored'); } catch (e) { /* ignore */ }
@@ -2439,7 +2735,33 @@ function bindExtraSettings() {
   if (cc) cc.onclick = async () => {
     let r = null;
     try { r = await api('cleanup_cache'); } catch (e) { r = null; }
-    toast((r && r.message) || '已清理', 'ok');
+    toast((r && r.message) || '已清理', r && r.ok ? 'ok' : 'warn');
+  };
+  const ed = $('#btnExportDiagnostics');
+  if (ed) ed.onclick = async () => {
+    let r = null;
+    try { r = await api('export_diagnostics'); } catch (e) { r = null; }
+    if (r && r.ok) toast(r.message || '诊断包已导出（已脱敏）', 'ok');
+    else toast((r && r.message) || '导出已取消', 'warn');
+  };
+  const pt = $('#btnPinTaskbar');
+  if (pt) pt.onclick = async () => {
+    let r = null;
+    try { r = await api('pin_taskbar'); } catch (e) { r = null; }
+    toast((r && r.message) || '操作完成', r && r.ok && r.pinned ? 'ok' : 'warn');
+  };
+  const uc = $('#btnUpdateCore');
+  if (uc) uc.onclick = async () => {
+    if (uc.disabled) return;
+    uc.disabled = true;
+    const old = uc.textContent;
+    uc.textContent = '更新中…';
+    let r = null;
+    try { r = await api('update_ytdlp'); } catch (e) { r = { ok: false, message: '更新失败：' + e }; }
+    uc.disabled = false;
+    uc.textContent = old;
+    if (r && r.settings) state.settings = r.settings;
+    toast((r && r.message) || '更新完成', r && r.ok ? 'ok' : 'err');
   };
   const es = $('#btnExportSettings');
   if (es) es.onclick = async () => {
@@ -2456,7 +2778,7 @@ function bindExtraSettings() {
       applyTheme();
       applySettingsToUI();
       renderUpdateSection();
-      toast('设置已导入', 'ok');
+      toast(r.message || '设置已导入', 'ok');
     } else toast((r && r.message) || '已取消', 'warn');
   };
   const rs = $('#btnResetSettings');
@@ -2519,6 +2841,7 @@ function renderWelcomeStep() {
   const done = $('#btnWelcomeDone'); if (done) done.classList.toggle('hidden', welcomeStep < WELCOME_TOTAL - 1);
 }
 function openWelcome() {
+  state.modalReturnFocus = document.activeElement;
   welcomeOpen = true;
   welcomeStep = 0;
   renderWelcomeStep();
@@ -2535,6 +2858,8 @@ function closeWelcome(done) {
     state.settings.onboarded = true;
     setSetting('onboarded', true, { silent: true });
   }
+  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
+  state.modalReturnFocus = null;
 }
 function welcomeNext() {
   if (welcomeStep < WELCOME_TOTAL - 1) { welcomeStep += 1; renderWelcomeStep(); }
@@ -2548,6 +2873,7 @@ function bindWelcome() {
   const cl = $('#btnWelcomeClose'); if (cl) cl.onclick = () => closeWelcome(true);
   const next = $('#btnWelcomeNext'); if (next) next.onclick = () => welcomeNext();
   const prev = $('#btnWelcomePrev'); if (prev) prev.onclick = () => welcomePrev();
-  // overlay click intentionally does nothing: the guide can only be closed via X / finishing the steps
+  const wm = $('#welcomeModal');
+  if (wm) wm.addEventListener('click', (e) => { if (e.target.id === 'welcomeModal') closeWelcome(true); });
   const help = $('#btnHelp'); if (help) help.onclick = () => openWelcome();
 }

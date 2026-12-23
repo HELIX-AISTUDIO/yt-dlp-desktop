@@ -68,7 +68,9 @@ def test_manifest_url_order(monkeypatch):
     assert any("raw.githubusercontent.com" in u for u in urls)
     assert any("cdn.jsdelivr.net" in u for u in urls)
     monkeypatch.setenv("YTDLP_UPDATE_MANIFEST_URL", "http://127.0.0.1:9/version.json")
-    assert app._update_manifest_urls()[0] == "http://127.0.0.1:9/version.json"
+    assert all("127.0.0.1" not in u for u in app._update_manifest_urls())
+    monkeypatch.setenv("YTDLP_UPDATE_MANIFEST_URL", "https://example.test/version.json")
+    assert app._update_manifest_urls()[0] == "https://example.test/version.json"
 
 
 def test_normalize_settings():

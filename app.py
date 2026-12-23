@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import ctypes
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -12,8 +15,10 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
@@ -23,8 +28,16 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.3.5"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
+UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
+YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
+VERSION_RE = re.compile(r"^\d{1,6}(?:\.\d{1,6}){0,3}(?:[-+][0-9A-Za-z.-]{1,30})?$")
+MAX_ZIP_MEMBERS = 5000
+MAX_ZIP_TOTAL = 600 * 1024 * 1024
+MAX_ZIP_MEMBER = 200 * 1024 * 1024
+MAX_EXTRACT_TEXT = 2 * 1024 * 1024
+MAX_WS_FRAME = 4 * 1024 * 1024
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -69,14 +82,22 @@ def _resource(rel: str) -> Path:
 def _resolve_bin(name: str):
     """Locate a bundled or system binary (yt-dlp.exe, ffmpeg.exe, deno.exe ...)."""
     cands = []
-    if getattr(sys, "frozen", False):
-        cands += [_app_dir() / "bin", _app_dir() / "_internal" / "bin"]
-    cands.append(_app_dir() / "bin")
-    for base in (_app_dir(), Path(__file__).resolve().parent):
-        try:
-            cands.extend([base, *base.parents])
-        except OSError:
-            pass
+    frozen = bool(getattr(sys, "frozen", False))
+    if frozen:
+        # Packaged builds must only trust binaries shipped inside their own app dir.
+        cands += [_app_dir() / "bin", _app_dir() / "_internal" / "bin", _app_dir()]
+    else:
+        cands.append(_app_dir() / "bin")
+        cands.append(_app_dir() / "cli")
+        for base in (_app_dir(), Path(__file__).resolve().parent, Path.cwd()):
+            try:
+                cands.append(base)
+                cands.append(base / "cli")
+                for p in base.parents:
+                    cands.append(p)
+                    cands.append(p / "cli")
+            except OSError:
+                pass
     seen = set()
     for c in cands:
         try:
@@ -138,12 +159,176 @@ UI_STATE_PATH = DATA_DIR / "ui_state.json"
 LOG_PATH = DATA_DIR / "app.log"
 
 
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:[^=&\s\"']*?(?:token|sign|sig|key|auth|expire|credential|session|jwt|"
+    r"secret|password|passwd|pwd|vd_source|ssig|stoken|ticket|nonce|cookie)[^=&\s\"']*)=)[^&\s\"']+"
+)
+_HEADER_SECRET_RE = re.compile(
+    r"(?im)(\b(?:cookie|set-cookie|authorization|proxy-authorization|x-cookie|x-api-key)\s*[:=]\s*)[^\r\n]+"
+)
+_RESERVED_WIN_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.I)
+
+
 def _redact_text(text):
-    """Mask credentials embedded in proxy URLs and signed query parameters before logging/exporting."""
+    """Mask credentials, signed query parameters, auth headers and local usernames."""
     t = str(text or "")
     t = re.sub(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^:@/\s]+):([^@/\s]+)@", r"\1***:***@", t)
-    t = re.sub(r"(?i)([?&](?:token|sign|signature|sig|key|auth|expires|vd_source|ssig|stoken|access_token)=)[^&\s\"']+", r"\1***", t)
+    t = re.sub(r"(?<![A-Za-z0-9+.\-])([^\s:@/\"'<>]+):([^\s@/\"'<>]+)@(?=[A-Za-z0-9.\-]+(?::\d+)?(?=[/\s\"']|$))",
+               r"***:***@", t)
+    t = _QUERY_SECRET_RE.sub(r"\1***", t)
+    t = _HEADER_SECRET_RE.sub(r"\1***", t)
+    t = re.sub(r"(?i)([A-Z]:\\Users\\)([^\\/\s\"']+)", r"\1***", t)
     return t
+
+
+def _redact_deep(obj):
+    if isinstance(obj, dict):
+        return {str(k): _redact_deep(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_redact_deep(v) for v in obj]
+    if isinstance(obj, str):
+        return _redact_text(obj)
+    return obj
+
+
+def _url_summary(url):
+    try:
+        u = urllib.parse.urlsplit(str(url or ""))
+        if u.scheme in ("http", "https") and u.hostname:
+            return f"{u.scheme}://{u.hostname}{u.path or '/'}"
+    except Exception:  # noqa: BLE001
+        pass
+    return _redact_text(url)[:200]
+
+
+def _valid_version(value):
+    return bool(VERSION_RE.fullmatch(str(value or "").strip().lstrip("vV")))
+
+
+def _valid_update_url(url):
+    raw = str(url or "").strip()
+    try:
+        u = urllib.parse.urlsplit(raw)
+    except Exception:  # noqa: BLE001
+        return False
+    return (
+        u.scheme == "https"
+        and (u.hostname or "").lower() == "github.com"
+        and u.port in (None, 443)
+        and not u.username and not u.password
+        and not u.query and not u.fragment
+        and raw.startswith(UPDATE_URL_PREFIX)
+    )
+
+
+def _valid_ytdlp_update_url(url):
+    raw = str(url or "").strip()
+    try:
+        u = urllib.parse.urlsplit(raw)
+    except Exception:  # noqa: BLE001
+        return False
+    return (
+        u.scheme == "https"
+        and (u.hostname or "").lower() == "github.com"
+        and u.port in (None, 443)
+        and not u.username and not u.password
+        and not u.query and not u.fragment
+        and raw.startswith(YTDLP_UPDATE_URL_PREFIX)
+    )
+
+
+def _validate_filename_template(template):
+    ft = str(template or "").strip()
+    if not ft or len(ft) > 120 or "%(" not in ft:
+        return False
+    if any(ch in ft for ch in ("/", "\\", ":", "\x00", "\r", "\n")):
+        return False
+    if ft.strip(" .") in ("", ".", ".."):
+        return False
+    root = re.split(r"%\(", ft, 1)[0].strip(" .")
+    if root and _RESERVED_WIN_RE.match(root):
+        return False
+    for seg in re.split(r"%\([^)]*\)[^%]*", ft):
+        lead = seg.strip(" .")
+        if lead and _RESERVED_WIN_RE.match(lead):
+            return False
+    return True
+
+
+def _parse_sections_strict(raw):
+    """Validate a clip range like 00:30-02:10 or 1:02:03-1:03:04; return normalized text or None."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*-\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
+    if not m:
+        return None
+    g = m.groups()
+
+    def _valid(a, b, c):
+        if int(b) >= 60:
+            return False
+        return c is None or int(c) < 60
+
+    def _sec(a, b, c):
+        return int(a) * 3600 + int(b) * 60 + int(c) if c is not None else int(a) * 60 + int(b)
+
+    if not _valid(g[0], g[1], g[2]) or not _valid(g[3], g[4], g[5]):
+        return None
+    if _sec(g[0], g[1], g[2]) >= _sec(g[3], g[4], g[5]):
+        return None
+    return re.sub(r"\s+", "", s)
+
+
+def _safe_extract_zip(zip_path, dest, max_total=MAX_ZIP_TOTAL, max_members=MAX_ZIP_MEMBERS,
+                      max_member=MAX_ZIP_MEMBER):
+    """Extract a trusted update archive with explicit traversal, symlink and size limits."""
+    dest = Path(dest).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = zf.infolist()
+        if len(infos) > max_members:
+            raise RuntimeError("更新包文件数量超过限制")
+        declared = 0
+        clean_names = []
+        for info in infos:
+            raw = str(info.filename or "")
+            name = raw.replace("\\", "/")
+            if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+                raise RuntimeError("更新包内存在绝对路径")
+            parts = [p for p in name.split("/") if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise RuntimeError("更新包内存在路径穿越条目")
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise RuntimeError("更新包内不允许符号链接")
+            if info.file_size > max_member:
+                raise RuntimeError("更新包单个文件过大")
+            declared += int(info.file_size or 0)
+            if declared > max_total:
+                raise RuntimeError("更新包解压体积超过限制")
+            clean_names.append((info, parts))
+        total = 0
+        for info, parts in clean_names:
+            if not parts:
+                continue
+            target = dest.joinpath(*parts).resolve()
+            if target != dest and dest not in target.parents:
+                raise RuntimeError("更新包解压路径越界")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as out:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_total:
+                        raise RuntimeError("更新包解压体积超过限制")
+                    out.write(chunk)
+    return dest
 
 
 def load_ui_state():
@@ -195,19 +380,230 @@ def _child_env():
     return env
 
 
-def run_capture(args, timeout=60):
+def _restrict_acl(path):
+    """Best-effort explicit DACL (current user + SYSTEM) for files containing cookies/accounts/settings."""
+    if os.name != "nt":
+        return
     try:
-        p = subprocess.run(
-            args, capture_output=True, timeout=timeout,
+        if not Path(path).exists():
+            return
+        user = (os.environ.get("USERNAME") or "").strip()
+        cmd = ["icacls", str(path), "/inheritance:r"]
+        if user:
+            cmd += ["/grant:r", f"{user}:(F)"]
+        cmd += ["/grant:r", "*S-1-5-18:(F)"]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=CREATE_NO_WINDOW, timeout=10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cleanup_partial_files(target):
+    """Remove yt-dlp partial/fragment files for a cancelled job (never touches unrelated files)."""
+    if not target:
+        return 0
+    try:
+        p = Path(str(target))
+    except Exception:  # noqa: BLE001
+        return 0
+    candidates = []
+    if p.is_file():
+        candidates.append(p)
+    for suffix in (".part", ".ytdl"):
+        q = Path(str(p) + suffix)
+        if q.is_file():
+            candidates.append(q)
+    try:
+        parent = p.parent
+        if parent.is_dir():
+            for pat in (p.name + ".part*", p.name + ".ytdl*"):
+                candidates.extend(parent.glob(pat))
+    except Exception:  # noqa: BLE001
+        pass
+    removed = 0
+    seen = set()
+    for c in candidates:
+        try:
+            key = str(c).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if c.is_file():
+                c.unlink(missing_ok=True)
+                removed += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return removed
+
+
+class _WinJob:
+    """Best-effort Windows Job Object so cancellation/timeout terminates the whole process tree."""
+
+    def __init__(self):
+        self.handle = None
+        self._k32 = None
+        if os.name != "nt":
+            return
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.AssignProcessToJobObject.restype = ctypes.c_bool
+            k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            k32.TerminateJobObject.restype = ctypes.c_bool
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_bool
+            self._k32 = k32
+            self.handle = k32.CreateJobObjectW(None, None)
+        except Exception:  # noqa: BLE001
+            self.handle = None
+
+    def assign(self, proc):
+        if not self.handle or not self._k32:
+            return False
+        try:
+            handle = int(getattr(proc, "_handle", 0) or 0)
+            if not handle:
+                return False
+            return bool(self._k32.AssignProcessToJobObject(self.handle, handle))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def terminate(self):
+        if self.handle and self._k32:
+            try:
+                self._k32.TerminateJobObject(self.handle, 1)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def close(self):
+        if self.handle and self._k32:
+            try:
+                self._k32.CloseHandle(self.handle)
+            except Exception:  # noqa: BLE001
+                pass
+        self.handle = None
+        self._k32 = None
+
+
+def _attach_proc_job(proc):
+    try:
+        job = _WinJob()
+        if job.handle:
+            job.assign(proc)
+            proc._job = job
+            return job
+        job.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _close_proc_job(proc):
+    if proc is None:
+        return
+    job = getattr(proc, "_job", None)
+    if job is not None:
+        try:
+            job.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc._job = None
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _terminate_process(proc, timeout=6):
+    """Terminate a Windows process tree; Job Object + taskkill, fall back to proc.kill."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    job = getattr(proc, "_job", None)
+    if job is not None:
+        try:
+            job.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    pid = getattr(proc, "pid", None)
+    if pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(int(pid))],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW, timeout=min(10, max(2, int(timeout))),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.wait(timeout=max(1, int(timeout)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def run_capture(args, timeout=60, on_start=None):
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
             creationflags=CREATE_NO_WINDOW, env=_child_env(),
-            encoding="utf-8", errors="replace",
+            text=True, encoding="utf-8", errors="replace",
         )
-        out = (p.stdout or "") + "\n" + (p.stderr or "")
-        return p.returncode, out
-    except subprocess.TimeoutExpired:
-        return -9, "ERROR: 操作超时（timeout）"
+        _attach_proc_job(proc)
+        if on_start is not None:
+            try:
+                on_start(proc)
+            except Exception:  # noqa: BLE001
+                pass
+        out_chunks = []
+        err_chunks = []
+
+        def _reader(stream, bucket):
+            try:
+                for chunk in iter(lambda: stream.read(4096), ""):
+                    bucket.append(chunk)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        t_out = threading.Thread(target=_reader, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_reader, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        timed_out = False
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while proc.poll() is None:
+            if time.monotonic() > deadline:
+                timed_out = True
+                _terminate_process(proc)
+                break
+            time.sleep(0.03)
+        t_out.join(timeout=0.6)
+        t_err.join(timeout=0.6)
+        out = "".join(out_chunks) + "\n" + "".join(err_chunks)
+        if timed_out:
+            return -9, (out.rstrip() + "\nERROR: 操作超时（timeout）").strip()
+        return (proc.returncode if proc.returncode is not None else -1), out
     except Exception as e:  # noqa: BLE001
+        if proc is not None and proc.poll() is None:
+            _terminate_process(proc)
         return -1, f"ERROR: {e}"
+    finally:
+        _close_proc_job(proc)
 
 
 def detect_runtimes():
@@ -362,22 +758,33 @@ def pick_thumb(info):
         thumbs = info.get("thumbnails") or []
         if thumbs:
             th = thumbs[-1].get("url")
-    if th and th.startswith("http://"):
+    th = str(th or "").strip()
+    if th.startswith("http://"):
         th = "https://" + th[len("http://"):]
-    return th or ""
+    if not re.match(r"^https://[^\s\"'<>]+$", th, re.I):
+        return ""
+    return th
 
 
 def normalize_url(url):
-    url = (url or "").strip().strip('"').strip("'")
-    if not url:
+    raw = str(url or "").strip().strip('"').strip("'")
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00", "\t")):
         return ""
-    m = re.match(r"^(BV[0-9A-Za-z]{10})(\?.*)?$", url)
+    m = re.match(r"^(BV[0-9A-Za-z]{10})(\?.*)?$", raw)
     if m:
-        return "https://www.bilibili.com/video/" + url
-    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
-        return url
-    if re.match(r"^[\w-]+(\.[\w-]+)+(\S*)$", url):
-        return "https://" + url
+        return "https://www.bilibili.com/video/" + raw
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
+        try:
+            u = urllib.parse.urlsplit(raw)
+            if u.scheme.lower() not in ("http", "https") or not u.hostname:
+                return ""
+            if any(ch.isspace() for ch in raw):
+                return ""
+            return raw
+        except Exception:  # noqa: BLE001
+            return ""
+    if re.match(r"^[\w-]+(\.[\w-]+)+(\S*)$", raw):
+        return "https://" + raw
     return ""
 
 
@@ -426,17 +833,23 @@ def build_qualities(info):
             return (f.get("tbr") or f.get("vbr") or 0, compat)
 
         best = max(cands, key=score)
-        fid = str(best.get("format_id"))
+        raw_fid = str(best.get("format_id") or "")
+        fid_ok = bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", raw_fid))
+        raw_aid = str((best_audio or {}).get("format_id") or "")
+        aid_ok = bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", raw_aid))
         has_audio = best.get("acodec") not in (None, "none")
         vsize = size_of(best)
-        if has_audio:
-            selector = f"{fid}/best[height<={h}]/best"
+        if not fid_ok:
+            selector = f"best[height<={h}]/best"
             total = vsize
-        elif best_audio:
-            selector = f"{fid}+{best_audio['format_id']}/{fid}/best[height<={h}]/best"
+        elif has_audio:
+            selector = f"{raw_fid}/best[height<={h}]/best"
+            total = vsize
+        elif best_audio and aid_ok:
+            selector = f"{raw_fid}+{raw_aid}/{raw_fid}/best[height<={h}]/best"
             total = (vsize + size_of(best_audio)) if vsize else 0
         else:
-            selector = f"{fid}/best[height<={h}]/best"
+            selector = f"{raw_fid}/best[height<={h}]/best"
             total = vsize
         tag = ""
         if h >= 2160:
@@ -487,6 +900,7 @@ DEFAULT_SETTINGS = {
     "handled_urls": [],
     "profiles": {},
     "active_profiles": {},
+    "clipboard_watch": True,
 }
 
 
@@ -497,10 +911,13 @@ def _normalize_settings(s):
         s["rate_limit"] = ""
     s["auto_retry"] = bool(s.get("auto_retry", True))
     s["embed_subs"] = bool(s.get("embed_subs", False))
+    s["clipboard_watch"] = bool(s.get("clipboard_watch", True))
+    proxy = str(s.get("proxy") or "").strip()
+    s["proxy"] = proxy if (not proxy or re.match(r"^(https?|socks5h?)://[^\s]+$", proxy, re.I)) else ""
     sl = str(s.get("sub_langs") or "").strip()[:80]
     s["sub_langs"] = sl or "zh.*,en.*"
     ft = str(s.get("filename_template") or "").strip()[:120]
-    s["filename_template"] = ft if ft and "%(" in ft else DEFAULT_SETTINGS["filename_template"]
+    s["filename_template"] = ft if _validate_filename_template(ft) else DEFAULT_SETTINGS["filename_template"]
     if s.get("last_page") not in ("download", "platforms", "settings"):
         s["last_page"] = "download"
     geom = s.get("window_geom")
@@ -584,12 +1001,20 @@ def load_settings():
 
 
 def save_settings_file(s):
+    """Atomically persist settings. Returns True on success so callers never report false success."""
+    tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
     try:
-        tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
         tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, SETTINGS_PATH)
+        _restrict_acl(SETTINGS_PATH)
+        return True
     except Exception as e:  # noqa: BLE001
         log("save settings failed:", e)
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
 
 ERROR_HINTS = [
@@ -616,6 +1041,13 @@ ERROR_HINTS = [
     ("http error 403", "服务器拒绝访问（403）：可能需要登录 Cookie，或该链接已失效。"),
     ("http error 429", "请求过于频繁（429），请稍后再试。"),
     ("http error 404", "资源不存在（404）：链接可能已失效。"),
+    ("http error 407", "代理认证失败（407）：请检查代理账号、密码与类型。"),
+    ("proxy authentication", "代理认证失败：请检查代理账号、密码与类型。"),
+    ("tunnel connection failed", "代理连接失败：请检查设置中的代理地址是否正确。"),
+    ("no space left", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
+    ("disk full", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
+    ("not enough space", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
+    ("errno 28", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
     ("unable to download webpage", "网络请求失败：请检查网络连接，或在设置中填写代理地址。"),
     ("failed to resolve", "无法解析域名：请检查网络连接或代理设置。"),
     ("getaddrinfo failed", "无法解析域名：请检查网络连接或代理设置。"),
@@ -643,28 +1075,40 @@ def classify_error(text):
     if not friendly:
         friendly = "解析/下载失败，请查看下方详情。"
     kind, action = "other", ""
+    login_keys = ("sign in to confirm", "please sign in", "login required", "sign in if you",
+                  "you need to log in", "not a bot", "private video", "this video is private",
+                  "members-only", "members only", "no cookies found", "failed to decrypt",
+                  "could not copy chrome cookie database", "failed to get cookies", "cookie database")
     if any(k in low for k in ("drm", "protected by drm")):
         kind, action = "drm", ""
-    elif any(k in low for k in ("sign in", "login required", "log in", "not a bot", "private video",
-                                 "members-only", "members only", "no cookies found", "failed to decrypt", "cookie")):
-        kind, action = "login", "login"
-    elif any(k in low for k in ("not available in your country", "blocked it in your country", "not available from your location")):
+    elif any(k in low for k in ("not available in your country", "blocked it in your country",
+                                 "not available from your location")):
         kind, action = "geo", "proxy"
+    elif any(k in low for k in ("proxyerror", "unable to connect to proxy", "http error 407",
+                                 "tunnel connection failed", "proxy authentication")):
+        kind, action = "proxy", "proxy"
     elif any(k in low for k in ("http error 429", "too many requests", "rate limit", "rate-limit")):
         kind, action = "rate", "retry"
     elif "unsupported url" in low:
         kind, action = "unsupported", ""
-    elif any(k in low for k in ("no space left", "disk full", "not enough space")):
-        kind, action = "disk", "settings"
-    elif any(k in low for k in ("http error 404", "video unavailable", "removed by the uploader", "has been removed", "does not exist")):
+    elif any(k in low for k in ("no space left", "disk full", "not enough space", "errno 28")):
+        kind, action = "disk", "output"
+    elif any(k in low for k in ("this live event will begin", "premieres in", "is not yet available")):
+        kind, action = "live", ""
+    elif any(k in low for k in login_keys):
+        kind, action = "login", "login"
+    elif any(k in low for k in ("http error 403", "http error 401")):
+        kind, action = "forbidden", "retry"
+    elif any(k in low for k in ("http error 404", "video unavailable", "removed by the uploader",
+                                 "has been removed", "does not exist")):
         kind, action = "notfound", ""
     elif any(k in low for k in ("requested format is not available", "no video formats found")):
         kind, action = "format", "retry"
     elif any(k in low for k in ("timed out", "timeout", "unable to download webpage", "failed to resolve",
                                  "getaddrinfo", "connection refused", "connection reset", "connection aborted",
-                                 "http error 5", "proxyerror", "unable to connect to proxy", "network is unreachable")):
+                                 "http error 5", "network is unreachable")):
         kind, action = "network", "retry"
-    return {"friendly": friendly, "detail": trim_detail(raw), "kind": kind, "action": action}
+    return {"friendly": friendly, "detail": trim_detail(_redact_text(raw)), "kind": kind, "action": action}
 
 
 def friendly_error(text):
@@ -714,6 +1158,8 @@ class DownloadManager:
         self.order = []
         self.pending = deque()
         self.running = 0
+        self._retry_timers = {}
+        self.restored_count = 0
         self._persist_path = DATA_DIR / "jobs.json"
         self._load_history()
         threading.Thread(target=self._schedule_loop, daemon=True).start()
@@ -731,7 +1177,8 @@ class DownloadManager:
                 j = {k: v for k, v in raw.items() if not str(k).startswith("_")}
                 if j.get("status") in ("running", "queued"):
                     j["status"] = "paused"
-                    j["stage"] = "已中断，可继续下载"
+                    j["stage"] = "已暂停（上次退出时中断，点击继续可恢复）"
+                    self.restored_count += 1
                 j.setdefault("error_kind", "")
                 j.setdefault("error_action", "")
                 j.setdefault("attempts", 0)
@@ -752,6 +1199,7 @@ class DownloadManager:
             tmp = self._persist_path.with_name(self._persist_path.name + ".tmp")
             tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self._persist_path)
+            _restrict_acl(self._persist_path)
         except Exception as e:  # noqa: BLE001
             log("persist jobs failed:", str(e)[:80])
 
@@ -764,9 +1212,11 @@ class DownloadManager:
             for j in self.jobs.values():
                 if j.get("status") == "queued":
                     j["status"] = "paused"
-                    j["stage"] = "已中断，可继续下载"
+                    j["stage"] = "已暂停（重启后可继续）"
                 elif j.get("status") == "running":
                     j["_pause"] = True
+                    j["status"] = "paused"
+                    j["stage"] = "已暂停（重启后可继续）"
             self._persist_locked()
 
     def has_active(self):
@@ -796,22 +1246,28 @@ class DownloadManager:
                 self.running += 1
             threading.Thread(target=self._run_job, args=(jid,), daemon=True).start()
 
-    def add_job(self, spec):
+    def add_job(self, spec, persist=True):
+        if not isinstance(spec, dict):
+            return None
+        url = spec.get("url")
+        if not isinstance(url, str) or not url.strip() or len(url) > 4096:
+            return None
+        url = url.strip()
         jid = uuid.uuid4().hex[:10]
         mode = spec.get("mode") if spec.get("mode") in ("video", "audio", "subs", "thumb") else "video"
         default_label = {"audio": "音频", "subs": "仅字幕", "thumb": "仅封面"}.get(mode, "最佳画质")
         job = {
             "id": jid,
-            "url": spec.get("url", ""),
-            "title": spec.get("title") or "未命名视频",
-            "uploader": spec.get("uploader") or "",
-            "thumbnail": spec.get("thumbnail") or "",
+            "url": url,
+            "title": str(spec.get("title") or "未命名视频")[:500],
+            "uploader": str(spec.get("uploader") or "")[:200],
+            "thumbnail": str(spec.get("thumbnail") or "")[:2000],
             "mode": mode,
-            "selector": spec.get("selector") or "bv*+ba/b",
-            "quality_label": spec.get("quality_label") or default_label,
+            "selector": str(spec.get("selector") or "bv*+ba/b")[:300],
+            "quality_label": str(spec.get("quality_label") or default_label)[:120],
             "subtitles": bool(spec.get("subtitles")),
             "sections": str(spec.get("sections") or "").strip()[:40],
-            "extractor": spec.get("extractor") or "",
+            "extractor": str(spec.get("extractor") or "")[:100],
             "status": "queued",
             "stage": "",
             "percent": 0.0,
@@ -831,27 +1287,50 @@ class DownloadManager:
             self.jobs[jid] = job
             self.order.insert(0, jid)
             self.pending.append(jid)
-            self._persist_locked()
+            if persist:
+                self._persist_locked()
             self.cv.notify_all()
         return jid
+
+    def _cancel_retry_timer(self, jid):
+        t = self._retry_timers.pop(jid, None)
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:  # noqa: BLE001
+                pass
 
     def retry_job(self, jid):
         with self.lock:
             j = self.jobs.get(jid)
             if not j:
                 return None
+            if j.get("status") in ("paused", "error", "canceled"):
+                return jid if self.resume_job(jid) else None
             spec = {k: j.get(k) for k in ("url", "title", "uploader", "thumbnail", "mode",
                                           "selector", "quality_label", "subtitles", "sections", "extractor")}
         return self.add_job(spec)
 
     def cancel_job(self, jid):
+        proc = None
         with self.cv:
             job = self.jobs.get(jid)
             if not job:
                 return
+            self._cancel_retry_timer(jid)
             if job["status"] == "queued":
                 job["status"] = "canceled"
                 job["stage"] = ""
+                self._persist_locked()
+                self.cv.notify_all()
+                return
+            if job["status"] == "error":
+                job["status"] = "canceled"
+                job["stage"] = ""
+                job["percent"] = 0.0
+                job["speed"] = ""
+                job["eta"] = ""
+                job.pop("_auto", None)
                 self._persist_locked()
                 self.cv.notify_all()
                 return
@@ -860,33 +1339,39 @@ class DownloadManager:
             job["_cancel"] = True
             proc = job.get("_proc")
         if proc is not None:
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=10,
-                )
-            except Exception as e:  # noqa: BLE001
-                log("taskkill failed:", e)
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
+            _terminate_process(proc)
 
     def dismiss_job(self, jid):
+        proc = None
         with self.cv:
             job = self.jobs.get(jid)
             if not job:
                 return
-            if job["status"] in ("running", "queued"):
+            self._cancel_retry_timer(jid)
+            if job["status"] == "queued":
+                self.jobs.pop(jid, None)
+                if jid in self.order:
+                    self.order.remove(jid)
+                try:
+                    self.pending.remove(jid)
+                except ValueError:
+                    pass
+                self._persist_locked()
+                self.cv.notify_all()
+                return
+            if job["status"] == "running":
                 job["_remove"] = True
-        if job and job["status"] in ("running", "queued"):
-            self.cancel_job(jid)
-            return
-        with self.cv:
-            self.jobs.pop(jid, None)
-            if jid in self.order:
-                self.order.remove(jid)
-            self._persist_locked()
+                job["_cancel"] = True
+                proc = job.get("_proc")
+            else:
+                self.jobs.pop(jid, None)
+                if jid in self.order:
+                    self.order.remove(jid)
+                self._persist_locked()
+                self.cv.notify_all()
+                return
+        if proc is not None:
+            _terminate_process(proc)
 
     def pause_job(self, jid):
         proc = None
@@ -905,14 +1390,7 @@ class DownloadManager:
             job["_pause"] = True
             proc = job.get("_proc")
         if proc is not None:
-            try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                               capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=10)
-            except Exception:  # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
+            _terminate_process(proc)
         return True
 
     def resume_job(self, jid):
@@ -923,6 +1401,7 @@ class DownloadManager:
             if job["status"] not in ("paused", "error", "canceled"):
                 return False
             was = job["status"]
+            self._cancel_retry_timer(jid)
             job["status"] = "queued"
             job["stage"] = "排队中…"
             job["error"] = ""
@@ -936,19 +1415,25 @@ class DownloadManager:
                 job["downloaded"] = 0
                 job["total"] = 0
                 job["filepath"] = ""
+                job["attempts"] = 0
             job.pop("_cancel", None)
             job.pop("_pause", None)
             job.pop("_remove", None)
+            job.pop("_auto", None)
             if jid not in self.pending:
                 self.pending.appendleft(jid)
             self._persist_locked()
             self.cv.notify_all()
         return True
 
+    def _fire_auto_requeue(self, jid):
+        self._cancel_retry_timer(jid)
+        self._auto_requeue(jid)
+
     def _auto_requeue(self, jid):
         with self.cv:
             job = self.jobs.get(jid)
-            if not job or job.get("status") != "error" or job.get("_remove"):
+            if not job or job.get("status") != "error" or job.get("_remove") or job.get("_cancel"):
                 return
             job["attempts"] = int(job.get("attempts") or 0) + 1
             job["status"] = "queued"
@@ -980,7 +1465,12 @@ class DownloadManager:
                     count += 1
         elif action == "clear_failed":
             for j in jobs:
-                if j["status"] in ("error", "canceled"):
+                if j["status"] == "error":
+                    self.dismiss_job(j["id"])
+                    count += 1
+        elif action == "clear_canceled":
+            for j in jobs:
+                if j["status"] == "canceled":
                     self.dismiss_job(j["id"])
                     count += 1
         elif action == "clear_finished":
@@ -1003,13 +1493,11 @@ class DownloadManager:
 
     def kill_all(self):
         with self.lock:
+            for jid in list(self._retry_timers):
+                self._cancel_retry_timer(jid)
             procs = [j.get("_proc") for j in self.jobs.values() if j.get("_proc")]
         for p in procs:
-            try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                               capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=8)
-            except Exception:  # noqa: BLE001
-                pass
+            _terminate_process(p)
 
     def _run_job(self, jid):
         job = self.jobs.get(jid)
@@ -1033,6 +1521,7 @@ class DownloadManager:
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
                 creationflags=CREATE_NO_WINDOW, env=_child_env(),
             )
+            _attach_proc_job(proc)
             with self.lock:
                 job["_proc"] = proc
             tail = deque(maxlen=40)
@@ -1061,6 +1550,14 @@ class DownloadManager:
                                 job["total"] = tot
                             if job["stage"] != "正在下载…":
                                 job["stage"] = "正在下载…"
+                elif line.startswith("@TMP|"):
+                    parts = line.split("|")
+                    if len(parts) >= 3:
+                        base = parts[1].strip()
+                        ext = parts[2].strip()
+                        if base and ext and ext != "NA":
+                            with self.lock:
+                                job["_tmp_target"] = base + "." + ext
                 elif line.startswith("@FILE|"):
                     p = line.split("|", 1)[1].strip()
                     with self.lock:
@@ -1077,22 +1574,29 @@ class DownloadManager:
             notify = None
             retry_delay = 0
             with self.lock:
-                if job.get("_pause"):
-                    job["status"] = "paused"
-                    job["stage"] = "已暂停"
-                    job["speed"] = ""
-                    job["eta"] = ""
-                elif job.get("_cancel"):
-                    job["status"] = "canceled"
-                    job["stage"] = ""
-                elif rc == 0:
+                if rc == 0:
                     job["status"] = "done"
                     job["percent"] = 100.0
                     job["stage"] = ""
                     job["speed"] = ""
                     job["eta"] = ""
                     job["finished"] = time.time()
+                    job.pop("_pause", None)
+                    job.pop("_cancel", None)
                     notify = ("下载完成", job.get("title") or "")
+                elif job.get("_pause"):
+                    job["status"] = "paused"
+                    job["stage"] = "已暂停（可点击继续续传）"
+                    job["speed"] = ""
+                    job["eta"] = ""
+                    job.pop("_pause", None)
+                elif job.get("_cancel"):
+                    job["status"] = "canceled"
+                    job["stage"] = ""
+                    job["speed"] = ""
+                    job["eta"] = ""
+                    job["percent"] = 0.0
+                    _cleanup_partial_files(job.get("_tmp_target"))
                 else:
                     cls = classify_error("\n".join(tail))
                     detail = cls["detail"] or "\n".join(list(tail)[-8:])[:700]
@@ -1123,22 +1627,25 @@ class DownloadManager:
                 except Exception:  # noqa: BLE001
                     pass
             if retry_delay and not job.get("_remove") and not job.get("_cancel"):
-                threading.Timer(retry_delay, self._auto_requeue, args=(jid,)).start()
+                timer = threading.Timer(retry_delay, self._fire_auto_requeue, args=(jid,))
+                timer.daemon = True
+                with self.lock:
+                    self._cancel_retry_timer(jid)
+                    self._retry_timers[jid] = timer
+                timer.start()
         except Exception as e:  # noqa: BLE001
             log("job exception:", repr(e))
             with self.lock:
                 job["status"] = "error"
                 job["error"] = "下载过程出现异常：" + str(e)
-                job["detail"] = repr(e)
+                job["detail"] = _redact_text(repr(e))
                 job["error_kind"] = "other"
                 job["error_action"] = ""
                 job["stage"] = ""
         finally:
             if proc is not None and proc.poll() is None:
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
+                _terminate_process(proc)
+            _close_proc_job(proc)
             with self.cv:
                 job.pop("_proc", None)
                 if job.get("_remove"):
@@ -1195,8 +1702,21 @@ def _latest_ytdlp_version():
     return None, last_err
 
 
-def _download_file(url, dest, attempts=2):
-    import urllib.request
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _download_file(url, dest, attempts=2, expected_sha256="", min_size=1_000_000):
+    """Download a file and verify size/SHA-256 before returning success."""
+    want = str(expected_sha256 or "").lower().strip()
+    if want and not re.fullmatch(r"[0-9a-f]{64}", want):
+        return False, RuntimeError("期望的 SHA-256 格式无效")
+    if urllib.parse.urlsplit(str(url or "")).scheme != "https":
+        return False, RuntimeError("仅允许 HTTPS 下载")
     last_err = None
     for _ in range(attempts):
         try:
@@ -1208,31 +1728,38 @@ def _download_file(url, dest, attempts=2):
             if expected.isdigit() and int(expected) != size:
                 last_err = RuntimeError(f"下载不完整（{size}/{expected} 字节）")
                 continue
-            if size < 1_000_000:
+            if size < min_size:
                 last_err = RuntimeError("下载的文件过小")
+                continue
+            if want and not hmac.compare_digest(_sha256_file(dest), want):
+                last_err = RuntimeError("下载文件 SHA-256 校验失败")
                 continue
             return True, None
         except Exception as e:  # noqa: BLE001
             last_err = e
             time.sleep(0.5)
-    # fallback: curl.exe (bundled with Windows 10 1803+ / 11)
-    curl = None
-    for cand in (shutil.which("curl"), str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe")):
-        if cand and Path(cand).is_file():
-            curl = cand
-            break
+    # fallback: system curl.exe (fixed System32 path, HTTPS only)
+    curl = _curl_exe()
     if curl:
         for _ in range(2):
             try:
                 p = subprocess.run(
-                    [curl, "-fsSL", "--retry", "2", "--connect-timeout", "20", "--max-time", "300", "-o", dest, url],
+                    [curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2",
+                     "--connect-timeout", "20", "--max-time", "300", "-o", dest, url],
                     capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=320,
                 )
-                if p.returncode == 0 and Path(dest).is_file() and Path(dest).stat().st_size > 1_000_000:
+                if p.returncode == 0 and Path(dest).is_file() and Path(dest).stat().st_size >= min_size:
+                    if want and not hmac.compare_digest(_sha256_file(dest), want):
+                        last_err = RuntimeError("下载文件 SHA-256 校验失败")
+                        continue
                     return True, None
                 last_err = RuntimeError(f"curl 退出码 {p.returncode}")
             except Exception as e:  # noqa: BLE001
                 last_err = e
+    try:
+        Path(dest).unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
     return False, last_err
 
 
@@ -1266,6 +1793,48 @@ def _pick_port():
         return 0
 
 
+def _login_helper_cmd(url, port, platform, storage_dir):
+    args = ["--login-helper", str(url), str(int(port)), f"登录 · {platform} — {APP_NAME}", str(storage_dir)]
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    return [sys.executable, str(Path(__file__).resolve()), *args]
+
+
+def _login_helper_main(argv):
+    """Isolated child process for in-app login: exposes CDP only while this window is alive."""
+    try:
+        url, port, title, storage = str(argv[0]), int(argv[1]), str(argv[2]), str(argv[3])
+        import webview
+        webview.settings["REMOTE_DEBUGGING_PORT"] = port
+        win = webview.create_window(title, url=url, width=1040, height=780, min_size=(880, 600),
+                                    background_color="#ffffff", text_select=True)
+        state = {"closing": False}
+
+        def _on_closing():
+            if state["closing"]:
+                return True
+            state["closing"] = True
+
+            def _later():
+                time.sleep(1.4)
+                try:
+                    win.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            threading.Thread(target=_later, daemon=True).start()
+            return False
+
+        try:
+            win.events.closing += _on_closing
+        except Exception:  # noqa: BLE001
+            pass
+        webview.start(private_mode=False, storage_path=storage)
+        return 0
+    except Exception:  # noqa: BLE001
+        return 1
+
+
 class _MiniWS:
     """Minimal RFC6455 client, enough for localhost Chrome DevTools Protocol calls."""
 
@@ -1274,6 +1843,8 @@ class _MiniWS:
             raise RuntimeError("unsupported ws url")
         hostport, path = url[5:].split("/", 1)
         host, port = hostport.split(":")
+        if host.lower() not in ("127.0.0.1", "localhost"):
+            raise RuntimeError("ws host not allowed")
         self.sock = socket.create_connection((host, int(port)), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         req = (
@@ -1330,6 +1901,8 @@ class _MiniWS:
                 ln = struct.unpack(">H", self._read(2))[0]
             elif ln == 127:
                 ln = struct.unpack(">Q", self._read(8))[0]
+            if ln > MAX_WS_FRAME:
+                raise RuntimeError("ws frame too large")
             mask = self._read(4) if masked else None
             payload = self._read(ln)
             if mask:
@@ -1350,6 +1923,13 @@ class _MiniWS:
         self._send_frame(0x1, json.dumps({"id": mid, "method": method, "params": params or {}}).encode("utf-8"))
         deadline = time.time() + timeout
         while time.time() < deadline:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                self.sock.settimeout(max(0.1, remaining))
+            except Exception:  # noqa: BLE001
+                pass
             msg = json.loads(self._recv_text())
             if msg.get("id") == mid:
                 if "error" in msg:
@@ -1364,17 +1944,28 @@ class _MiniWS:
             pass
 
 
+def _clean_cookie_field(value, repl=" "):
+    return re.sub(r"[\x00-\x1f\x7f]", repl, str(value or ""))
+
+
 def _write_cookies_file(cookies, dest):
-    """Write CDP cookies as a Netscape cookies.txt that yt-dlp understands."""
+    """Write cookies as a Netscape cookies.txt that yt-dlp understands (atomic, field-sanitized)."""
     lines = ["# Netscape HTTP Cookie File", "# This file is generated by yt-dlp desktop. Do not edit.", ""]
     seen = set()
     for c in cookies or []:
-        name = str(c.get("name") or "").strip()
-        value = str(c.get("value") or "")
-        domain = str(c.get("domain") or "").strip()
+        if not isinstance(c, dict):
+            continue
+        name = _clean_cookie_field(c.get("name") or "", " ").strip()
+        value = _clean_cookie_field(c.get("value") or "", " ").replace("\t", " ")
+        raw_domain = str(c.get("domain") or "").strip()
+        if re.search(r"[\x00-\x1f\x7f\s]", raw_domain):
+            continue
+        domain = raw_domain.lower()
         if not name or not domain:
             continue
-        path = str(c.get("path") or "/") or "/"
+        if not re.fullmatch(r"\.?[a-z0-9.-]+", domain) or ".." in domain:
+            continue
+        path = _clean_cookie_field(c.get("path") or "/", " ").strip() or "/"
         key = (name, domain, path)
         if key in seen:
             continue
@@ -1388,9 +1979,13 @@ def _write_cookies_file(cookies, dest):
         sub = "TRUE" if domain.startswith(".") else "FALSE"
         secure = "TRUE" if c.get("secure") else "FALSE"
         prefix = "#HttpOnly_" if c.get("httpOnly") else ""
-        value = value.replace("\t", " ").replace("\r", "").replace("\n", "")
         lines.append(f"{prefix}{domain}\t{sub}\t{path}\t{secure}\t{exp}\t{name}\t{value}")
-    Path(dest).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    _restrict_acl(target)
     return len(seen)
 
 
@@ -1424,6 +2019,131 @@ def _domain_matches(cookie_domain, domains):
         if d == x or d.endswith("." + x):
             return True
     return False
+
+
+PLATFORM_IDS = {
+    "哔哩哔哩": "bilibili", "抖音": "douyin", "小红书": "xhs", "微博": "weibo", "YouTube": "youtube",
+    "TikTok": "tiktok", "X（Twitter）": "x", "Instagram": "ig", "Facebook": "fb",
+    "Niconico": "nico", "网易云音乐": "netease", "QQ音乐": "qqmusic",
+}
+
+
+def _valid_profile_id(profile_id):
+    return bool(re.fullmatch(r"p[0-9A-Za-z]{1,20}", str(profile_id or "")))
+
+
+def _profile_file(platform_name, profile_id):
+    slug = PLATFORM_IDS.get(str(platform_name or ""))
+    if not slug or not _valid_profile_id(profile_id):
+        return None
+    try:
+        pdir = (DATA_DIR / "profiles").resolve()
+        target = (pdir / f"{slug}_{profile_id}.json").resolve()
+    except Exception:  # noqa: BLE001
+        return None
+    if target.parent != pdir:
+        return None
+    return target
+
+
+def _dpapi_protect(data: bytes) -> bytes:
+    if os.name != "nt" or not data:
+        return data
+    try:
+        import ctypes.wintypes as wt
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, wt.DWORD, ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptProtectData.restype = wt.BOOL
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.LocalFree.restype = ctypes.c_void_p
+        buf = ctypes.create_string_buffer(data, len(data))
+        blob_in = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+        blob_out = DATA_BLOB()
+        if not crypt32.CryptProtectData(ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out)):
+            return data
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            k32.LocalFree(blob_out.pbData)
+    except Exception:  # noqa: BLE001
+        return data
+
+
+def _dpapi_unprotect(data: bytes) -> bytes:
+    if os.name != "nt" or not data:
+        return data
+    try:
+        import ctypes.wintypes as wt
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, wt.DWORD, ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptUnprotectData.restype = wt.BOOL
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.LocalFree.restype = ctypes.c_void_p
+        buf = ctypes.create_string_buffer(data, len(data))
+        blob_in = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+        blob_out = DATA_BLOB()
+        if not crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out)):
+            return data
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            k32.LocalFree(blob_out.pbData)
+    except Exception:  # noqa: BLE001
+        return data
+
+
+def _protect_profile_text(text):
+    raw = text.encode("utf-8")
+    if os.name == "nt":
+        enc = _dpapi_protect(raw)
+        if enc != raw:
+            return "dpapi:" + base64.b64encode(enc).decode("ascii")
+    return text
+
+
+def _unprotect_profile_text(text):
+    if str(text or "").startswith("dpapi:"):
+        return _dpapi_unprotect(base64.b64decode(text[6:])).decode("utf-8", "replace")
+    return text
+
+
+def _write_profile_record(platform_name, profile_id, prof):
+    target = _profile_file(platform_name, profile_id)
+    if target is None:
+        raise ValueError("invalid profile id")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(_protect_profile_text(json.dumps(prof, ensure_ascii=False)), encoding="utf-8")
+    os.replace(tmp, target)
+    _restrict_acl(target)
+    return target
+
+
+def _read_profile_record(platform_name, profile_id):
+    target = _profile_file(platform_name, profile_id)
+    if target is None or not target.is_file():
+        return None
+    try:
+        data = json.loads(_unprotect_profile_text(target.read_text(encoding="utf-8")))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ============================================================
@@ -1612,23 +2332,6 @@ def _create_shortcut(lnk_path, exe):
         return False
 
 
-def _ensure_shortcuts():
-    exe = _app_exe()
-    if not exe:
-        return
-    marker = DATA_DIR / "shortcut_target.txt"
-    try:
-        last = marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
-    except Exception:  # noqa: BLE001
-        last = ""
-    try:
-        if (not _START_MENU_LNK.is_file()) or last.lower() != exe.lower():
-            _create_shortcut(_START_MENU_LNK, exe)
-            marker.write_text(exe, encoding="utf-8")
-    except Exception as e:  # noqa: BLE001
-        log("ensure shortcuts failed:", e)
-
-
 def _pin_to_taskbar():
     exe = _app_exe()
     if not exe:
@@ -1659,98 +2362,6 @@ def _pin_to_taskbar():
     return {"ok": True, "pinned": False, "message": "已创建开始菜单快捷方式。请右键任务栏上的 yt-dlp 图标 → 选择「固定到任务栏」。"}
 
 
-def _pin_via_ipinnedlist():
-    """Pin the Start Menu shortcut via the undocumented IPinnedList3 interface.
-    Works on Windows builds that still allow it; silently no-ops on hardened Windows 11 builds."""
-    import ctypes
-    import ctypes.wintypes as wt
-    import uuid
-    from ctypes import c_void_p, byref, POINTER, Structure, c_ubyte
-
-    class GUID(Structure):
-        _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD), ("Data4", c_ubyte * 8)]
-
-        def __init__(self, s):
-            super().__init__()
-            u = uuid.UUID(s.strip("{}"))
-            b = u.bytes
-            self.Data1 = u.time_low
-            self.Data2 = u.time_mid
-            self.Data3 = u.time_hi_version
-            for i in range(8):
-                self.Data4[i] = b[8 + i]
-
-    ole32 = ctypes.WinDLL("ole32")
-    shell32 = ctypes.WinDLL("shell32")
-    ole32.CoInitializeEx(None, 0x2)
-    p = c_void_p()
-    ole32.CoCreateInstance.argtypes = [c_void_p, c_void_p, wt.DWORD, c_void_p, POINTER(c_void_p)]
-    hr = ole32.CoCreateInstance(
-        byref(GUID("{90AA3A4E-1CBA-4233-B8BB-535773D48449}")), None, 0x17,
-        byref(GUID("{0DD79AE2-D156-45D4-9EEB-3B549769E940}")), byref(p),
-    )
-    if hr != 0 or not p.value:
-        return False
-    vtbl = ctypes.cast(p, POINTER(POINTER(c_void_p))).contents
-    shell32.ILCreateFromPathW.restype = c_void_p
-    shell32.ILCreateFromPathW.argtypes = [wt.LPCWSTR]
-    pidl = shell32.ILCreateFromPathW(str(_START_MENU_LNK))
-    if not pidl:
-        return False
-    F_IS = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, c_void_p)
-    F_MOD = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, c_void_p, c_void_p, ctypes.c_int)
-
-    def _call(idx, *args):
-        return ctypes.WINFUNCTYPE(ctypes.c_long, *([c_void_p] * len(args)))(vtbl[idx])(p, *args)
-
-    try:
-        is_pinned = F_IS(vtbl[9])
-        if is_pinned(p, pidl) == 0:
-            return True
-        modify = F_MOD(vtbl[16])
-        modify(p, None, pidl, 34)
-        time.sleep(0.7)
-        return is_pinned(p, pidl) == 0
-    finally:
-        try:
-            shell32.ILFree(c_void_p(pidl))
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def _auto_pin_taskbar():
-    """Default behaviour: pin yt-dlp to the taskbar automatically (no user switch)."""
-    exe = _app_exe()
-    if not exe or _taskbar_pinned():
-        return
-    try:
-        _ensure_shortcuts()
-    except Exception:  # noqa: BLE001
-        pass
-    ok = False
-    try:
-        ok = _pin_via_ipinnedlist()
-    except Exception as e:  # noqa: BLE001
-        log("auto pin (ipinnedlist) failed:", str(e)[:140])
-    if not ok:
-        try:
-            start_q = "'" + str(_START_MENU_LNK).replace("'", "''") + "'"
-            ps = (
-                "$ErrorActionPreference='SilentlyContinue';"
-                "$sh=New-Object -ComObject Shell.Application;"
-                f"$f=$sh.Namespace((Split-Path {start_q}));"
-                "$i=$f.ParseName('yt-dlp.lnk');"
-                "$i.InvokeVerb('taskbarpin')"
-            )
-            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                           capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
-            time.sleep(1.0)
-            ok = _taskbar_pinned()
-        except Exception:  # noqa: BLE001
-            pass
-    log("auto pin taskbar:", "ok" if ok else "not allowed by this Windows build")
-
-
 # ============================================================
 # Cloud self-update (GitHub repo manifest + release assets)
 # ============================================================
@@ -1769,27 +2380,31 @@ def _update_manifest_urls():
         f"https://cdn.jsdelivr.net/gh/{UPDATE_REPO}@main/version.json",
     ]
     override = (os.environ.get("YTDLP_UPDATE_MANIFEST_URL") or "").strip()
-    if override:
+    if override.startswith("https://"):
         urls.insert(0, override)
     return urls
 
 
 def _curl_exe():
-    for cand in (shutil.which("curl"), shutil.which("curl.exe")):
-        if cand:
-            return cand
     cand = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
-    return str(cand) if cand.is_file() else ""
+    if cand.is_file():
+        return str(cand)
+    if os.name != "nt":
+        return shutil.which("curl") or shutil.which("curl.exe") or ""
+    return ""
 
 
 def _curl_bytes(url, timeout=8, max_bytes=512 * 1024):
-    """Fetch a small URL with the system curl.exe (schannel TLS is more reliable than OpenSSL on some networks)."""
+    """Fetch a small HTTPS URL with the system curl.exe (schannel TLS)."""
+    if not str(url or "").startswith("https://"):
+        return b""
     curl = _curl_exe()
     if not curl:
         return b""
     try:
         p = subprocess.run(
-            [curl, "-fsSL", "--connect-timeout", "4", "--max-time", str(max(4, min(timeout, 8))),
+            [curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+             "--connect-timeout", "4", "--max-time", str(max(4, min(timeout, 8))),
              "-A", f"yt-dlp-desktop/{APP_VERSION}", url],
             capture_output=True, timeout=timeout + 6, creationflags=CREATE_NO_WINDOW,
         )
@@ -1801,6 +2416,8 @@ def _curl_bytes(url, timeout=8, max_bytes=512 * 1024):
 
 
 def _urllib_bytes(url, timeout=4, max_bytes=512 * 1024):
+    if not str(url or "").startswith("https://"):
+        return b""
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
@@ -1814,9 +2431,29 @@ def _urllib_bytes(url, timeout=4, max_bytes=512 * 1024):
         return b""
 
 
+def _validate_manifest_fields(info):
+    if not isinstance(info, dict):
+        return "清单格式错误"
+    latest = str(info.get("version") or "").strip()
+    if not _valid_version(latest):
+        return "清单版本号无效"
+    sha = str(info.get("sha256") or "").lower().strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return "清单缺少有效 sha256"
+    if not _valid_update_url(info.get("update_url")):
+        return "清单更新地址不受信任"
+    try:
+        size = int(info.get("update_size") or 0)
+    except Exception:  # noqa: BLE001
+        return "清单更新包大小无效"
+    if size <= 0 or size > 160 * 1024 * 1024:
+        return "清单更新包大小无效"
+    return ""
+
+
 def _fetch_update_manifest():
     """Fetch the newest manifest: curl.exe first (fast schannel TLS), urllib as fallback.
-    Order: GitHub release asset -> raw main -> jsDelivr. Stops after a short time budget."""
+    Only HTTPS sources with complete, valid fields are accepted."""
     last_err = "network unavailable"
     urls = _update_manifest_urls()
     t0 = time.time()
@@ -1832,59 +2469,67 @@ def _fetch_update_manifest():
             except Exception:  # noqa: BLE001
                 last_err = "invalid manifest"
                 continue
-            if isinstance(data, dict) and data.get("version"):
-                return data, url
-            last_err = "invalid manifest"
+            err = _validate_manifest_fields(data)
+            if err:
+                last_err = err
+                continue
+            return data, url
     return None, last_err
 
 
 def _http_download(url, progress=None, timeout=600, max_bytes=160 * 1024 * 1024, expected_size=0):
-    """Download the update zip. Prefers curl.exe (file-size polling for progress); urllib fallback."""
+    """Download the update zip. Prefers system curl.exe with size polling; urllib fallback."""
+    if not _valid_update_url(url):
+        raise RuntimeError("非受信更新地址")
     tmp_dir = DATA_DIR / "updates"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp = tmp_dir / "_download.tmp"
+    tmp = tmp_dir / f"_download-{uuid.uuid4().hex}.tmp"
     curl = _curl_exe()
     if curl:
         try:
-            if tmp.exists():
-                tmp.unlink()
             proc = subprocess.Popen(
-                [curl, "-fsSL", "--connect-timeout", "10", "--max-time", str(timeout), "--retry", "2",
+                [curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                 "--connect-timeout", "10", "--max-time", str(timeout), "--retry", "2",
                  "-A", f"yt-dlp-desktop/{APP_VERSION}", "-o", str(tmp), url],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
             )
             t0 = time.time()
             last_size = -1
+            too_big = False
             while proc.poll() is None:
                 if time.time() - t0 > timeout + 15:
-                    proc.kill()
+                    _terminate_process(proc)
                     break
-                if progress and tmp.is_file():
+                if tmp.is_file():
                     got = tmp.stat().st_size
-                    if got != last_size:
+                    if got > max_bytes:
+                        too_big = True
+                        _terminate_process(proc)
+                        break
+                    if progress and got != last_size:
                         last_size = got
                         progress(got, expected_size or got)
-                time.sleep(0.35)
+                time.sleep(0.25)
             rc = proc.returncode
+            if too_big:
+                raise RuntimeError("更新包超过大小限制")
             if rc == 0 and tmp.is_file() and tmp.stat().st_size > 0:
                 size = tmp.stat().st_size
                 if size > max_bytes:
                     raise RuntimeError("更新包超过大小限制")
+                if expected_size and size != int(expected_size):
+                    raise RuntimeError(f"更新包大小与清单不一致（{size}/{expected_size} 字节）")
                 if progress:
                     progress(size, expected_size or size)
-                data = tmp.read_bytes()
-                try:
-                    tmp.unlink(missing_ok=True)
-                except Exception:  # noqa: BLE001
-                    pass
-                return data
+                return tmp.read_bytes()
             log("curl download unsuccessful (rc=%s), trying urllib" % rc)
+        except RuntimeError:
+            raise
         except Exception as e:  # noqa: BLE001
             log("curl download failed:", str(e)[:100])
         finally:
             try:
-                if tmp.exists():
-                    tmp.unlink()
+                tmp.unlink(missing_ok=True)
             except Exception:  # noqa: BLE001
                 pass
     req = urllib.request.Request(url, headers={
@@ -1892,7 +2537,7 @@ def _http_download(url, progress=None, timeout=600, max_bytes=160 * 1024 * 1024,
         "Cache-Control": "no-cache",
     })
     with urllib.request.urlopen(req, timeout=25) as r:
-        total = int(r.headers.get("Content-Length") or 0) or expected_size
+        total = int(r.headers.get("Content-Length") or 0) or int(expected_size or 0)
         chunks = []
         got = 0
         while True:
@@ -1905,7 +2550,10 @@ def _http_download(url, progress=None, timeout=600, max_bytes=160 * 1024 * 1024,
             chunks.append(b)
             if progress:
                 progress(got, total)
-        return b"".join(chunks)
+        data = b"".join(chunks)
+        if expected_size and len(data) != int(expected_size):
+            raise RuntimeError(f"更新包大小与清单不一致（{len(data)}/{expected_size} 字节）")
+        return data
 
 
 def _pending_update_guard(api):
@@ -1930,11 +2578,44 @@ def _pending_update_guard(api):
         log("pending update guard failed:", str(e)[:100])
 
 
+def _window_process_path(hwnd):
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        user32 = ctypes.windll.user32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        h = k32.OpenProcess(0x1000, False, pid.value)
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wt.DWORD(1024)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return buf.value
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def _activate_existing_instance():
     try:
         import ctypes
         user32 = ctypes.windll.user32
         found = []
+        me = os.path.normcase(os.path.abspath(_app_exe() or sys.executable))
         EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
         def _cb(hwnd, lparam):
@@ -1943,8 +2624,11 @@ def _activate_existing_instance():
                 if n:
                     buf = ctypes.create_unicode_buffer(n + 1)
                     user32.GetWindowTextW(hwnd, buf, n + 1)
-                    if "yt-dlp" in (buf.value or ""):
-                        found.append(hwnd)
+                    title = (buf.value or "").strip()
+                    if title == APP_NAME or title.startswith("登录 · "):
+                        exe = _window_process_path(hwnd)
+                        if exe and os.path.normcase(os.path.abspath(exe)) == me:
+                            found.append(hwnd)
             return True
 
         user32.EnumWindows(EnumProc(_cb), 0)
@@ -1967,6 +2651,11 @@ class Api:
         self._clip_session_ignored = set()
         self._update_lock = threading.RLock()
         self._update_state = {"phase": "idle"}
+        self._last_update_info = None
+        self._settings_lock = threading.RLock()
+        self._parse_lock = threading.RLock()
+        self._parse_procs = {}
+        self._parse_cancelled = set()
         self._settings = load_settings()
         self._runtimes = detect_runtimes()
         self._ytdlp_version = ""
@@ -1985,6 +2674,7 @@ class Api:
         self._manager = DownloadManager(self)
         self._tray = None
         self._quitting = False
+        self._restored_jobs = int(getattr(self._manager, "restored_count", 0) or 0)
         try:
             self._migrate_login_profiles()
         except Exception as e:  # noqa: BLE001
@@ -2075,16 +2765,20 @@ class Api:
             frag = max(1, min(32, int(s.get("fragments") or 8)))
         except Exception:  # noqa: BLE001
             frag = 8
+        template = str(s.get("filename_template") or "")
+        if not _validate_filename_template(template):
+            template = DEFAULT_SETTINGS["filename_template"]
         args = [
             str(YTDLP), "--ignore-config", "--encoding", "utf-8",
             "--newline", "--progress", "--no-simulate",
             "--progress-template",
             "download:@PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|"
             "%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s",
+            "--print", "before_dl:@TMP|%(filename)s|%(ext)s",
             "--print", "after_move:@FILE|%(filepath)s",
             "-P", str(out_dir),
-            "-o", str(s.get("filename_template") or "%(uploader).40B - %(title).150B.%(ext)s"),
-            "--no-playlist", "--http-chunk-size", "10M",
+            "-o", template,
+            "--no-playlist", "--http-chunk-size", "10M", "--no-overwrites",
             "--concurrent-fragments", str(frag),
             "--retries", "10", "--fragment-retries", "10", "--socket-timeout", "20",
             "--no-mtime",
@@ -2095,8 +2789,9 @@ class Api:
         args += self.net_args(s)
         mode = job.get("mode") or "video"
         langs = str(s.get("sub_langs") or "zh.*,en.*").strip() or "zh.*,en.*"
-        sections = str(job.get("sections") or "").strip()
-        sec_ok = bool(sections and re.match(r"^\d{1,2}(:\d{2}){1,2}\s*-\s*\d{1,2}(:\d{2}){1,2}$", sections))
+        sections = _parse_sections_strict(job.get("sections") or "")
+        if sections is None:
+            sections = ""
         if mode == "subs":
             args += ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
         elif mode == "thumb":
@@ -2109,12 +2804,15 @@ class Api:
                 args += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
             if s.get("embed_thumbnail", True):
                 args += ["--embed-thumbnail"]
-            if sec_ok:
-                args += ["--download-sections", "*" + re.sub(r"\s+", "", sections), "--force-keyframes-at-cuts"]
+            if sections:
+                args += ["--download-sections", "*" + sections, "--force-keyframes-at-cuts"]
         else:
-            args += ["-f", job.get("selector") or "bv*+ba/b", "--merge-output-format", "mp4"]
-            if sec_ok:
-                args += ["--download-sections", "*" + re.sub(r"\s+", "", sections), "--force-keyframes-at-cuts"]
+            selector = str(job.get("selector") or "bv*+ba/b")
+            if not re.fullmatch(r"[A-Za-z0-9_.,:=<>\-\+\[\]/*() ]{1,300}", selector):
+                selector = "bv*+ba/b"
+            args += ["-f", selector, "--merge-output-format", "mp4"]
+            if sections:
+                args += ["--download-sections", "*" + sections, "--force-keyframes-at-cuts"]
             if job.get("subtitles") or s.get("subtitles"):
                 args += ["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
                 if s.get("embed_subs"):
@@ -2133,7 +2831,9 @@ class Api:
         n = self._manager.bulk_action(str(action or ""))
         return {"ok": True, "count": int(n or 0)}
 
-    def clipboard_read(self):
+    def clipboard_read(self, user_initiated=False):
+        if not user_initiated:
+            return {"ok": False, "text": "", "message": "仅允许由用户主动粘贴触发读取剪贴板"}
         return {"ok": True, "text": _read_clipboard_text()}
 
     # ---------- network / settings utilities ----------
@@ -2141,46 +2841,63 @@ class Api:
         proxy = str(proxy if proxy is not None else (self._settings.get("proxy") or "")).strip()
         if not proxy:
             return {"ok": False, "message": "未设置代理"}
+        if any(ch in proxy for ch in ("\r", "\n", "\x00")):
+            return {"ok": False, "message": "代理地址包含非法字符"}
         curl = _curl_exe()
         if not curl:
             return {"ok": False, "message": "测试需要系统 curl，当前不可用"}
-        try:
-            t0 = time.time()
-            p = subprocess.run([curl, "-sS", "-o", os.devnull, "-w", "%{http_code}", "-x", proxy,
-                                "--connect-timeout", "6", "--max-time", "10", "https://www.youtube.com/generate_204"],
-                               capture_output=True, timeout=14, creationflags=CREATE_NO_WINDOW)
-            code = (p.stdout or b"").decode("utf-8", "replace").strip()
-            cost = time.time() - t0
-            if p.returncode == 0 and code in ("200", "204", "301", "302"):
-                return {"ok": True, "message": f"代理可用 · {int(cost * 1000)} ms"}
-            err = (p.stderr or b"").decode("utf-8", "replace").strip()[:80]
-            return {"ok": False, "message": "代理连接失败" + (f"：{err}" if err else "")}
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "message": "代理测试失败：" + str(e)[:60]}
+        endpoints = ("https://api.bilibili.com/x/web-interface/nav", "https://www.gstatic.com/generate_204")
+        last_err = ""
+        for endpoint in endpoints:
+            try:
+                t0 = time.time()
+                p = subprocess.run([curl, "-sS", "-o", os.devnull, "-w", "%{http_code}", "-x", proxy,
+                                    "--connect-timeout", "6", "--max-time", "8", endpoint],
+                                   capture_output=True, timeout=12, creationflags=CREATE_NO_WINDOW)
+                code = (p.stdout or b"").decode("utf-8", "replace").strip()
+                cost = time.time() - t0
+                if p.returncode == 0 and code in ("200", "204", "301", "302"):
+                    return {"ok": True, "message": f"代理可用 · {int(cost * 1000)} ms · {_url_host(endpoint)}"}
+                last_err = _redact_text((p.stderr or b"").decode("utf-8", "replace").strip())[:100]
+            except Exception as e:  # noqa: BLE001
+                last_err = _redact_text(str(e))[:80]
+        return {"ok": False, "message": "代理连接失败" + (f"：{last_err}" if last_err else "")}
 
     def reset_settings(self):
         keep = ("cookie_mode", "browser", "cookies_file", "cookie_snapshot", "login_origin", "profiles", "active_profiles")
         s = dict(DEFAULT_SETTINGS)
-        for k in keep:
-            if k in self._settings:
-                s[k] = self._settings[k]
-        s["output_dir"] = self._settings.get("output_dir") or str(DEFAULT_OUTPUT_DIR)
-        s["onboarded"] = True
-        s = _normalize_settings(s)
-        self._settings = s
-        save_settings_file(s)
+        with self._settings_lock:
+            for k in keep:
+                if k in self._settings:
+                    s[k] = self._settings[k]
+            s["output_dir"] = self._settings.get("output_dir") or str(DEFAULT_OUTPUT_DIR)
+            s["onboarded"] = True
+            s = _normalize_settings(s)
+            if not save_settings_file(s):
+                return {"ok": False, "message": "保存设置失败，已保留原设置", "settings": self._settings}
+            self._settings = s
         with self._manager.cv:
             self._manager.cv.notify_all()
         return {"ok": True, "settings": s}
 
     def cleanup_cache(self):
+        with self._update_lock:
+            phase = self._update_state.get("phase")
+        if phase in ("checking", "downloading", "verifying", "extracting", "ready", "applying"):
+            return {"ok": False, "message": "更新进行中，暂不能清理更新缓存"}
         freed = 0
         removed = 0
+        now = time.time()
+        protected = {"pending_version.txt", "apply_update.ps1", "apply_update.log"}
         upd = DATA_DIR / "updates"
         try:
             if upd.exists():
                 for pth in list(upd.iterdir()):
                     try:
+                        if pth.name in protected:
+                            continue
+                        if now - pth.stat().st_mtime < 3600:
+                            continue
                         if pth.is_dir():
                             for f in pth.rglob("*"):
                                 if f.is_file():
@@ -2208,7 +2925,6 @@ class Api:
     def export_diagnostics(self):
         try:
             import webview
-            import zipfile
             path = self._window.create_file_dialog(
                 webview.SAVE_DIALOG, save_filename=f"yt-dlp-diagnostics-{datetime.now():%Y%m%d-%H%M%S}.zip",
                 file_types=("ZIP (*.zip)", "所有文件 (*.*)"),
@@ -2217,16 +2933,25 @@ class Api:
                 path = path[0] if path else ""
             if not path:
                 return {"ok": False, "message": "已取消"}
-            safe = {k: v for k, v in self._settings.items() if k not in ("proxy", "clip_ignored", "handled_urls")}
-            if safe.get("cookies_file"):
-                safe["cookies_file"] = Path(str(safe["cookies_file"])).name
-            safe["cookie_snapshot"] = "***" if safe.get("cookie_snapshot") else ""
+            skip_keys = ("proxy", "clip_ignored", "handled_urls", "cookies_file", "cookie_snapshot",
+                         "profiles", "active_profiles", "window_geom", "update_skipped_version")
+            safe = {k: v for k, v in self._settings.items() if k not in skip_keys}
+            if safe.get("output_dir"):
+                safe["output_dir"] = _redact_text(str(safe["output_dir"]))
+            jobs_safe = []
+            for j in self._manager.snapshot().get("jobs", []):
+                jobs_safe.append({
+                    "id": j.get("id"), "mode": j.get("mode"), "status": j.get("status"),
+                    "percent": j.get("percent"), "error_kind": j.get("error_kind"),
+                    "attempts": j.get("attempts"),
+                })
             info = {
                 "app_version": APP_VERSION, "frozen": bool(getattr(sys, "frozen", False)),
                 "ytdlp_version": self._ytdlp_version, "ffmpeg_version": self._ffmpeg_version,
-                "runtimes": self._runtimes, "jobs": self._manager.snapshot(),
-                "settings": safe,
+                "runtimes": [{"name": r.get("name")} for r in (self._runtimes or [])],
+                "jobs": jobs_safe, "settings": safe,
             }
+            info = _redact_deep(info)
             with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
                 for lf in (LOG_PATH, LOG_PATH.with_name(LOG_PATH.name + ".1"), LOG_PATH.with_name(LOG_PATH.name + ".2")):
                     if lf.is_file():
@@ -2236,7 +2961,7 @@ class Api:
                             txt = ""
                         z.writestr(lf.name, txt)
                 z.writestr("info.json", json.dumps(info, ensure_ascii=False, indent=2))
-            return {"ok": True, "path": str(path), "message": "诊断包已导出"}
+            return {"ok": True, "path": str(path), "message": "诊断包已导出（已脱敏）"}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "message": "导出失败：" + str(e)[:80]}
 
@@ -2251,9 +2976,13 @@ class Api:
                 path = path[0] if path else ""
             if not path:
                 return {"ok": False, "message": "已取消"}
-            data = {k: v for k, v in self._settings.items() if k not in ("clip_ignored", "handled_urls")}
+            skip = ("clip_ignored", "handled_urls", "proxy", "cookies_file", "cookie_snapshot",
+                    "profiles", "active_profiles", "update_skipped_version", "window_geom")
+            data = {k: v for k, v in self._settings.items() if k not in skip}
+            if data.get("output_dir"):
+                data["output_dir"] = _redact_text(str(data["output_dir"]))
             Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            return {"ok": True, "message": "设置已导出"}
+            return {"ok": True, "message": "设置已导出（已移除代理凭据、Cookie 与账号信息）"}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "message": "导出失败：" + str(e)[:80]}
 
@@ -2269,34 +2998,31 @@ class Api:
             if not isinstance(data, dict):
                 return {"ok": False, "message": "设置文件格式不正确"}
             skip = ("profiles", "active_profiles", "cookies_file", "cookie_snapshot", "cookie_mode",
-                    "login_origin", "browser", "onboarded", "schema_version", "window_geom", "clip_ignored", "handled_urls")
+                    "login_origin", "browser", "onboarded", "schema_version", "window_geom", "clip_ignored",
+                    "handled_urls", "output_dir", "filename_template", "update_skipped_version", "proxy")
             upd = {k: data[k] for k in DEFAULT_SETTINGS if k in data and k not in skip}
-            saved = self.save_settings(upd)["settings"]
-            return {"ok": True, "message": "设置已导入", "settings": saved}
+            result = self.save_settings(upd)
+            if not result.get("ok"):
+                return {"ok": False, "message": result.get("error") or "导入失败", "settings": self._settings}
+            return {"ok": True, "message": "设置已导入", "settings": result["settings"]}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "message": "导入失败：" + str(e)[:80]}
 
     # ---------- login health & multi-account profiles ----------
     def _http_get_json(self, url, cookie_header="", timeout=10):
-        curl = _curl_exe()
-        if curl:
-            try:
-                cmd = [curl, "-fsSL", "--connect-timeout", "5", "--max-time", str(timeout), "-A",
-                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36"]
-                if cookie_header:
-                    cmd += ["-H", f"Cookie: {cookie_header}"]
-                cmd.append(url)
-                p = subprocess.run(cmd, capture_output=True, timeout=timeout + 6, creationflags=CREATE_NO_WINDOW)
-                if p.returncode == 0 and p.stdout:
-                    return json.loads(p.stdout.decode("utf-8", "replace"))
-            except Exception:  # noqa: BLE001
-                pass
+        if not str(url or "").startswith("https://"):
+            return None
         try:
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
             hdrs = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
             if cookie_header:
                 hdrs["Cookie"] = cookie_header
             req = urllib.request.Request(url, headers=hdrs)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            opener = urllib.request.build_opener(_NoRedirect)
+            with opener.open(req, timeout=timeout) as r:
                 return json.loads(r.read(512 * 1024).decode("utf-8", "replace"))
         except Exception:  # noqa: BLE001
             return None
@@ -2307,37 +3033,39 @@ class Api:
                      if _domain_matches(c.get("domain", ""), ["bilibili.com"])
                      and c.get("name") in ("SESSDATA", "bili_jct", "DedeUserID")]
             if not any(p.startswith("SESSDATA=") for p in pairs):
-                return {"checked": True, "valid": False, "account": ""}
+                return {"checked": True, "valid": False, "account": "", "reason": "missing_key"}
             data = self._http_get_json("https://api.bilibili.com/x/web-interface/nav", "; ".join(pairs))
             if isinstance(data, dict):
                 d = data.get("data") or {}
                 if data.get("code") == 0 and d.get("isLogin"):
-                    return {"checked": True, "valid": True, "account": str(d.get("uname") or "")}
+                    return {"checked": True, "valid": True, "account": str(d.get("uname") or ""), "reason": ""}
                 if data.get("code") in (-101, -111):
-                    return {"checked": True, "valid": False, "account": ""}
-            return {"checked": False, "valid": None, "account": ""}
-        return {"checked": False, "valid": None, "account": ""}
+                    return {"checked": True, "valid": False, "account": "", "reason": "expired"}
+            return {"checked": False, "valid": None, "account": "", "reason": "network"}
+        return {"checked": False, "valid": None, "account": "", "reason": "unsupported"}
 
     def check_login_health(self):
         cookies = self._snapshot_cookies()
         out = {}
+        now = time.time()
         for name in EMBED_LOGIN:
-            if not any(_domain_matches(c.get("domain", ""), EMBED_LOGIN[name][1]) for c in cookies):
+            domains = EMBED_LOGIN[name][1]
+            dc = [c for c in cookies if _domain_matches(c.get("domain", ""), domains)]
+            if not dc:
                 continue
             try:
                 ok, _n = self._embedded_check(cookies, name)
             except Exception:  # noqa: BLE001
                 ok = False
             if not ok:
+                expired = any((_to_float(c.get("expires")) or 0) > 0 and (_to_float(c.get("expires")) or 0) < now for c in dc)
+                out[name] = {"checked": True, "valid": False, "account": "", "reason": "expired" if expired else "missing_key"}
                 continue
             out[name] = self._platform_account(name, cookies)
         return {"ok": True, "platforms": out}
 
     def _safe_pid(self, platform_name):
-        m = {"哔哩哔哩": "bilibili", "抖音": "douyin", "小红书": "xhs", "微博": "weibo", "YouTube": "youtube",
-             "TikTok": "tiktok", "X（Twitter）": "x", "Instagram": "ig", "Facebook": "fb",
-             "Niconico": "nico", "网易云音乐": "netease", "QQ音乐": "qqmusic"}
-        return m.get(platform_name) or "plat"
+        return PLATFORM_IDS.get(platform_name) or "plat"
 
     def _save_platform_profile(self, platform_name, cookies, label=""):
         spec = EMBED_LOGIN.get(platform_name)
@@ -2346,13 +3074,11 @@ class Api:
         subset = [c for c in cookies if _domain_matches(c.get("domain", ""), spec[1])]
         if not subset:
             return None
-        pdir = DATA_DIR / "profiles"
-        pdir.mkdir(parents=True, exist_ok=True)
         existing = list((self._settings.get("profiles") or {}).get(platform_name) or [])
         pid = "p" + str(int(time.time() * 1000))[-8:]
         label = (label or "").strip() or "账号"
         prof = {"id": pid, "label": label[:24], "saved_at": datetime.now().strftime("%m-%d %H:%M"), "cookies": subset}
-        (pdir / f"{self._safe_pid(platform_name)}_{pid}.json").write_text(json.dumps(prof, ensure_ascii=False), encoding="utf-8")
+        _write_profile_record(platform_name, pid, prof)
         existing = [p for p in existing if p.get("id") != pid] + [{"id": pid, "label": prof["label"], "saved_at": prof["saved_at"]}]
         profiles = dict(self._settings.get("profiles") or {})
         profiles[platform_name] = existing[-6:]
@@ -2362,11 +3088,11 @@ class Api:
         return pid
 
     def _load_profile_cookies(self, platform_name, profile_id):
-        f = DATA_DIR / "profiles" / f"{self._safe_pid(platform_name)}_{profile_id}.json"
-        try:
-            return json.loads(f.read_text(encoding="utf-8")).get("cookies") or []
-        except Exception:  # noqa: BLE001
+        prof = _read_profile_record(platform_name, profile_id)
+        if not prof:
             return []
+        cookies = prof.get("cookies") or []
+        return cookies if isinstance(cookies, list) else []
 
     def _rebuild_snapshot_from_profiles(self):
         profiles = self._settings.get("profiles") or {}
@@ -2400,18 +3126,23 @@ class Api:
                 continue
             items = []
             for p in plist:
-                f = DATA_DIR / "profiles" / f"{self._safe_pid(name)}_{p['id']}.json"
-                if f.is_file():
-                    items.append({"id": p["id"], "label": p.get("label") or "账号", "saved_at": p.get("saved_at") or "",
-                                  "active": (active.get(name) or (plist[-1]["id"] if plist else "")) == p["id"]})
+                pid = p.get("id")
+                f = _profile_file(name, pid)
+                if f is not None and f.is_file():
+                    items.append({"id": pid, "label": p.get("label") or "账号", "saved_at": p.get("saved_at") or "",
+                                  "active": (active.get(name) or (plist[-1]["id"] if plist else "")) == pid})
             if items:
                 out.append({"platform": name, "profiles": items})
         return {"ok": True, "platforms": out}
 
     def switch_profile(self, platform_name, profile_id):
+        if platform_name not in EMBED_LOGIN or not _valid_profile_id(profile_id):
+            return {"ok": False, "message": "账号不存在"}
         profiles = self._settings.get("profiles") or {}
         if not any(p.get("id") == profile_id for p in (profiles.get(platform_name) or [])):
             return {"ok": False, "message": "账号不存在"}
+        if _profile_file(platform_name, profile_id) is None or not _profile_file(platform_name, profile_id).is_file():
+            return {"ok": False, "message": "账号档案文件不存在"}
         active = dict(self._settings.get("active_profiles") or {})
         active[platform_name] = profile_id
         self.save_settings({"active_profiles": active})
@@ -2419,16 +3150,22 @@ class Api:
         return {"ok": True, "settings": saved, "overview": self.login_overview()}
 
     def delete_profile(self, platform_name, profile_id):
+        if platform_name not in EMBED_LOGIN or not _valid_profile_id(profile_id):
+            return {"ok": False, "message": "账号不存在"}
         profiles = {k: list(v) for k, v in (self._settings.get("profiles") or {}).items()}
         plist = profiles.get(platform_name) or []
+        if not any(p.get("id") == profile_id for p in plist):
+            return {"ok": False, "message": "账号不存在"}
         profiles[platform_name] = [p for p in plist if p.get("id") != profile_id]
         active = dict(self._settings.get("active_profiles") or {})
         if active.get(platform_name) == profile_id:
             active[platform_name] = (profiles[platform_name][-1]["id"] if profiles[platform_name] else "")
-        try:
-            (DATA_DIR / "profiles" / f"{self._safe_pid(platform_name)}_{profile_id}.json").unlink(missing_ok=True)
-        except Exception:  # noqa: BLE001
-            pass
+        f = _profile_file(platform_name, profile_id)
+        if f is not None:
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
         self.save_settings({"profiles": profiles, "active_profiles": active})
         saved = self._rebuild_snapshot_from_profiles()
         return {"ok": True, "settings": saved, "overview": self.login_overview()}
@@ -2459,10 +3196,8 @@ class Api:
                 acct = self._platform_account(name, subset)
                 label = (acct.get("account") or "").strip() or "当前账号"
                 pid = "p" + str(int(time.time() * 1000))[-8:]
-                pdir = DATA_DIR / "profiles"
-                pdir.mkdir(parents=True, exist_ok=True)
                 prof = {"id": pid, "label": label[:24], "saved_at": datetime.now().strftime("%m-%d %H:%M"), "cookies": subset}
-                (pdir / f"{self._safe_pid(name)}_{pid}.json").write_text(json.dumps(prof, ensure_ascii=False), encoding="utf-8")
+                _write_profile_record(name, pid, prof)
                 profiles[name] = [{"id": pid, "label": prof["label"], "saved_at": prof["saved_at"]}]
                 active[name] = pid
                 time.sleep(0.002)
@@ -2592,6 +3327,8 @@ class Api:
 
     # ---------- API exposed to JS ----------
     def bootstrap(self):
+        interrupted = self._restored_jobs
+        self._restored_jobs = 0
         return {
             "app": {"name": APP_NAME, "version": APP_VERSION},
             "root": str(ROOT),
@@ -2610,6 +3347,7 @@ class Api:
             "taskbar_pinned": _taskbar_pinned(),
             "defaults": DEFAULT_SETTINGS,
             "portable": _BUNDLED,
+            "interrupted_jobs": interrupted,
             "ui": {"last_page": load_ui_state().get("last_page") or self._settings.get("last_page") or "download"},
         }
 
@@ -2625,16 +3363,53 @@ class Api:
     def poll(self):
         return self._manager.snapshot()
 
-    def parse_url(self, url):
+    def cancel_parse(self, token):
+        token = str(token or "").strip()[:64]
+        if not token:
+            return {"ok": False, "message": "缺少解析任务标识"}
+        with self._parse_lock:
+            self._parse_cancelled.add(token)
+            if len(self._parse_cancelled) > 200:
+                self._parse_cancelled = set(list(self._parse_cancelled)[-100:])
+            proc = self._parse_procs.get(token)
+        if proc is not None:
+            _terminate_process(proc)
+        return {"ok": True}
+
+    def parse_url(self, url, token=None):
         if not bool(YTDLP):
             return {"ok": False, "error": "未找到 yt-dlp.exe，无法解析。", "detail": f"期望位置：{YTDLP}"}
         url = normalize_url(url)
         if not url:
             return {"ok": False, "error": "请输入有效的视频链接（以 http:// 或 https:// 开头，或直接粘贴 B 站 BV 号）。", "detail": ""}
+        token = str(token or "").strip()[:64]
+        with self._parse_lock:
+            if token and token in self._parse_cancelled:
+                self._parse_cancelled.discard(token)
+                return {"ok": False, "error": "已取消解析", "detail": "", "login": False,
+                        "error_kind": "cancelled", "error_action": "", "cancelled": True}
         cmd = [str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-J", "--flat-playlist", "--playlist-end", "100",
-               "--no-warnings", *self.net_args(), url]
+               "--no-warnings", *self.net_args(), "--", url]
         log("PARSE", url)
-        code, out = run_capture(cmd, timeout=180)
+
+        def _on_start(proc):
+            with self._parse_lock:
+                if token and token in self._parse_cancelled:
+                    _terminate_process(proc)
+                elif token:
+                    self._parse_procs[token] = proc
+
+        try:
+            code, out = run_capture(cmd, timeout=40, on_start=_on_start)
+        finally:
+            if token:
+                with self._parse_lock:
+                    self._parse_procs.pop(token, None)
+        cancelled = False
+        if token:
+            with self._parse_lock:
+                cancelled = token in self._parse_cancelled
+                self._parse_cancelled.discard(token)
         info = None
         text = strip_ansi(out)
         start = text.find("{")
@@ -2643,6 +3418,9 @@ class Api:
                 info = json.loads(text[start:])
             except Exception:  # noqa: BLE001
                 info = None
+        if cancelled:
+            return {"ok": False, "error": "已取消解析", "detail": "", "login": False,
+                    "error_kind": "cancelled", "error_action": "", "cancelled": True}
         if not isinstance(info, dict):
             cls = classify_error(text)
             friendly, detail, kind, action = cls["friendly"], cls["detail"], cls["kind"], cls["action"]
@@ -2660,12 +3438,15 @@ class Api:
     def _parse_playlist(self, info, url):
         entries = []
         for idx, e in enumerate(info.get("entries") or []):
-            if not e:
+            if not isinstance(e, dict):
                 continue
-            u = e.get("url") or e.get("webpage_url")
-            if not u and e.get("id") and e.get("ie_key"):
-                u = e.get("id")
-            if not u:
+            raw = e.get("webpage_url") or e.get("url")
+            if not raw and e.get("id"):
+                raw = e.get("id")
+            if not raw:
+                continue
+            u = urllib.parse.urljoin(url or "", str(raw))
+            if not re.match(r"^https?://", u, re.I):
                 continue
             th = e.get("thumbnail")
             if not th and e.get("thumbnails"):
@@ -2737,11 +3518,17 @@ class Api:
             return {"ok": False, "error": "未找到 yt-dlp.exe，无法下载。"}
         if not isinstance(items, list) or not items:
             return {"ok": False, "error": "没有可下载的任务。"}
+        if len(items) > 200:
+            return {"ok": False, "error": "一次最多添加 200 个下载任务，请分批提交。"}
         ids = []
         for it in items:
             if not isinstance(it, dict) or not it.get("url"):
                 continue
-            ids.append(self._manager.add_job(it))
+            jid = self._manager.add_job(it, persist=False)
+            if jid:
+                ids.append(jid)
+        if ids:
+            self._manager.persist_now()
         if not ids:
             return {"ok": False, "error": "没有可下载的任务。"}
         return {"ok": True, "ids": ids}
@@ -2763,55 +3550,88 @@ class Api:
         return {"ok": True}
 
     def save_settings(self, new_settings):
-        s = dict(self._settings)
-        if isinstance(new_settings, dict):
-            for k in DEFAULT_SETTINGS:
-                if k in new_settings:
-                    s[k] = new_settings[k]
-        try:
-            s["max_concurrent"] = max(1, min(4, int(s.get("max_concurrent", 2))))
-        except Exception:  # noqa: BLE001
-            s["max_concurrent"] = 2
-        try:
-            s["fragments"] = max(1, min(32, int(s.get("fragments", 8))))
-        except Exception:  # noqa: BLE001
-            s["fragments"] = 8
-        if s.get("audio_format") not in ("mp3", "m4a"):
-            s["audio_format"] = "mp3"
-        if s.get("cookie_mode") not in ("none", "browser", "file"):
-            s["cookie_mode"] = "none"
-        if s.get("browser") not in BROWSERS:
-            s["browser"] = "edge"
-        s["subtitles"] = bool(s.get("subtitles"))
-        s["embed_thumbnail"] = bool(s.get("embed_thumbnail"))
-        s["sidebar_collapsed"] = bool(s.get("sidebar_collapsed"))
-        s["autostart"] = bool(s.get("autostart"))
-        s["auto_check_update"] = bool(s.get("auto_check_update", True))
-        s["update_skipped_version"] = str(s.get("update_skipped_version") or "")[:40]
-        s["onboarded"] = bool(s.get("onboarded"))
-        s["proxy"] = (s.get("proxy") or "").strip()
-        s["cookies_file"] = s.get("cookies_file") or ""
-        s["cookie_snapshot"] = s.get("cookie_snapshot") or ""
-        if s.get("cookie_mode") == "none":
-            s["login_origin"] = ""
-        elif s.get("login_origin") not in ("embedded", "browser", "file"):
-            if s.get("cookie_mode") == "browser":
-                s["login_origin"] = "browser"
-            else:
-                try:
-                    same = Path(str(s.get("cookies_file") or "")).parent == DATA_DIR
-                except Exception:  # noqa: BLE001
-                    same = False
-                s["login_origin"] = "embedded" if same else "file"
-        s["output_dir"] = s.get("output_dir") or str(DEFAULT_OUTPUT_DIR)
-        if s.get("theme") not in ("dark", "light"):
-            s["theme"] = "light"
-        s = _normalize_settings(s)
-        self._settings = s
-        save_settings_file(s)
+        lock = getattr(self, "_settings_lock", None) or contextlib.nullcontext()
+        with lock:
+            s = dict(self._settings)
+            if isinstance(new_settings, dict):
+                for k in DEFAULT_SETTINGS:
+                    if k in new_settings:
+                        s[k] = new_settings[k]
+                if "filename_template" in new_settings:
+                    ft = str(new_settings.get("filename_template") or "").strip()
+                    if not _validate_filename_template(ft):
+                        return {"ok": False, "settings": self._settings,
+                                "error": "文件名模板不安全或缺少 %(占位符)，禁止斜杠、..、盘符与保留名"}
+                if "proxy" in new_settings:
+                    p = str(new_settings.get("proxy") or "").strip()
+                    if p and not re.match(r"^(https?|socks5h?)://[^\s]+$", p, re.I):
+                        return {"ok": False, "settings": self._settings,
+                                "error": "代理格式不正确，示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"}
+                    s["proxy"] = p
+                if "output_dir" in new_settings:
+                    od = str(new_settings.get("output_dir") or "").strip()
+                    if not od:
+                        return {"ok": False, "settings": self._settings, "error": "保存位置不能为空"}
+                    if Path(od).exists() and not Path(od).is_dir():
+                        return {"ok": False, "settings": self._settings, "error": "保存位置不是文件夹"}
+                    s["output_dir"] = od
+                if new_settings.get("cookie_mode") == "file":
+                    cf = str(new_settings.get("cookies_file") if "cookies_file" in new_settings else s.get("cookies_file") or "").strip()
+                    if not cf or not Path(cf).is_file():
+                        return {"ok": False, "settings": self._settings, "error": "cookies.txt 文件不存在或不可读"}
+            try:
+                s["max_concurrent"] = max(1, min(4, int(s.get("max_concurrent", 2))))
+            except Exception:  # noqa: BLE001
+                s["max_concurrent"] = 2
+            try:
+                s["fragments"] = max(1, min(32, int(s.get("fragments", 8))))
+            except Exception:  # noqa: BLE001
+                s["fragments"] = 8
+            if s.get("audio_format") not in ("mp3", "m4a"):
+                s["audio_format"] = "mp3"
+            if s.get("cookie_mode") not in ("none", "browser", "file"):
+                s["cookie_mode"] = "none"
+            if s.get("browser") not in BROWSERS:
+                s["browser"] = "edge"
+            s["subtitles"] = bool(s.get("subtitles"))
+            s["embed_thumbnail"] = bool(s.get("embed_thumbnail"))
+            s["sidebar_collapsed"] = bool(s.get("sidebar_collapsed"))
+            s["autostart"] = bool(s.get("autostart"))
+            s["auto_check_update"] = bool(s.get("auto_check_update", True))
+            s["update_skipped_version"] = str(s.get("update_skipped_version") or "")[:40]
+            s["onboarded"] = bool(s.get("onboarded"))
+            s["proxy"] = str(s.get("proxy") or "").strip()
+            s["cookies_file"] = s.get("cookies_file") or ""
+            s["cookie_snapshot"] = s.get("cookie_snapshot") or ""
+            if s.get("cookie_mode") == "none":
+                s["login_origin"] = ""
+            elif s.get("login_origin") not in ("embedded", "browser", "file"):
+                if s.get("cookie_mode") == "browser":
+                    s["login_origin"] = "browser"
+                else:
+                    try:
+                        same = Path(str(s.get("cookies_file") or "")).parent == DATA_DIR
+                    except Exception:  # noqa: BLE001
+                        same = False
+                    s["login_origin"] = "embedded" if same else "file"
+            s["output_dir"] = s.get("output_dir") or str(DEFAULT_OUTPUT_DIR)
+            if s.get("theme") not in ("dark", "light"):
+                s["theme"] = "light"
+            normalized = _normalize_settings(s)
+            warnings = []
+            if isinstance(new_settings, dict):
+                for k in ("theme", "rate_limit", "filename_template", "sub_langs", "proxy", "max_concurrent", "fragments"):
+                    if k in new_settings and normalized.get(k) != new_settings.get(k):
+                        warnings.append(k)
+            if not save_settings_file(normalized):
+                return {"ok": False, "settings": self._settings, "error": "保存设置失败（磁盘或权限问题），已保留原设置"}
+            self._settings = normalized
         with self._manager.cv:
             self._manager.cv.notify_all()
-        return {"ok": True, "settings": s}
+        result = {"ok": True, "settings": normalized}
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     def choose_folder(self):
         try:
@@ -2863,10 +3683,19 @@ class Api:
         info, src = _fetch_update_manifest()
         if not info:
             log("check_update failed:", src)
+            with self._update_lock:
+                self._last_update_info = None
             return {"ok": False, "current": APP_VERSION,
-                    "message": "检查更新失败：当前网络无法访问 GitHub，稍后会自动重试。"}
+                    "message": "检查更新失败：当前网络无法访问 GitHub，或清单校验未通过。"}
+        err = _validate_manifest_fields(info)
+        if err:
+            with self._update_lock:
+                self._last_update_info = None
+            return {"ok": False, "current": APP_VERSION, "message": f"更新清单校验失败：{err}"}
         latest = str(info.get("version") or "").strip()
         has_update = _ver_key(latest) > _ver_key(APP_VERSION)
+        with self._update_lock:
+            self._last_update_info = dict(info)
         return {
             "ok": True, "current": APP_VERSION, "latest": latest, "has_update": has_update,
             "notes": info.get("notes") or [], "published_at": info.get("published_at") or "",
@@ -2882,36 +3711,54 @@ class Api:
         with self._update_lock:
             self._update_state = kw
 
-    def start_update(self):
+    def start_update(self, force=False):
+        try:
+            active = self._manager.has_active()
+        except Exception:  # noqa: BLE001
+            active = False
+        if active and not force:
+            return {"ok": False, "needs_confirm": True,
+                    "message": "有下载任务正在进行。继续更新会暂停并中断当前下载，请确认后再继续。"}
         with self._update_lock:
             st = self._update_state
-            if st.get("phase") in ("checking", "downloading", "verifying", "extracting", "ready"):
+            if st.get("phase") in ("checking", "downloading", "verifying", "extracting", "ready", "applying"):
                 return {"ok": True}
+            cached = dict(self._last_update_info) if isinstance(getattr(self, "_last_update_info", None), dict) else None
             self._update_state = {"phase": "checking", "message": "正在获取最新版本信息…"}
         if not getattr(sys, "frozen", False):
             self._set_update(phase="error", message="当前是源码调试模式，仅正式版支持一键自动更新。")
             return {"ok": False, "message": "当前是源码调试模式，仅正式版支持一键自动更新。"}
-        threading.Thread(target=self._update_worker, daemon=True).start()
+        threading.Thread(target=self._update_worker, args=(cached,), daemon=True).start()
         return {"ok": True}
 
-    def _update_worker(self):
+    def _update_worker(self, info=None):
         try:
-            info, _src = _fetch_update_manifest()
+            if info is None:
+                info, _src = _fetch_update_manifest()
             if not info:
-                self._set_update(phase="error", message="检查更新失败：网络不可用或仓库暂未发布版本。")
+                self._set_update(phase="error", message="检查更新失败：网络不可用、仓库暂未发布版本或清单校验失败。")
+                return
+            err = _validate_manifest_fields(info)
+            if err:
+                self._set_update(phase="error", message=f"更新清单校验失败：{err}")
                 return
             latest = str(info.get("version") or "").strip()
             if _ver_key(latest) <= _ver_key(APP_VERSION):
                 self._set_update(phase="uptodate", version=latest, message=f"已是最新版本 v{APP_VERSION}。")
                 return
             url = str(info.get("update_url") or "").strip()
-            if not url:
-                self._set_update(phase="error", message="更新清单缺少 update_url，无法自动更新（可前往 GitHub Releases 手动下载）。")
-                return
-            up_dir = DATA_DIR / "updates"
-            up_dir.mkdir(parents=True, exist_ok=True)
-            zip_path = up_dir / f"update-{latest}.zip"
+            want_sha = str(info.get("sha256") or "").lower().strip()
             total_hint = int(info.get("update_size") or 0)
+            if not _valid_update_url(url) or not re.fullmatch(r"[0-9a-f]{64}", want_sha) or total_hint <= 0:
+                self._set_update(phase="error", message="更新清单字段不完整或不受信任，已取消更新。")
+                return
+            up_dir = (DATA_DIR / "updates").resolve()
+            up_dir.mkdir(parents=True, exist_ok=True)
+            zip_path = (up_dir / f"update-{latest}.zip").resolve()
+            stage = (up_dir / f"stage-{latest}").resolve()
+            if zip_path.parent != up_dir or stage.parent != up_dir or stage == up_dir:
+                self._set_update(phase="error", message="更新包路径越界，已取消更新。")
+                return
             self._set_update(phase="downloading", version=latest, percent=0, downloaded=0, total=total_hint,
                              message=f"正在下载 v{latest} 更新包…")
 
@@ -2923,47 +3770,59 @@ class Api:
                               percent=min(99, int(got * 100 / max(1, tot))))
                     self._update_state = st
 
-            data = _http_download(url, progress=_prog, timeout=480, expected_size=total_hint)
+            try:
+                data = _http_download(url, progress=_prog, timeout=480, expected_size=total_hint)
+            except Exception as e:  # noqa: BLE001
+                self._set_update(phase="error", message="下载更新包失败：" + _redact_text(str(e))[:100])
+                return
             if not data:
                 self._set_update(phase="error", message="下载更新包失败（内容为空）。")
                 return
+            self._set_update(phase="verifying", version=latest, percent=100, message="正在校验更新包…")
+            if len(data) != total_hint:
+                self._set_update(phase="error",
+                                 message=f"更新包大小与清单不一致（{len(data)}/{total_hint} 字节），已取消更新。")
+                return
+            got_sha = hashlib.sha256(data).hexdigest().lower()
+            if not hmac.compare_digest(got_sha, want_sha):
+                self._set_update(phase="error", message="更新包校验失败（sha256 不匹配），已取消更新。")
+                return
             zip_path.write_bytes(data)
-            want_sha = str(info.get("sha256") or "").lower().strip()
-            if want_sha:
-                self._set_update(phase="verifying", version=latest, percent=100, message="正在校验更新包…")
-                got_sha = hashlib.sha256(data).hexdigest().lower()
-                if got_sha != want_sha:
-                    self._set_update(phase="error", message="更新包校验失败（sha256 不匹配），已取消更新。")
-                    return
-            stage = up_dir / f"stage-{latest}"
             if stage.exists():
                 shutil.rmtree(stage, ignore_errors=True)
             stage.mkdir(parents=True, exist_ok=True)
             self._set_update(phase="extracting", version=latest, percent=100, message="正在解压更新包…")
             try:
-                with zipfile.ZipFile(zip_path) as zf:
-                    zf.extractall(stage)
+                _safe_extract_zip(zip_path, stage)
             except Exception as e:  # noqa: BLE001
+                shutil.rmtree(stage, ignore_errors=True)
                 self._set_update(phase="error", message="更新包解压失败：" + str(e)[:100])
                 return
             root = stage
             if not (root / "yt-dlp.exe").is_file():
                 cands = [p.parent for p in root.rglob("yt-dlp.exe")]
                 if cands:
-                    root = cands[0]
-            if not (root / "yt-dlp.exe").is_file() or not (root / "_internal").is_dir():
-                self._set_update(phase="error", message="更新包内容不完整（缺少 yt-dlp.exe 或 _internal）。")
+                    root = cands[0].resolve()
+            root = root.resolve()
+            if root != stage and stage not in root.parents:
+                self._set_update(phase="error", message="更新包解压路径越界，已取消更新。")
+                return
+            internal = root / "_internal"
+            if not (root / "yt-dlp.exe").is_file() or not internal.is_dir() or not any(p.is_file() for p in internal.rglob("*")):
+                self._set_update(phase="error", message="更新包内容不完整（缺少 yt-dlp.exe 或有效的 _internal）。")
                 return
             vfile = root / "version.txt"
-            if vfile.is_file():
-                pkg_ver = vfile.read_text(encoding="utf-8", errors="replace").strip().lstrip("vV")
-                if pkg_ver and _ver_key(pkg_ver) != _ver_key(latest):
-                    self._set_update(phase="error", message=f"更新包版本不一致（包内 v{pkg_ver} ≠ 清单 v{latest}），已取消更新。")
-                    return
+            if not vfile.is_file():
+                self._set_update(phase="error", message="更新包缺少 version.txt，已取消更新。")
+                return
+            pkg_ver = vfile.read_text(encoding="utf-8", errors="replace").strip().lstrip("vV")
+            if not _valid_version(pkg_ver) or _ver_key(pkg_ver) != _ver_key(latest):
+                self._set_update(phase="error", message=f"更新包版本不一致（包内 v{pkg_ver or '空'} ≠ 清单 v{latest}），已取消更新。")
+                return
             self._set_update(phase="ready", version=latest, percent=100, stage=str(root),
                              message=f"v{latest} 已就绪，正在重启更新…")
         except Exception as e:  # noqa: BLE001
-            self._set_update(phase="error", message="更新失败：" + str(e)[:120])
+            self._set_update(phase="error", message="更新失败：" + _redact_text(str(e))[:120])
 
     def update_poll(self):
         with self._update_lock:
@@ -2972,14 +3831,26 @@ class Api:
     def apply_update(self):
         with self._update_lock:
             st = dict(self._update_state)
-        if st.get("phase") != "ready" or not st.get("stage"):
-            return {"ok": False, "message": "更新尚未就绪，请先下载更新包。"}
-        exe = _app_exe()
-        if not exe:
-            return {"ok": False, "message": "仅正式版支持自动更新。"}
-        stage = Path(st["stage"])
+            if st.get("phase") == "applying":
+                return {"ok": False, "message": "更新正在应用中，请稍候…"}
+            if st.get("phase") != "ready" or not st.get("stage"):
+                return {"ok": False, "message": "更新尚未就绪，请先下载更新包。"}
+            exe = _app_exe()
+            if not exe:
+                return {"ok": False, "message": "仅正式版支持自动更新。"}
+            up_dir_real = (DATA_DIR / "updates").resolve()
+            stage = Path(str(st["stage"])).resolve()
+            if stage != up_dir_real and up_dir_real not in stage.parents:
+                return {"ok": False, "message": "更新暂存路径越界，已取消应用。"}
+            if not (stage / "yt-dlp.exe").is_file() or not (stage / "_internal").is_dir():
+                self._update_state = {"phase": "error", "version": st.get("version") or "",
+                                      "message": "更新暂存文件不完整，请重新下载更新。"}
+                return {"ok": False, "message": "更新暂存文件不完整，请重新下载更新。"}
+            self._update_state = {"phase": "applying", "version": st.get("version") or "",
+                                  "percent": 100, "stage": str(stage), "message": "正在重启并应用更新…"}
         app_dir = Path(exe).parent
         up_dir = DATA_DIR / "updates"
+        up_dir.mkdir(parents=True, exist_ok=True)
         script = up_dir / "apply_update.ps1"
         logf = up_dir / "apply_update.log"
 
@@ -3001,6 +3872,7 @@ try {
   $newInt = Join-Path $stage '_internal'
   $newExe = Join-Path $stage 'yt-dlp.exe'
   $keepBin = Join-Path $appDir '_bin_keep'
+  $exeBak = Join-Path $appDir 'yt-dlp.exe.bak'
   $movedOld = $false
   $keptBin = $false
   $swapped = $false
@@ -3008,6 +3880,7 @@ try {
   try {
     if (Test-Path -LiteralPath $bakInt) { Remove-Item -LiteralPath $bakInt -Recurse -Force }
     if (Test-Path -LiteralPath $keepBin) { Remove-Item -LiteralPath $keepBin -Recurse -Force }
+    if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force }
     $oldBin = Join-Path $oldInt 'bin'
     if (Test-Path -LiteralPath $oldBin) { Move-Item -LiteralPath $oldBin -Destination $keepBin -Force; $keptBin = $true }
     if (Test-Path -LiteralPath $oldInt) { Move-Item -LiteralPath $oldInt -Destination $bakInt -Force; $movedOld = $true }
@@ -3017,33 +3890,45 @@ try {
       if (Test-Path -LiteralPath $destBin) { Remove-Item -LiteralPath $destBin -Recurse -Force -ErrorAction SilentlyContinue }
       Move-Item -LiteralPath $keepBin -Destination $destBin -Force
     }
+    Copy-Item -LiteralPath $exe -Destination $exeBak -Force
     Copy-Item -LiteralPath $newExe -Destination $exe -Force
     $swapped = $true
     Log "replaced ok; launching"
-    Start-Process -FilePath $exe -WorkingDirectory $appDir
-    Log "launched"
-    Start-Sleep -Milliseconds 1500
-    if ($movedOld -and (Test-Path -LiteralPath $bakInt)) { Remove-Item -LiteralPath $bakInt -Recurse -Force -ErrorAction SilentlyContinue }
+    $newProc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru
+    Start-Sleep -Milliseconds 2500
+    if ($newProc -and $newProc.HasExited) { throw "new process exited early" }
+    Log "launched ok"
+    if (Test-Path -LiteralPath $bakInt) { Remove-Item -LiteralPath $bakInt -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue }
   } catch {
     Log ("ERR: " + $_.Exception.Message)
-    if (-not $swapped) {
-      try {
+    try {
+      if ($swapped -and (Test-Path -LiteralPath $exeBak)) { Copy-Item -LiteralPath $exeBak -Destination $exe -Force }
+      if ($movedOld -and (Test-Path -LiteralPath $bakInt)) {
         if (Test-Path -LiteralPath $oldInt) { Remove-Item -LiteralPath $oldInt -Recurse -Force -ErrorAction SilentlyContinue }
-        if ($movedOld -and (Test-Path -LiteralPath $bakInt)) { Move-Item -LiteralPath $bakInt -Destination $oldInt -Force; Log "rolled back" }
-        if ($keptBin -and (Test-Path -LiteralPath $keepBin)) {
-          $destBin = Join-Path $oldInt 'bin'
-          if (-not (Test-Path -LiteralPath $destBin)) { Move-Item -LiteralPath $keepBin -Destination $destBin -Force }
-        }
-      } catch { Log ("ROLLBACK ERR: " + $_.Exception.Message) }
-    }
+        Move-Item -LiteralPath $bakInt -Destination $oldInt -Force
+        Log "rolled back _internal"
+      }
+      if ($keptBin -and (Test-Path -LiteralPath $keepBin)) {
+        $destBin = Join-Path $oldInt 'bin'
+        if (-not (Test-Path -LiteralPath $destBin)) { Move-Item -LiteralPath $keepBin -Destination $destBin -Force }
+      }
+      if (Test-Path -LiteralPath $exeBak) { Copy-Item -LiteralPath $exeBak -Destination $exe -Force; Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue }
+    } catch { Log ("ROLLBACK ERR: " + $_.Exception.Message) }
     try { Start-Process -FilePath $exe -WorkingDirectory $appDir } catch {}
   }
 } catch {
   Log ("FATAL: " + $_.Exception.Message)
 }
 """
-        ps_code = (ps_template.replace("@LOG@", q(logf)).replace("@PID@", str(os.getpid()))
-                   .replace("@APPDIR@", q(app_dir)).replace("@STAGE@", q(stage)).replace("@EXE@", q(exe)))
+        mapping = {
+            "LOG": q(logf),
+            "PID": str(os.getpid()),
+            "APPDIR": q(app_dir),
+            "STAGE": q(stage),
+            "EXE": q(exe),
+        }
+        ps_code = re.sub(r"@(LOG|PID|APPDIR|STAGE|EXE)@", lambda m: mapping[m.group(1)], ps_template)
         try:
             (up_dir / "pending_version.txt").write_text(str(st.get("version") or ""), encoding="utf-8")
         except Exception:  # noqa: BLE001
@@ -3051,6 +3936,8 @@ try {
         try:
             script.write_text(ps_code, encoding="utf-8-sig")
         except Exception as e:  # noqa: BLE001
+            self._set_update(phase="error", version=st.get("version") or "",
+                             message="写入更新脚本失败：" + _redact_text(str(e))[:80])
             return {"ok": False, "message": "写入更新脚本失败：" + str(e)[:80]}
         try:
             subprocess.Popen(
@@ -3059,6 +3946,8 @@ try {
                 creationflags=CREATE_NO_WINDOW,
             )
         except Exception as e:  # noqa: BLE001
+            self._set_update(phase="error", version=st.get("version") or "",
+                             message="启动更新脚本失败：" + _redact_text(str(e))[:80])
             return {"ok": False, "message": "启动更新脚本失败：" + str(e)[:80]}
 
         def _quit():
@@ -3105,20 +3994,26 @@ try {
                         return it
         best = None
         best_len = 0
+        host_labels = [p for p in host.split(".") if p]
         for g in self._platforms.get("groups", []):
             for it in g.get("items", []):
-                toks = []
                 dom = (it.get("domain") or "").lower()
-                toks += [t.strip() for t in re.split(r"[/,，、\s]+", dom) if "." in t]
-                toks += [str(x).lower() for x in it.get("match", [])]
-                for t in toks:
-                    if t and t in host and len(t) > best_len:
+                for t in [x.strip() for x in re.split(r"[/,，、\s]+", dom) if "." in x]:
+                    if t and (host == t or host.endswith("." + t)) and len(t) > best_len:
+                        best = it
+                        best_len = len(t)
+                for t in [str(x).lower() for x in it.get("match", [])]:
+                    if t and t in host_labels and len(t) > best_len:
                         best = it
                         best_len = len(t)
         return best
 
     def extract_batch_links(self, text):
-        all_urls = _extract_supported_links(text or "", limit=2000)
+        raw = str(text or "")
+        if len(raw) > MAX_EXTRACT_TEXT:
+            return {"ok": False, "urls": [], "count": 0, "total": 0, "truncated": False,
+                    "message": "文本过大（超过 2MB），请拆分后再解析。"}
+        all_urls = _extract_supported_links(raw, limit=5000)
         if not all_urls:
             return {"ok": False, "urls": [], "count": 0, "total": 0, "truncated": False,
                     "message": "没有识别到支持的视频链接：请粘贴包含视频链接的网页文本或链接，或直接粘贴 B 站 BV 号。"}
@@ -3127,19 +4022,23 @@ try {
                 "truncated": len(all_urls) > len(urls)}
 
     def clipboard_peek(self):
-        """Only called by the UI while its window is visible & focused, so copying links in the
-        background never pops anything up."""
+        """Only called by the UI while its window is visible & focused."""
+        if not self._settings.get("clipboard_watch", True):
+            return {"ok": False, "disabled": True}
         text = _read_clipboard_text()
         if not text or not text.strip():
             return {"ok": False}
         urls = _extract_supported_links(text, limit=30)
         if not urls:
             return {"ok": False}
-        sig = urls[0] + "|" + str(len(urls))
+        handled = set(self._settings.get("handled_urls") or [])
+        fresh = [u for u in urls if u not in handled]
+        if not fresh:
+            return {"ok": False, "ignored": True}
+        urls = fresh
+        sig = hashlib.sha256("\n".join(sorted(urls)).encode("utf-8")).hexdigest()[:32]
         ignored = set(self._settings.get("clip_ignored") or []) | self._clip_ignored
         if sig in ignored or sig in self._clip_session_ignored:
-            return {"ok": False, "ignored": True}
-        if len(urls) == 1 and urls[0] in set(self._settings.get("handled_urls") or []):
             return {"ok": False, "ignored": True}
         plat = self._guess_platform(urls[0])
         platform = None
@@ -3157,22 +4056,23 @@ try {
                 if k:
                     self._clip_session_ignored.add(k)
                 return {"ok": True}
-            ign = list(self._settings.get("clip_ignored") or [])
-            if mode == "ignore" and k:
-                self._clip_ignored.add(k)
-                if k not in ign:
-                    ign.append(k)
-            ign = ign[-60:]
-            hl = list(self._settings.get("handled_urls") or [])
-            if isinstance(urls, list):
-                for u in urls:
-                    u = str(u or "").strip()
-                    if u and u not in hl:
-                        hl.append(u)
-            hl = hl[-120:]
-            self._settings["clip_ignored"] = ign
-            self._settings["handled_urls"] = hl
-            save_settings_file(self._settings)
+            with (getattr(self, "_settings_lock", None) or contextlib.nullcontext()):
+                ign = list(self._settings.get("clip_ignored") or [])
+                if mode == "ignore" and k:
+                    self._clip_ignored.add(k)
+                    if k not in ign:
+                        ign.append(k)
+                ign = ign[-80:]
+                hl = list(self._settings.get("handled_urls") or [])
+                if isinstance(urls, list):
+                    for u in urls:
+                        u = str(u or "").strip()
+                        if u and u not in hl:
+                            hl.append(u)
+                hl = hl[-150:]
+                self._settings["clip_ignored"] = ign
+                self._settings["handled_urls"] = hl
+                save_settings_file(self._settings)
         except Exception:  # noqa: BLE001
             pass
         return {"ok": True}
@@ -3197,21 +4097,35 @@ try {
 
     def reveal_file(self, path):
         try:
-            if path and Path(path).exists():
-                subprocess.Popen(f'explorer /select,"{path}"', creationflags=CREATE_NO_WINDOW)
-                return True
+            raw = str(path or "")
+            if raw and not any(ch in raw for ch in ("\r", "\n", "\x00")):
+                p = Path(raw).resolve()
+                if p.is_file():
+                    explorer = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "explorer.exe"
+                    exe = str(explorer) if explorer.is_file() else "explorer.exe"
+                    subprocess.Popen([exe, "/select,", str(p)], creationflags=CREATE_NO_WINDOW)
+                    return True
         except Exception as e:  # noqa: BLE001
             log("reveal_file failed:", e)
         return self.open_output_dir()
 
     def _probe_browser_cookies(self, browser_id):
-        """Use yt-dlp itself to verify cookies can be read from a browser, exporting them to a temp file."""
+        """Use yt-dlp itself to verify cookies can be read from a browser, exporting to a random temp file."""
         probe = "https://www.bilibili.com/video/BV1GJ411x7h7"
-        export_tmp = DATA_DIR / "cookies.probe.txt"
+        fd, tmp_name = tempfile.mkstemp(prefix="cookies.probe.", suffix=".txt", dir=str(DATA_DIR))
+        os.close(fd)
+        export_tmp = Path(tmp_name)
         try:
             export_tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+        def _cleanup():
+            try:
+                export_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         cmd = [
             str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-v", "--simulate",
             "--cookies-from-browser", browser_id, "--cookies", str(export_tmp),
@@ -3228,11 +4142,11 @@ try {
         except OSError:
             exported = False
         if count is not None and count > 0:
-            return {"ok": True, "code": "ok", "cookies": count, "export": str(export_tmp) if exported else ""}
-        try:
-            export_tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+            if exported:
+                return {"ok": True, "code": "ok", "cookies": count, "export": str(export_tmp)}
+            _cleanup()
+            return {"ok": True, "code": "ok", "cookies": count, "export": ""}
+        _cleanup()
         if "could not copy chrome cookie database" in low or "permissionerror" in low:
             return {"ok": False, "code": "browser_running"}
         if any(p in low for p in ("failed to decrypt", "dpapi", "unable to decrypt")):
@@ -3246,8 +4160,8 @@ try {
         return {"ok": False, "code": "error", "detail": trim_detail(text)}
 
     def auto_login(self, platform=None):
-        """One-click login helper: try every readable installed browser, snapshot its cookies and adopt it.
-        When platform is given, only accept a snapshot that actually contains that platform's login cookie."""
+        """One-click login helper: try readable installed browsers, filter cookies to the target
+        platform domains and save only that subset as a snapshot."""
         target = str(platform or "").strip()
         if not YTDLP:
             return {"ok": False, "code": "no_ytdlp", "message": "未找到 yt-dlp 核心组件，无法读取登录态。", "settings": self._settings}
@@ -3267,60 +4181,65 @@ try {
             if res.get("ok"):
                 snapshot = ""
                 exp = res.get("export") or ""
-                exported = _read_cookie_file(exp) if exp else []
-                if not exported:
-                    errors.append((b["name"], "no_cookies", ""))
-                    continue
-                if target in EMBED_LOGIN:
-                    try:
-                        ok_t, _nt = self._embedded_check(exported, target)
-                    except Exception:  # noqa: BLE001
-                        ok_t = False
-                    if not ok_t:
-                        errors.append((b["name"], "target_missing", ""))
-                        try:
-                            Path(exp).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        continue
-                elif not target:
-                    found_any = False
-                    for _nm in EMBED_LOGIN:
-                        try:
-                            if self._embedded_check(exported, _nm)[0]:
-                                found_any = True
-                                break
-                        except Exception:  # noqa: BLE001
-                            pass
-                    if not found_any:
+                try:
+                    exported = _read_cookie_file(exp) if exp else []
+                    selected = []
+                    if not exported:
                         errors.append((b["name"], "no_cookies", ""))
+                        continue
+                    if target in EMBED_LOGIN:
+                        selected = [c for c in exported if _domain_matches(c.get("domain", ""), EMBED_LOGIN[target][1])]
+                        ok_t = False
+                        if selected:
+                            try:
+                                ok_t, _nt = self._embedded_check(selected, target)
+                            except Exception:  # noqa: BLE001
+                                ok_t = False
+                        if not ok_t:
+                            errors.append((b["name"], "target_missing", ""))
+                            continue
+                    else:
+                        for _nm in EMBED_LOGIN:
+                            sub = [c for c in exported if _domain_matches(c.get("domain", ""), EMBED_LOGIN[_nm][1])]
+                            try:
+                                if sub and self._embedded_check(sub, _nm)[0]:
+                                    selected = sub
+                                    break
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if not selected:
+                            errors.append((b["name"], "no_cookies", ""))
+                            continue
+                    snap_path = DATA_DIR / "cookies.txt"
+                    _write_cookies_file(selected, str(snap_path))
+                    snapshot = str(snap_path)
+                except Exception as e:  # noqa: BLE001
+                    log("save cookie snapshot failed:", e)
+                    snapshot = ""
+                finally:
+                    if exp:
                         try:
                             Path(exp).unlink(missing_ok=True)
                         except OSError:
                             pass
-                        continue
-                if exp and Path(exp).is_file():
-                    try:
-                        snap_path = DATA_DIR / "cookies.txt"
-                        shutil.copy2(exp, snap_path)
-                        snapshot = str(snap_path)
-                    except Exception as e:  # noqa: BLE001
-                        log("save cookie snapshot failed:", e)
-                    try:
-                        Path(exp).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                saved = self.save_settings({
+                if not snapshot:
+                    errors.append((b["name"], "save_failed", ""))
+                    continue
+                saved_res = self.save_settings({
                     "cookie_mode": "browser", "browser": b["id"], "cookie_snapshot": snapshot,
                     "login_origin": "browser",
-                })["settings"]
+                })
+                if not saved_res.get("ok"):
+                    errors.append((b["name"], "save_failed", ""))
+                    continue
+                saved = saved_res["settings"]
                 msg = f"已从 {b['name']} 读取到登录态"
                 if res.get("cookies"):
                     msg += f"（{res['cookies']} 条 Cookie）"
-                msg += "，高清与会员内容现在可以下载了。"
+                msg += "，仅保存目标平台域 Cookie，高清与会员内容现在可以下载了。"
                 return {
                     "ok": True, "code": "ok", "browser": b["id"], "browser_name": b["name"],
-                    "cookies": res.get("cookies"), "snapshot": bool(snapshot),
+                    "cookies": res.get("cookies"), "snapshot": True,
                     "message": msg, "settings": saved,
                 }
             errors.append((b["name"], res.get("code"), res.get("detail", "")))
@@ -3359,9 +4278,9 @@ try {
         }
 
     # ---------- embedded (in-app) login ----------
-    def _cdp_simple(self, method, params=None, timeout=6):
+    def _cdp_simple(self, method, params=None, timeout=6, port=None):
         import urllib.request
-        port = self._cdp_port
+        port = int(port or self._cdp_port or 0)
         if not port:
             return None
         try:
@@ -3372,9 +4291,16 @@ try {
         pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
         pages.sort(key=lambda t: 0 if str(t.get("url", "")).startswith("http") else 1)
         for t in pages[:3]:
+            ws_url = str(t.get("webSocketDebuggerUrl") or "")
+            try:
+                parsed = urllib.parse.urlsplit(ws_url)
+                if parsed.scheme != "ws" or (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost") or parsed.port != port:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
             ws = None
             try:
-                ws = _MiniWS(t["webSocketDebuggerUrl"], timeout=timeout)
+                ws = _MiniWS(ws_url, timeout=timeout)
                 return ws.call(method, params, timeout=timeout)
             except Exception as e:  # noqa: BLE001
                 log("cdp call failed:", method, str(e)[:120])
@@ -3383,8 +4309,8 @@ try {
                     ws.close()
         return None
 
-    def _embedded_cookies(self):
-        res = self._cdp_simple("Network.getAllCookies")
+    def _embedded_cookies(self, port=None):
+        res = self._cdp_simple("Network.getAllCookies", port=port)
         if res is None:
             return None
         cookies = res.get("cookies")
@@ -3490,13 +4416,16 @@ try {
 
     def _close_login_window(self):
         s = self._login_state
-        w = s.get("window") if s else None
-        if w is not None:
-            s["window"] = None
+        if not s:
+            return
+        proc = s.get("proc")
+        s["proc"] = None
+        s["window"] = None
+        if proc is not None:
             try:
-                w.destroy()
+                _terminate_process(proc)
             except Exception as e:  # noqa: BLE001
-                log("destroy login window failed:", str(e)[:120])
+                log("stop login helper failed:", _redact_text(str(e))[:120])
 
     def embedded_login_start(self, platform_name):
         if self._window is None:
@@ -3510,41 +4439,38 @@ try {
         if not plat or not plat.get("login_url"):
             return {"ok": False, "message": "该平台暂不支持应用内登录。"}
         self.embedded_login_cancel()
+        port = _pick_port()
+        if not port:
+            return {"ok": False, "message": "无法分配本机调试端口，请重试。"}
+        storage = DATA_DIR / "webview_login"
+        storage.mkdir(parents=True, exist_ok=True)
         s = {"platform": platform_name, "result": None, "closed": False, "stop": False,
-             "started": time.time(), "window": None, "domain_cookies": 0}
+             "started": time.time(), "window": None, "proc": None, "port": port, "domain_cookies": 0}
         self._login_state = s
         try:
-            import webview
-            w = webview.create_window(
-                f"登录 · {platform_name} — yt-dlp",
-                url=plat["login_url"], width=1040, height=780, min_size=(880, 600),
-                background_color="#ffffff", text_select=True,
+            proc = subprocess.Popen(
+                _login_helper_cmd(plat["login_url"], port, platform_name, storage),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
             )
         except Exception as e:  # noqa: BLE001
-            log("embedded login window failed:", e)
+            log("embedded login helper failed:", _redact_text(str(e))[:120])
             s["result"] = {"ok": False, "code": "window_failed", "message": "打开登录窗口失败：" + str(e)[:120]}
             s["closed"] = True
             return {"ok": False, "message": s["result"]["message"]}
-        if w is None:
-            s["result"] = {"ok": False, "code": "window_failed", "message": "打开登录窗口失败，请重试。"}
-            s["closed"] = True
-            return {"ok": False, "message": s["result"]["message"]}
-        s["window"] = w
-
-        def _on_closed(*_a):
-            s["closed"] = True
-
-        try:
-            w.events.closed += _on_closed
-        except Exception as e:  # noqa: BLE001
-            log("bind login window closed failed:", e)
+        s["proc"] = proc
         threading.Thread(target=self._login_monitor, args=(s,), daemon=True).start()
         return {"ok": True}
 
     def _login_monitor(self, s):
         platform = s["platform"]
+        port = s.get("port")
         while not s["stop"] and self._login_state is s:
-            cookies = self._embedded_cookies()
+            proc = s.get("proc")
+            alive = proc is not None and proc.poll() is None
+            if not alive:
+                s["closed"] = True
+            cookies = self._embedded_cookies(port) if alive else None
             if cookies is not None:
                 ok, n = self._embedded_check(cookies, platform)
                 s["domain_cookies"] = max(s.get("domain_cookies", 0), n)
@@ -3555,22 +4481,16 @@ try {
                         self._embedded_success(s, cookies, platform)
                     return
             if s.get("closed"):
-                cookies = self._embedded_cookies()
-                if cookies is not None and not s["stop"]:
-                    ok, n = self._embedded_check(cookies, platform)
-                    s["domain_cookies"] = max(s.get("domain_cookies", 0), n)
-                    if ok:
-                        with self._login_lock:
-                            if s.get("result") is None:
-                                self._embedded_success(s, cookies, platform)
-                        return
                 with self._login_lock:
                     if s.get("result") is None:
-                        s["result"] = {"ok": False, "code": "closed",
-                                       "message": f"登录窗口已关闭，但还没有检测到 {platform} 的登录状态（没有找到登录 Cookie）。点「重新打开登录窗口」再试一次即可。"}
+                        early = (time.time() - float(s.get("started") or 0)) < 10 and s.get("domain_cookies", 0) == 0
+                        msg = ("登录窗口启动失败或立即关闭：请确认系统已安装 Microsoft Edge WebView2 Runtime，然后点「重新打开登录窗口」。"
+                               if early else
+                               f"登录窗口已关闭，但还没有检测到 {platform} 的登录状态（没有找到登录 Cookie）。点「重新打开登录窗口」再试一次即可。")
+                        s["result"] = {"ok": False, "code": "closed", "message": msg}
                 s["stop"] = True
                 return
-            time.sleep(1.0)
+            time.sleep(0.5)
 
     def _embedded_success(self, s, cookies, platform):
         snap = DATA_DIR / "cookies.txt"
@@ -3617,7 +4537,7 @@ try {
             if res and res.get("ok"):
                 return res
             return {"ok": False, "code": "not_open", "message": "登录窗口已关闭，请点「重新打开登录窗口」再试一次。"}
-        cookies = self._embedded_cookies()
+        cookies = self._embedded_cookies(s.get("port"))
         if cookies is None:
             return {"ok": False, "code": "read_failed", "keep_open": True,
                     "message": "暂时读取不到登录窗口的数据，请稍等两秒再点一次；仍然不行可以点下方「用系统浏览器登录（备选）」。"}
@@ -3654,21 +4574,53 @@ try {
             if snap and Path(snap).parent == DATA_DIR:
                 Path(snap).unlink(missing_ok=True)
             cf = self._settings.get("cookies_file") or ""
-            if self._settings.get("login_origin") == "embedded" and cf and Path(cf).parent == DATA_DIR:
+            if cf and Path(cf).parent == DATA_DIR:
                 Path(cf).unlink(missing_ok=True)
         except OSError:
             pass
         try:
-            self._cdp_simple("Network.clearBrowserCookies", timeout=5)
+            for p in DATA_DIR.glob("cookies.probe.*"):
+                p.unlink(missing_ok=True)
         except Exception:  # noqa: BLE001
             pass
         try:
             shutil.rmtree(DATA_DIR / "profiles", ignore_errors=True)
         except Exception:  # noqa: BLE001
             pass
-        saved = self.save_settings({"cookie_mode": "none", "cookie_snapshot": "", "login_origin": "",
-                                    "profiles": {}, "active_profiles": {}})["settings"]
+        try:
+            (DATA_DIR / "webview_clear.pending").write_text("1", encoding="utf-8")
+            for name in ("webview_login", "webview"):
+                shutil.rmtree(DATA_DIR / name, ignore_errors=True)
+        except Exception:  # noqa: BLE001
+            pass
+        saved_res = self.save_settings({"cookie_mode": "none", "cookie_snapshot": "", "cookies_file": "",
+                                        "login_origin": "", "profiles": {}, "active_profiles": {}})
+        saved = saved_res.get("settings", self._settings)
         return {"ok": True, "settings": saved}
+
+    def validate_cookies_file(self, path):
+        raw = str(path or "")
+        p = Path(raw)
+        if not raw or not p.is_file():
+            return {"ok": False, "count": 0, "platforms": [], "message": "文件不存在或不可读"}
+        try:
+            if p.stat().st_size > 20 * 1024 * 1024:
+                return {"ok": False, "count": 0, "platforms": [], "message": "文件过大（超过 20MB）"}
+        except OSError:
+            return {"ok": False, "count": 0, "platforms": [], "message": "文件无法读取"}
+        cookies = _read_cookie_file(raw)
+        if not cookies:
+            return {"ok": False, "count": 0, "platforms": [],
+                    "message": "没有解析到有效 Cookie（需要 Netscape cookies.txt 的 7 列制表符格式）"}
+        platforms = []
+        for name in EMBED_LOGIN:
+            if any(_domain_matches(c.get("domain", ""), EMBED_LOGIN[name][1]) for c in cookies):
+                platforms.append(name)
+        if not platforms:
+            return {"ok": False, "count": len(cookies), "platforms": [],
+                    "message": "文件中未识别到受支持的视频平台 Cookie"}
+        return {"ok": True, "count": len(cookies), "platforms": platforms,
+                "message": f"已识别 {len(cookies)} 条 Cookie，平台：{'、'.join(platforms)}（未做在线有效性校验）"}
 
     def test_cookies(self):
         s = self._settings
@@ -3679,8 +4631,24 @@ try {
             return {"ok": False, "message": "当前未启用登录态：请先在上方选择「读取浏览器登录态」或「cookies.txt 文件」。"}
         if mode == "file" and not Path(s.get("cookies_file") or "").is_file():
             return {"ok": False, "message": "还没有选择有效的 cookies.txt 文件。"}
-        probe = "https://www.bilibili.com/video/BV1GJ411x7h7"
-        cmd = [str(YTDLP), "--ignore-config", "--encoding", "utf-8", "--simulate", "--print", "%(resolution)s|%(title).40s",
+        cookies = self._snapshot_cookies()
+        if not cookies:
+            return {"ok": False, "message": "未能读取到有效 Cookie，请重新导入或登录。"}
+        platforms = [name for name in EMBED_LOGIN
+                     if any(_domain_matches(c.get("domain", ""), EMBED_LOGIN[name][1]) for c in cookies)]
+        if not platforms:
+            return {"ok": False, "message": "Cookie 中未识别到支持的平台。"}
+        src = f"已读取 {BROWSER_LABELS.get(s.get('browser'), s.get('browser'))} Cookie" if mode == "browser" else "已使用 cookies.txt"
+        probe = None
+        label = platforms[0]
+        if "哔哩哔哩" in platforms:
+            probe, label = "https://www.bilibili.com/video/BV1GJ411x7h7", "哔哩哔哩"
+        elif "YouTube" in platforms:
+            probe, label = "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "YouTube"
+        if not probe:
+            return {"ok": True, "verified": False,
+                    "message": f"Cookie 文件可读取（{len(cookies)} 条，平台：{'、'.join(platforms)}；{src}）。该平台暂不支持在线探测，不代表账号一定有效。"}
+        cmd = [str(YTDLP), "--ignore-config", "--encoding", "utf-8", "--simulate", "--print", "%(resolution)s|%(id)s",
                *self.net_args(s), probe]
         code, out = run_capture(cmd, timeout=100)
         text = strip_ansi(out)
@@ -3690,17 +4658,18 @@ try {
         if any(p in low for p in bad):
             friendly, detail = friendly_error(text)
             return {"ok": False, "message": friendly, "detail": detail}
-        if code == 0:
-            result = ""
-            for line in text.splitlines():
-                ln = line.strip()
-                if "|" in ln and not ln.startswith(("[", "WARNING", "ERROR", "Deprecated")):
+        if code != 0:
+            friendly, detail = friendly_error(text)
+            return {"ok": False, "message": friendly, "detail": detail}
+        result = ""
+        for line in text.splitlines():
+            ln = line.strip()
+            if "|" in ln and not ln.startswith(("[", "WARNING", "ERROR", "Deprecated")):
+                if re.match(r"^[^|]*\|\s*[A-Za-z0-9_-]+\s*$", ln):
                     result = ln
-            res = result.split("|")[0].strip() if result else ""
-            src = f"已读取 {BROWSER_LABELS.get(s.get('browser'), s.get('browser'))} Cookie" if mode == "browser" else "已使用 cookies.txt"
-            return {"ok": True, "message": f"登录态可用！B 站测试视频当前最高解析到 {res or '成功'}（{src}）。", "resolution": res}
-        friendly, detail = friendly_error(text)
-        return {"ok": False, "message": friendly, "detail": detail}
+        res = result.split("|")[0].strip() if result else ""
+        return {"ok": True, "verified": False, "resolution": res,
+                "message": f"Cookie 可读取（{len(cookies)} 条，平台：{label}；{src}）；{label} 测试视频解析成功{('，最高 ' + res) if res else ''}。注意：该结果不代表账号登录态一定有效。"}
 
     def update_ytdlp(self):
         if not bool(YTDLP):
@@ -3714,94 +4683,130 @@ try {
         latest, err = _latest_ytdlp_version()
         if not latest:
             return {"ok": False, "message": f"检查更新失败（无法获取版本信息）：{err}"}
+        latest = str(latest).strip().lstrip("vV")
+        if not _valid_version(latest):
+            return {"ok": False, "message": "获取到的 yt-dlp 版本号格式无效，已拒绝更新。"}
         if latest == cur:
             return {"ok": True, "updated": False, "message": f"yt-dlp 已是最新版本（{cur}）。", "version": cur}
-        url = f"https://github.com/yt-dlp/yt-dlp/releases/download/{latest}/yt-dlp.exe"
-        tmp = DATA_DIR / "yt-dlp.update.exe"
+        target = Path(YTDLP).resolve()
+        if not (target.parent.name.lower() == "bin" and target.parent.parent.name.lower() == "_internal"):
+            return {"ok": False, "message": "仅支持更新随包内的 yt-dlp 核心（_internal/bin），已保留当前版本。"}
+        url = f"{YTDLP_UPDATE_URL_PREFIX}{latest}/yt-dlp.exe"
+        sums_url = f"{YTDLP_UPDATE_URL_PREFIX}{latest}/SHA2-256SUMS"
+        if not _valid_ytdlp_update_url(url) or not _valid_ytdlp_update_url(sums_url):
+            return {"ok": False, "message": "更新地址不受信任，已拒绝。"}
+        sums_raw = _curl_bytes(sums_url, timeout=10, max_bytes=512 * 1024) or _urllib_bytes(sums_url, timeout=8, max_bytes=512 * 1024)
+        expected = ""
+        for line in sums_raw.decode("utf-8", "replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].strip().lstrip("*") == "yt-dlp.exe" and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                expected = parts[0].lower()
+                break
+        if not expected:
+            return {"ok": False, "message": "无法获取官方 SHA2-256SUMS 校验值，已拒绝更新核心并保留当前版本。"}
+        fd, tmp_name = tempfile.mkstemp(prefix="yt-dlp.update.", suffix=".exe", dir=str(DATA_DIR))
+        os.close(fd)
+        tmp = Path(tmp_name)
         try:
-            last_err = None
-            new_ver = ""
-            for _ in range(3):
-                ok, derr = _download_file(url, str(tmp), attempts=2)
-                if not ok:
-                    last_err = derr
-                    continue
-                code, out = run_capture([str(tmp), "--version"], timeout=30)
-                new_ver = strip_ansi(out).strip() if code == 0 else ""
-                if new_ver and new_ver.startswith(latest.split(".")[0]):
-                    break
-                new_ver = ""
-                last_err = "更新包校验失败"
-                try:
-                    tmp.unlink(missing_ok=True)
-                except Exception:  # noqa: BLE001
-                    pass
-            if not new_ver:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except Exception:  # noqa: BLE001
-                    pass
-                return {"ok": False, "message": f"更新包下载不完整或校验失败，已保留当前版本。（{last_err}）"}
+            ok, derr = _download_file(url, str(tmp), attempts=3, expected_sha256=expected)
+            if not ok:
+                return {"ok": False, "message": f"更新核心下载或 SHA-256 校验失败，已保留当前版本。（{_redact_text(str(derr))[:100]}）"}
+            code, out = run_capture([str(tmp), "--version"], timeout=30)
+            new_ver = strip_ansi(out).strip().splitlines()[-1].strip() if code == 0 and strip_ansi(out).strip() else ""
+            if not _valid_version(new_ver) or new_ver.lstrip("vV") != latest:
+                return {"ok": False, "message": f"核心版本校验失败（{new_ver or '空'} ≠ {latest}），已保留当前版本。"}
+            backup = target.with_name(target.name + ".backup")
             try:
-                shutil.copy2(YTDLP, DATA_DIR / "yt-dlp.exe.backup")
+                shutil.copy2(target, backup)
             except Exception:  # noqa: BLE001
                 pass
-            shutil.copy2(tmp, YTDLP)
-            tmp.unlink(missing_ok=True)
+            try:
+                shutil.copy2(tmp, target)
+            except Exception as e:  # noqa: BLE001
+                try:
+                    if backup.is_file():
+                        shutil.copy2(backup, target)
+                except Exception:  # noqa: BLE001
+                    pass
+                return {"ok": False, "message": "替换核心失败：" + _redact_text(str(e))[:100]}
             self._ytdlp_version = new_ver
             return {"ok": True, "updated": True, "message": f"已更新：{cur} → {new_ver}", "version": new_ver}
         except Exception as e:  # noqa: BLE001
+            return {"ok": False, "message": f"更新失败：{_redact_text(str(e))[:120]}"}
+        finally:
             try:
                 tmp.unlink(missing_ok=True)
             except Exception:  # noqa: BLE001
                 pass
-            return {"ok": False, "message": f"更新失败：{e}"}
+
+
+JS_API_WHITELIST = (
+    "bootstrap", "save_last_page", "poll", "parse_url", "cancel_parse", "extract_batch_links",
+    "start_downloads", "pause_job", "resume_job", "cancel_job", "dismiss_job",
+    "bulk_job_action", "save_settings", "choose_folder", "choose_cookies_file",
+    "validate_cookies_file", "open_url", "logout", "set_autostart", "pin_taskbar", "check_update",
+    "start_update", "update_poll", "apply_update", "clipboard_peek", "clipboard_dismiss",
+    "clipboard_clear_ignored", "clipboard_read", "login_overview", "check_login_health",
+    "login_profiles", "switch_profile", "delete_profile", "auto_login", "embedded_login_start",
+    "embedded_login_poll", "embedded_login_finish", "embedded_login_cancel", "test_cookies",
+    "test_proxy", "cleanup_cache", "export_diagnostics", "export_settings", "import_settings",
+    "reset_settings", "close_action", "open_output_dir", "reveal_file", "update_ytdlp",
+)
+
+
+class JsApiFacade:
+    """Narrow pywebview bridge: exposes only methods explicitly allowed by JS_API_WHITELIST."""
+
+    def __init__(self, api):
+        self._api = api
+
+
+def _make_bridge_method(name):
+    def _call(self, *args, **kwargs):
+        return getattr(self._api, name)(*args, **kwargs)
+    _call.__name__ = name
+    _call.__qualname__ = f"JsApiFacade.{name}"
+    return _call
+
+
+for _bridge_name in JS_API_WHITELIST:
+    setattr(JsApiFacade, _bridge_name, _make_bridge_method(_bridge_name))
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--login-helper":
+        return _login_helper_main(sys.argv[2:])
     import webview
 
     # Single instance guard: a second launch activates the existing window instead of stacking.
     _mutex = None
     try:
-        import ctypes
-        _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\yt-dlp-desktop-single-instance")
-        if _mutex and ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        _mutex = k32.CreateMutexW(None, False, "Local\\yt-dlp-desktop-single-instance")
+        if _mutex and ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(_mutex)
             log("another instance is already running; activating it")
             _activate_existing_instance()
-            return
+            return 0
     except Exception:  # noqa: BLE001
         pass
     try:
-        import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("yt-dlp.desktop")
     except Exception:  # noqa: BLE001
         pass
-    if getattr(sys, "frozen", False):
-        try:
-            _ensure_shortcuts()
-        except Exception as e:  # noqa: BLE001
-            log("ensure shortcuts error:", e)
-
-        def _pin_later():
-            time.sleep(1.4)
-            try:
-                _auto_pin_taskbar()
-            except Exception as e:  # noqa: BLE001
-                log("auto pin error:", e)
-
-        threading.Thread(target=_pin_later, daemon=True).start()
     api = Api()
-    # Local debugging port lets us read cookies from the in-app login window via CDP.
-    port = _pick_port()
-    if port:
-        try:
-            webview.settings["REMOTE_DEBUGGING_PORT"] = port
-            api._cdp_port = port
-            log("CDP debugging port:", port)
-        except Exception as e:  # noqa: BLE001
-            log("set REMOTE_DEBUGGING_PORT failed:", e)
-            api._cdp_port = 0
+    # Pending profile cleanup from a previous logout: run before WebView2 starts and locks files.
+    try:
+        marker = DATA_DIR / "webview_clear.pending"
+        if marker.is_file():
+            for name in ("webview_login", "webview"):
+                shutil.rmtree(DATA_DIR / name, ignore_errors=True)
+            marker.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
     index = _resource("web/index.html")
     geom = api._settings.get("window_geom") or {}
     win_w = 1260
@@ -3825,7 +4830,7 @@ def main():
         pass
     create_kwargs = dict(
         url=index.as_uri(),
-        js_api=api,
+        js_api=JsApiFacade(api),
         width=win_w,
         height=win_h,
         min_size=(1040, 720),
@@ -3899,4 +4904,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)

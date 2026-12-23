@@ -1,0 +1,11 @@
+{
+  "name": "yt-dlp-desktop-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:frontend": "node tests/frontend.test.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "31.3.0"
+  }
+}
