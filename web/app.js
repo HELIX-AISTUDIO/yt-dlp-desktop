@@ -1,0 +1,1955 @@
+'use strict';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const state = {
+  boot: null,
+  settings: {},
+  loginInfo: { active: false, platforms: {}, label: '' },
+  result: null,
+  selected: new Set(),
+  parseOpts: { qualityIdx: 0, mode: 'video', subs: false },
+  jobs: [],
+  jobsJson: '',
+  prevStatus: {},
+  parsing: false,
+  extFilter: '',
+  extShowBroken: false,
+  extLimit: 240,
+  platformFilter: '',
+  lastToastAt: 0,
+  activePage: 'download',
+  urlMode: 'single',
+  batch: null,
+  batchOpts: { quality: 'auto' },
+  updateInfo: null,
+  updateChecking: false,
+  updatePhase: 'idle',
+  updateState: null,
+  updPoll: null,
+  updModalOpen: false,
+};
+
+const QUICK_PLATFORMS = ['哔哩哔哩', 'YouTube', '抖音', '小红书', '微博', 'TikTok', 'X（Twitter）', '网易云音乐'];
+const PAGE_CRUMBS = { download: '下载', platforms: '支持平台', settings: '偏好设置' };
+const PAGE_TITLES = { download: 'yt-dlp', platforms: '支持平台 - yt-dlp', settings: '设置 - yt-dlp' };
+
+const ICON = {
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8.5 5.6v12.8l10.4-6.4z"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 12.5 10 17.5 19 7"/></svg>',
+  inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v10.5m0 0 4-4m-4 4-4-4"/><path d="M5 19.5h14"/></svg>',
+  clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>',
+  x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  link: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+};
+const BATCH_QUALITIES = [
+  { id: 'auto', label: '最佳画质（自动）', selector: 'bv*+ba/b' },
+  { id: 'h1080', label: '最高 1080p', selector: 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b' },
+  { id: 'h720', label: '最高 720p', selector: 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b' },
+  { id: 'h480', label: '最高 480p（省流量）', selector: 'bv*[height<=480]+ba/b[height<=480]/bv*+ba/b' },
+];
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function api(name, ...args) {
+  return window.pywebview.api[name](...args);
+}
+function humanBytes(n) {
+  n = Number(n) || 0;
+  if (!n) return '';
+  if (n < 1024) return n.toFixed(0) + ' B';
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+  return (n >= 100 ? n.toFixed(0) : n.toFixed(1)) + ' ' + units[i];
+}
+function toast(msg, type = 'info') {
+  const box = $('#toasts');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.innerHTML = '<span class="t-dot"></span><span>' + esc(msg) + '</span>';
+  box.appendChild(el);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 280); }, type === 'err' ? 4500 : 2600);
+}
+function toastThrottled(msg, type) {
+  const now = Date.now();
+  if (now - state.lastToastAt > 1400) { state.lastToastAt = now; toast(msg, type); }
+}
+
+/* ============================================================
+   boot
+   ============================================================ */
+let booted = false;
+function tryBoot() {
+  if (booted) return;
+  if (window.pywebview && window.pywebview.api) {
+    booted = true;
+    boot();
+  }
+}
+window.addEventListener('pywebviewready', tryBoot);
+window.addEventListener('DOMContentLoaded', () => {
+  setTimeout(tryBoot, 250);
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries++;
+    if (booted) { clearInterval(timer); return; }
+    tryBoot();
+    if (tries > 24) {
+      clearInterval(timer);
+      if (!booted && !window.pywebview) {
+        document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;display:grid;place-items:center;background:#141414;color:#8f8f8f;font-size:13px;z-index:9999">未能连接到桌面后端，请通过 yt-dlp 桌面程序启动。</div>');
+      }
+    }
+  }, 250);
+});
+
+async function boot() {
+  try {
+    state.boot = await api('bootstrap');
+  } catch (e) {
+    document.body.insertAdjacentHTML('beforeend', `<div style="padding:24px;color:#f07272;font-size:13px">初始化失败：${esc(e)}</div>`);
+    return;
+  }
+  state.settings = state.boot.settings || {};
+  state.loginInfo = state.boot.login || { active: false, platforms: {}, label: '' };
+  applyTheme();
+  applySidebar();
+  renderQuickPlatforms();
+  renderAbout();
+  applySettingsToUI();
+  renderLoginStatus();
+  renderPlatforms();
+  renderExtractors();
+  renderJobs();
+  bindNav();
+  bindDownload();
+  bindUrlModes();
+  bindClipboard();
+  bindUpdateUI();
+  bindSettings();
+  bindPlatforms();
+  bindWizard();
+  bindKeys();
+  startClipboardWatch();
+  renderUpdateSection();
+  if (state.settings.auto_check_update !== false) {
+    setTimeout(() => { checkAppUpdate(false); }, 2000);
+    setInterval(() => {
+      if (state.settings.auto_check_update !== false && !WIZ.open && !clipPromptOpen && !updatePhaseActive()) checkAppUpdate(false);
+    }, 6 * 3600 * 1000);
+  }
+  pollOnce();
+  setInterval(pollOnce, 500);
+  if (!state.boot.ytdlp_ok) toast('未找到 yt-dlp 核心组件，下载功能不可用', 'err');
+}
+
+/* ============================================================
+   theme / nav
+   ============================================================ */
+function applyTheme() {
+  const t = state.settings.theme === 'dark' ? 'dark' : 'light';
+  document.body.dataset.theme = t;
+  const btn = $('#btnTheme');
+  if (btn) btn.title = t === 'dark' ? '切换到纯白主题' : '切换到纯黑主题';
+}
+
+function switchPage(page) {
+  state.activePage = page;
+  $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
+  $$('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + page));
+  const crumb = $('#crumbText'); if (crumb) crumb.textContent = PAGE_CRUMBS[page] || '';
+  document.title = PAGE_TITLES[page] || 'yt-dlp';
+  const main = $('#main'); if (main) main.scrollTop = 0;
+}
+function bindNav() {
+  $$('.nav-item').forEach((b) => { b.onclick = () => switchPage(b.dataset.page); });
+  const toggle = $('#btnSideToggle');
+  if (toggle) toggle.onclick = async () => {
+    const next = !state.settings.sidebar_collapsed;
+    state.settings.sidebar_collapsed = next;
+    applySidebar();
+    try { const r = await api('save_settings', { sidebar_collapsed: next }); if (r && r.ok) state.settings = r.settings; } catch (e) { /* ignore */ }
+  };
+  const ss = $('.side-search');
+  if (ss) ss.addEventListener('click', () => {
+    if (!state.settings.sidebar_collapsed) return;
+    state.settings.sidebar_collapsed = false;
+    applySidebar();
+    try { api('save_settings', { sidebar_collapsed: false }).then((r) => { if (r && r.ok) state.settings = r.settings; }).catch(() => {}); } catch (e) { /* ignore */ }
+    setTimeout(() => { const s = $('#sideSearch'); if (s) s.focus(); }, 80);
+  });
+  const st = $('#sideStatus');
+  if (st) st.addEventListener('click', (e) => {
+    const row = e.target.closest('[data-side-action]');
+    if (!row) return;
+    if (row.dataset.sideAction === 'login') openLoginWizard();
+    else switchPage('settings');
+  });
+}
+
+function applySidebar() {
+  const collapsed = !!state.settings.sidebar_collapsed;
+  document.body.dataset.side = collapsed ? 'collapsed' : 'expanded';
+  const btn = $('#btnSideToggle');
+  if (btn) btn.title = collapsed ? '展开侧栏' : '收起侧栏';
+  $$('.nav-item').forEach((b) => {
+    const span = b.querySelector('span');
+    const label = span ? span.textContent.trim() : '';
+    if (collapsed && label) b.title = label; else b.removeAttribute('title');
+  });
+}
+
+/* ============================================================
+   sidebar status / about
+   ============================================================ */
+function stRow(color, name, val, title, action) {
+  const tip = `${name}：${val}${title ? ' · ' + title : ''}${action === 'login' ? '（点击登录）' : (action === 'settings' ? '（点击查看设置）' : '')}`;
+  return `<button type="button" class="st-row" ${action ? `data-side-action="${action}"` : ''} title="${esc(tip)}"><span class="st-dot ${color}"></span><span class="st-name">${esc(name)}</span><span class="st-val">${esc(val)}</span></button>`;
+}
+function loggedPlatformNames() {
+  const p = (state.loginInfo && state.loginInfo.platforms) || {};
+  return Object.keys(p);
+}
+function isLoggedInPlatform(name) {
+  return !!(state.loginInfo && state.loginInfo.platforms && state.loginInfo.platforms[name]);
+}
+async function refreshLoginOverview() {
+  try {
+    const ov = await api('login_overview');
+    if (ov) {
+      state.loginInfo = ov;
+      if (ov.settings) state.settings = ov.settings;
+    }
+  } catch (e) { /* ignore */ }
+  renderLoginStatus();
+  renderPlatforms();
+  if (WIZ.open && WIZ.step === 'pick') renderWizard();
+}
+function loginState() {
+  const s = state.settings || {};
+  const names = loggedPlatformNames();
+  const namesTxt = names.join('、');
+  if (s.cookie_mode === 'browser') {
+    const lbl = (state.boot.browser_labels || {})[s.browser] || s.browser || '浏览器';
+    return {
+      active: true, source: lbl, short: `已登录 · ${lbl}`, title: names.length ? `已登录 · ${namesTxt}` : `已登录 · ${lbl}`,
+      detail: `${names.length ? `已登录平台：${namesTxt}。` : ''}登录态来自 ${lbl}，已保存在本机，之后下载无需保持浏览器打开。`,
+    };
+  }
+  if (s.cookie_mode === 'file') {
+    const path = String(s.cookies_file || '');
+    const name = path.split(/[\\/]/).pop() || 'cookies.txt';
+    const embedded = s.login_origin === 'embedded' || (!s.login_origin && /yt-dlp-desktop/i.test(path) && name === 'cookies.txt');
+    if (embedded) {
+      return {
+        active: true, source: '应用内登录',
+        short: names.length ? `已登录 · ${names.length} 平台` : '已登录',
+        title: names.length ? `已登录 · ${namesTxt}` : '已登录 · 应用内登录',
+        detail: names.length
+          ? `已登录平台：${namesTxt}。登录态已保存在本机，重启后依然有效。`
+          : '登录态由应用内登录窗口获取并保存在本机，关闭浏览器或重启软件后依然有效。',
+      };
+    }
+    return {
+      active: true, source: 'cookies.txt', short: names.length ? `已登录 · ${names.length} 平台` : '已登录 · 文件',
+      title: names.length ? `已登录 · ${namesTxt}` : '已登录 · cookies.txt',
+      detail: `${names.length ? `已登录平台：${namesTxt}。` : ''}正在使用 cookies.txt 文件（${name}），浏览器开着也不影响。`,
+    };
+  }
+  return {
+    active: false, source: '', short: '未登录', title: '未登录',
+    detail: '公开视频可直接下载；登录后可下载 4K、高码率与会员内容。',
+  };
+}
+function logoImg(it, cls = '') {
+  const src = (it && it.logo) ? String(it.logo) : '';
+  if (!src) return `<span class="p-dot" style="--c:${esc((it && it.color) || '#8f8f8f')}"></span>`;
+  return `<img class="logo-img ${cls}" src="logos/${esc(src)}" alt="" draggable="false">`;
+}
+function renderSideStatus() {
+  const b = state.boot;
+  if (!b) return;
+  const rt = (b.runtimes || []).map((r) => r.name[0].toUpperCase() + r.name.slice(1)).join(' · ');
+  const ls = loginState();
+  const rows = [
+    stRow(b.ytdlp_ok ? 'green' : 'red', 'yt-dlp', b.ytdlp_version || '缺失', b.ytdlp_ok ? '核心下载组件' : '未找到 yt-dlp 核心组件', 'settings'),
+    stRow(b.ffmpeg_ok ? 'green' : 'red', 'ffmpeg', b.ffmpeg_version || '缺失', '音视频合并与音频转换', 'settings'),
+    stRow(rt ? 'green' : 'amber', 'JS 运行时', rt || '未检测到', '用于求解 YouTube 签名挑战', 'settings'),
+    stRow(ls.active ? 'green' : 'gray', '登录态', ls.short, ls.detail, 'login'),
+  ];
+  $('#sideStatus').innerHTML = '<div class="group-label">状态</div>' + rows.join('');
+  $('#navSites').textContent = Number(b.extractors.working || 0).toLocaleString();
+  const fv = $('#footVer'); if (fv) fv.textContent = 'v' + (b.app.version || '');
+  renderAbout();
+}
+function renderAbout() {
+  const b = state.boot;
+  const rt = (b.runtimes || []).map((r) => `${r.name}（${r.path}）`).join('<br>');
+  $('#aboutList').innerHTML = `
+    <div class="k">yt-dlp</div><div class="v">${esc(b.ytdlp_version || '未找到')}</div>
+    <div class="k">ffmpeg</div><div class="v">${esc(b.ffmpeg_version || '未找到')}</div>
+    <div class="k">JS 运行时</div><div class="v">${rt || '未检测到（YouTube 部分格式可能缺失）'}</div>
+    <div class="k">登录态</div><div class="v">${esc(loginState().title)}</div>
+    <div class="k">程序目录</div><div class="v">${esc(b.root || '')}</div>
+    <div class="k">软件版本</div><div class="v">${esc(b.app.name)} v${esc(b.app.version)}</div>`;
+}
+function renderLoginStatus() {
+  const ls = loginState();
+  const row = $('#loginStatusRow');
+  if (row) {
+    row.innerHTML = `<span class="st-dot ${ls.active ? 'green' : 'gray'}"></span><div class="login-txt"><div class="login-ttl">${esc(ls.title)}</div><div class="login-sub">${esc(ls.detail)}</div></div>`;
+  }
+  const tag = $('#loginTag'); if (tag) tag.classList.toggle('hidden', !ls.active);
+  const lo = $('#btnLogout'); if (lo) lo.classList.toggle('hidden', !ls.active);
+  const btn = $('#btnOpenLogin'); if (btn) btn.textContent = ls.active ? '刷新 / 更换账号' : '登录平台账号';
+  renderSideStatus();
+}
+function renderQuickPlatforms() {
+  const all = state.boot.platforms.groups.flatMap((g) => g.items);
+  const chips = QUICK_PLATFORMS.map((name) => {
+    const it = all.find((x) => x.name === name);
+    if (!it) return '';
+    const label = it.name === '哔哩哔哩' ? 'B站' : it.name.replace('（Twitter）', '');
+    return `<button type="button" class="hint-chip" data-quick="${esc(it.name)}" title="查看 ${esc(it.name)} 支持情况"><span class="p-dot" style="--c:${esc(it.color)}"></span><span>${esc(label)}</span></button>`;
+  }).join('');
+  $('#quickPlatforms').innerHTML = chips;
+  $$('#quickPlatforms [data-quick]').forEach((el) => {
+    el.onclick = () => {
+      switchPage('platforms');
+      setFilter(el.dataset.quick, 'none');
+    };
+  });
+}
+
+/* ============================================================
+   download page
+   ============================================================ */
+function findPlatform(extractor) {
+  const ext = (extractor || '').toLowerCase();
+  for (const g of state.boot.platforms.groups) {
+    for (const it of g.items) {
+      if ((it.match || []).some((m) => ext.includes(m.toLowerCase()))) {
+        if (it.short === 'G' && it.name.startsWith('任意网页')) {
+          return Object.assign({}, it, { name: '通用解析', short: 'WEB' });
+        }
+        return it;
+      }
+    }
+  }
+  return { name: extractor || '网页', short: 'WEB', color: '#8f8f8f' };
+}
+
+function showParseError(res) {
+  const box = $('#parseError');
+  box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>` +
+    (res.login ? '<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>' : '') + '</div>' +
+    (res.detail ? `<details><summary>查看技术详情</summary><pre>${esc(res.detail)}</pre></details>` : '');
+  box.classList.remove('hidden');
+  const b = $('#btnErrLogin');
+  if (b) b.onclick = () => openLoginWizard();
+}
+function setParseBtnLoading(on) {
+  const btn = $('#btnParse');
+  btn.disabled = on;
+  btn.innerHTML = on ? '<span class="spinner"></span>解析中' : '解析';
+}
+
+async function doParse() {
+  if (state.parsing) return;
+  const url = $('#urlInput').value.trim();
+  if (!url) { toast('请先粘贴视频链接', 'warn'); $('#urlInput').focus(); return; }
+  state.parsing = true;
+  $('#parseError').classList.add('hidden');
+  $('#resultArea').innerHTML = '';
+  if (state.batch) { state.batch = null; renderBatch(); }
+  $('#parseLoading').classList.remove('hidden');
+  setParseBtnLoading(true);
+  try {
+    const res = await api('parse_url', url);
+    if (res && res.ok) {
+      state.result = res;
+      state.selected = new Set();
+      if (res.kind === 'playlist') res.entries.forEach((_, i) => state.selected.add(i));
+      state.parseOpts = { qualityIdx: 0, mode: 'video', subs: !!state.settings.subtitles };
+      renderResult();
+      const area = $('#resultArea');
+      if (area && area.scrollIntoView) area.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } else {
+      state.result = null;
+      showParseError(res || { error: '解析失败', detail: '' });
+    }
+  } catch (e) {
+    state.result = null;
+    showParseError({ error: '解析过程出现异常：' + e, detail: '' });
+  } finally {
+    state.parsing = false;
+    $('#parseLoading').classList.add('hidden');
+    setParseBtnLoading(false);
+  }
+}
+
+function renderResult() {
+  const area = $('#resultArea');
+  const res = state.result;
+  if (!res) { area.innerHTML = ''; return; }
+  if (res.kind === 'video') {
+    area.innerHTML = videoResultHtml(res);
+    bindVideoEvents();
+  } else {
+    area.innerHTML = playlistResultHtml(res);
+    bindPlaylistEvents();
+  }
+}
+
+function videoResultHtml(res) {
+  const plat = findPlatform(res.extractor);
+  const q = res.qualities || [];
+  const qid = Math.min(state.parseOpts.qualityIdx, Math.max(0, q.length - 1));
+  const opts = q.map((x, i) => `<option value="${i}" ${i === qid ? 'selected' : ''}>${esc(x.label)}</option>`).join('');
+  const meta = [];
+  if (res.uploader) meta.push(`<span>UP 主 ${esc(res.uploader)}</span>`);
+  if (res.view_count) meta.push(`<span>播放 ${Number(res.view_count).toLocaleString('zh-CN')}</span>`);
+  if (res.upload_date) meta.push(`<span>${esc(res.upload_date)}</span>`);
+  meta.push(`<span>来源 ${esc(plat.name)}</span>`);
+  const mode = state.parseOpts.mode;
+  const afmt = (state.settings.audio_format || 'mp3').toUpperCase();
+  return `
+  <div class="card result-card" id="videoCard">
+    <div class="thumb-wrap">
+      <span class="thumb-fallback">${ICON.play}</span>
+      ${res.thumbnail ? `<img src="${esc(res.thumbnail)}" alt="" onerror="this.remove()">` : ''}
+    </div>
+    <div class="result-info">
+      <div class="badges">
+        <span class="badge badge-plat">${logoImg(plat)}<span>${esc(plat.name)}</span></span>
+        ${res.is_live ? '<span class="badge live">直播</span>' : ''}
+        ${res.duration_text ? `<span class="badge">${esc(res.duration_text)}</span>` : ''}
+      </div>
+      <h2 class="result-title" title="${esc(res.title)}">${esc(res.title)}</h2>
+      <div class="result-meta">${meta.join('')}</div>
+      ${res.login_hint ? `<div class="login-hint"><span class="p-dot" style="--c:var(--warn)"></span><span>${res.login_platform ? `未登录 ${esc(res.login_platform)}：` : '未启用登录态：'}登录后可解锁 4K / 高码率与会员内容</span><button type="button" class="link-btn" id="btnGotoLogin">一键登录</button></div>` : ''}
+      <div class="opt-row">
+        <div class="opt-group">
+          <span class="opt-label">下载模式</span>
+          <div class="seg" id="modeSeg">
+            <button type="button" data-mode="video" class="${mode === 'video' ? 'active' : ''}">视频</button>
+            <button type="button" data-mode="audio" class="${mode === 'audio' ? 'active' : ''}">仅音频</button>
+          </div>
+        </div>
+        <div class="opt-group ${mode === 'audio' ? 'hidden' : ''}" id="qualityGroup">
+          <span class="opt-label">清晰度</span>
+          <select class="input" id="qualitySel">${opts}</select>
+        </div>
+        <div class="opt-group ${mode === 'audio' ? 'hidden' : ''}" id="subsGroup">
+          <span class="opt-label">字幕</span>
+          <label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕（中 / 英）</span></label>
+        </div>
+        <div class="opt-group ${mode === 'video' ? 'hidden' : ''}" id="audioHintGroup">
+          <span class="opt-label">音频格式</span>
+          <div class="audio-hint">${esc(afmt)}${state.settings.embed_thumbnail !== false ? ' · 内嵌封面' : ''}（可在设置中修改）</div>
+        </div>
+        <div class="result-action">
+          <button type="button" class="btn primary big" id="btnDownload">${res.is_live ? '录制直播' : '下载'}</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function bindVideoEvents() {
+  const res = state.result;
+  const seg = $('#modeSeg');
+  if (seg) seg.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    state.parseOpts.mode = b.dataset.mode;
+    renderResult();
+  });
+  const qs = $('#qualitySel');
+  if (qs) qs.onchange = () => { state.parseOpts.qualityIdx = Number(qs.value) || 0; };
+  const sc = $('#subsChk');
+  if (sc) sc.onchange = () => { state.parseOpts.subs = sc.checked; };
+  const go = $('#btnGotoLogin');
+  if (go) go.onclick = () => openLoginWizard();
+  const dl = $('#btnDownload');
+  if (dl) dl.onclick = () => queueDownload();
+  if (res.kind === 'video' && res.is_live) {
+    const qg = $('#qualityGroup'); if (qg) qg.classList.add('hidden');
+  }
+}
+
+function playlistResultHtml(res) {
+  const plat = findPlatform(res.extractor);
+  const mode = state.parseOpts.mode;
+  const q = res.qualities || [];
+  const qid = Math.min(state.parseOpts.qualityIdx, Math.max(0, q.length - 1));
+  state.parseOpts.qualityIdx = qid;
+  const opts = q.map((x, i) => `<option value="${i}" ${i === qid ? 'selected' : ''}>${esc(x.label)}</option>`).join('');
+  const selectedCount = state.selected.size;
+  const rows = res.entries.map((e, i) => `
+    <label class="pl-row">
+      <input type="checkbox" data-idx="${i}" ${state.selected.has(i) ? 'checked' : ''}>
+      <span class="pl-idx">${e.index || (i + 1)}</span>
+      <div class="pl-thumb">${e.thumbnail ? `<img src="${esc(e.thumbnail)}" loading="lazy" alt="" onerror="this.remove()">` : ICON.play}</div>
+      <div class="pl-txt">
+        <div class="pl-title" title="${esc(e.title)}">${esc(e.title)}</div>
+        <div class="pl-sub">${esc([e.uploader, e.duration_text].filter(Boolean).join(' · ') || '时长未知')}</div>
+      </div>
+    </label>`).join('');
+  return `
+  <div class="card result-card playlist-card" id="playlistCard">
+    <div class="pl-head">
+      <div style="min-width:0">
+        <div class="badges">
+          <span class="badge badge-plat">${logoImg(plat)}<span>${esc(plat.name)}</span></span>
+          <span class="badge">合集 / 播放列表</span>
+          <span class="badge">共 ${esc(res.total || res.count)} 个${res.truncated ? ` · 列出前 ${res.count} 个` : ''}</span>
+          ${res.uploader ? `<span class="badge">${esc(res.uploader)}</span>` : ''}
+        </div>
+        <h2 class="result-title" style="-webkit-line-clamp:1" title="${esc(res.title)}">${esc(res.title)}</h2>
+      </div>
+    </div>
+    <div class="opt-row">
+      <div class="opt-group">
+        <span class="opt-label">下载模式</span>
+        <div class="seg" id="modeSeg">
+          <button type="button" data-mode="video" class="${mode === 'video' ? 'active' : ''}">视频</button>
+          <button type="button" data-mode="audio" class="${mode === 'audio' ? 'active' : ''}">仅音频</button>
+        </div>
+      </div>
+      <div class="opt-group ${mode === 'audio' ? 'hidden' : ''}" id="qualityGroup">
+        <span class="opt-label">清晰度</span>
+        <select class="input" id="qualitySel">${opts}</select>
+      </div>
+      <div class="opt-group ${mode === 'audio' ? 'hidden' : ''}" id="subsGroup">
+        <span class="opt-label">字幕</span>
+        <label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕（中 / 英）</span></label>
+      </div>
+      <div class="result-action">
+        <button type="button" class="btn ghost sm" id="btnSelAll">全选</button>
+        <button type="button" class="btn ghost sm" id="btnSelNone">取消全选</button>
+        <button type="button" class="btn primary big" id="btnDownload" ${selectedCount ? '' : 'disabled'}>下载所选 (${selectedCount})</button>
+      </div>
+    </div>
+    <div class="pl-list" id="plList">${rows}</div>
+  </div>`;
+}
+
+function bindPlaylistEvents() {
+  const seg = $('#modeSeg');
+  if (seg) seg.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    state.parseOpts.mode = b.dataset.mode;
+    renderResult();
+  });
+  const qs = $('#qualitySel');
+  if (qs) qs.onchange = () => { state.parseOpts.qualityIdx = Number(qs.value) || 0; };
+  const sc = $('#subsChk');
+  if (sc) sc.onchange = () => { state.parseOpts.subs = sc.checked; };
+  const updateDownloadBtn = () => {
+    const btn = $('#btnDownload');
+    if (!btn) return;
+    btn.textContent = `下载所选 (${state.selected.size})`;
+    btn.disabled = state.selected.size === 0;
+  };
+  const list = $('#plList');
+  if (list) list.addEventListener('change', (e) => {
+    const cb = e.target.closest('input[type=checkbox][data-idx]');
+    if (!cb) return;
+    const idx = Number(cb.dataset.idx);
+    if (cb.checked) state.selected.add(idx); else state.selected.delete(idx);
+    updateDownloadBtn();
+  });
+  const all = $('#btnSelAll'); if (all) all.onclick = () => {
+    if (!state.result) return;
+    state.result.entries.forEach((_, i) => state.selected.add(i));
+    $$('#plList input[type=checkbox]').forEach((cb) => { cb.checked = true; });
+    updateDownloadBtn();
+  };
+  const none = $('#btnSelNone'); if (none) none.onclick = () => {
+    state.selected.clear();
+    $$('#plList input[type=checkbox]').forEach((cb) => { cb.checked = false; });
+    updateDownloadBtn();
+  };
+  const dl = $('#btnDownload'); if (dl) dl.onclick = () => queueDownload();
+}
+
+async function queueDownload() {
+  const res = state.result;
+  if (!res) return;
+  const mode = state.parseOpts.mode;
+  const subs = state.parseOpts.subs;
+  const q = (res.qualities && res.qualities[state.parseOpts.qualityIdx]) || (res.qualities && res.qualities[0]) || { selector: 'bv*+ba/b', label: '最佳画质' };
+  const audioLabel = '音频 · ' + (state.settings.audio_format || 'mp3').toUpperCase();
+  const qualityLabel = mode === 'audio' ? audioLabel : q.label;
+  const items = [];
+  if (res.kind === 'video') {
+    items.push({
+      url: res.url, title: res.title, uploader: res.uploader, thumbnail: res.thumbnail,
+      mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs, extractor: res.extractor,
+    });
+  } else {
+    const sel = Array.from(state.selected).sort((a, b) => a - b);
+    if (!sel.length) { toast('请先勾选要下载的视频', 'warn'); return; }
+    sel.forEach((i) => {
+      const e = res.entries[i];
+      if (!e) return;
+      items.push({
+        url: e.url, title: e.title, uploader: e.uploader, thumbnail: e.thumbnail,
+        mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs, extractor: res.extractor,
+      });
+    });
+  }
+  const btn = $('#btnDownload');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('start_downloads', items);
+    if (r && r.ok) {
+      toast(`已加入下载队列（${items.length} 个任务）`, 'ok');
+      pollOnce();
+      setTimeout(() => { const jl = $('#jobList'); if (jl && jl.scrollIntoView) jl.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, 120);
+    } else {
+      toast((r && r.error) || '加入下载队列失败', 'err');
+    }
+  } catch (e) {
+    toast('加入下载队列失败：' + e, 'err');
+  } finally {
+    if (btn) btn.disabled = res.kind === 'playlist' ? state.selected.size === 0 : false;
+  }
+}
+
+/* ============================================================
+   jobs
+   ============================================================ */
+async function pollOnce() {
+  if (!state.boot) return;
+  try {
+    const snap = await api('poll');
+    const jobs = (snap && snap.jobs) || [];
+    const json = JSON.stringify(jobs);
+    if (json !== state.jobsJson) {
+      const prev = state.prevStatus;
+      const next = {};
+      jobs.forEach((j) => {
+        next[j.id] = j.status;
+        const before = prev[j.id];
+        if (before && before !== j.status) {
+          if (j.status === 'done') {
+            const t = String(j.title || '');
+            toast('下载完成：' + (t.length > 26 ? t.slice(0, 26) + '…' : t), 'ok');
+          } else if (j.status === 'error') {
+            toast('下载失败：' + (j.error || '未知错误'), 'err');
+          }
+        }
+      });
+      state.prevStatus = next;
+      state.jobs = jobs;
+      state.jobsJson = json;
+      renderJobs();
+    }
+  } catch (e) { /* transient */ }
+}
+
+function renderJobs() {
+  const box = $('#jobList');
+  if (!box) return;
+  const jobs = state.jobs || [];
+  $('#jobCount').textContent = String(jobs.length);
+  const nav = $('#navJobs'); if (nav) nav.textContent = jobs.length ? String(jobs.length) : '';
+  if (!jobs.length) {
+    box.innerHTML = `<div class="empty-state">
+      <div class="empty-ic">${ICON.inbox}</div>
+      <div class="empty-title">还没有下载任务</div>
+      <div class="empty-sub">粘贴一个视频链接，三步就能保存到本地</div>
+      <div class="empty-steps">
+        <div class="empty-step"><span class="n">1</span>粘贴链接</div>
+        <div class="empty-step"><span class="n">2</span>选择清晰度</div>
+        <div class="empty-step"><span class="n">3</span>一键下载</div>
+      </div>
+    </div>`;
+    return;
+  }
+  box.innerHTML = jobs.map(jobHtml).join('');
+}
+
+function jobHtml(job) {
+  const st = job.status;
+  const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+  let pctText = '—';
+  if (st === 'running') pctText = pct.toFixed(0) + '%';
+  else if (st === 'done') pctText = '100%';
+  else if (st === 'queued') pctText = '…';
+  else if (st === 'error') pctText = '失败';
+  let sub = [job.quality_label, job.uploader].filter(Boolean).join(' · ');
+  if (st === 'running') sub = [sub, job.stage || '正在下载…'].filter(Boolean).join(' · ');
+  else if (st === 'queued') sub += ' · 排队中';
+  else if (st === 'done') sub += ' · 已完成';
+  else if (st === 'canceled') sub += ' · 已取消';
+
+  const meta = [];
+  if (st === 'running') {
+    if (job.speed) meta.push(`<span>速度 ${esc(job.speed)}</span>`);
+    if (job.eta) meta.push(`<span>剩余 ${esc(job.eta)}</span>`);
+    if (job.total) meta.push(`<span>${humanBytes(job.downloaded || 0)} / ${humanBytes(job.total)}</span>`);
+    else if (job.downloaded) meta.push(`<span>已下载 ${humanBytes(job.downloaded)}</span>`);
+  } else if (st === 'done') {
+    const base = job.filepath ? String(job.filepath).split(/[\\/]/).pop() : '';
+    meta.push(`<span title="${esc(job.filepath || '')}">已保存：${esc(base || '文件已生成')}</span>`);
+  } else if (st === 'error') {
+    meta.push(`<span>${esc(job.error || '下载失败')}</span>`);
+  } else if (st === 'queued') {
+    meta.push('<span>等待空闲下载通道…</span>');
+  }
+
+  const actions = [];
+  if (st === 'running' || st === 'queued') {
+    actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">取消</button>`);
+  }
+  if (st === 'done') {
+    actions.push(`<button type="button" class="btn ghost sm" data-job-action="reveal" data-id="${esc(job.id)}" data-path="${esc(job.filepath || '')}">打开文件夹</button>`);
+  }
+  if (st === 'error') {
+    actions.push(`<button type="button" class="btn primary sm" data-job-action="retry" data-id="${esc(job.id)}">重试</button>`);
+  }
+  if (st === 'done' || st === 'error' || st === 'canceled') {
+    actions.push(`<button type="button" class="btn ghost sm" data-job-action="dismiss" data-id="${esc(job.id)}">移除</button>`);
+  }
+  const detail = (st === 'error' && job.detail)
+    ? `<details class="job-detail"><summary>查看错误详情</summary><pre>${esc(job.detail)}</pre></details>` : '';
+  const barPct = st === 'done' ? 100 : st === 'queued' ? 0 : st === 'error' ? Math.max(pct, 4) : pct;
+  return `
+  <div class="job-card ${esc(st)}">
+    <div class="job-thumb">${job.thumbnail ? `<img src="${esc(job.thumbnail)}" alt="" onerror="this.remove()">` : ICON.play}</div>
+    <div class="job-main">
+      <div class="job-top">
+        <div class="job-title" title="${esc(job.title)}">${esc(job.title)}</div>
+        <div class="job-pct">${pctText}</div>
+      </div>
+      <div class="job-sub">${esc(sub)}</div>
+      <div class="bar"><div class="bar-fill" style="width:${barPct}%"></div></div>
+      <div class="job-meta">${meta.join('')}</div>
+      ${detail}
+    </div>
+    <div class="job-actions">${actions.join('')}</div>
+  </div>`;
+}
+
+function bindDownload() {
+  $('#btnParse').onclick = doParse;
+  $('#urlInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') doParse(); });
+  $('#btnPaste').onclick = async () => {
+    try {
+      const t = await navigator.clipboard.readText();
+      if (t && t.trim()) {
+        $('#urlInput').value = t.trim();
+        $('#urlInput').focus();
+      } else {
+        toast('剪贴板是空的', 'warn');
+      }
+    } catch (e) {
+      $('#urlInput').focus();
+      toast('请按 Ctrl+V 粘贴链接', 'warn');
+    }
+  };
+  $('#btnOpenOut').onclick = () => api('open_output_dir');
+  $('#btnTheme').onclick = async () => {
+    const next = state.settings.theme === 'dark' ? 'light' : 'dark';
+    state.settings.theme = next;
+    applyTheme();
+    await setSetting('theme', next, { silent: true });
+  };
+  $('#btnClearDone').onclick = async () => { await api('clear_finished'); pollOnce(); };
+  $('#jobList').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-job-action]');
+    if (!btn) return;
+    const id = btn.dataset.id;
+    const action = btn.dataset.jobAction;
+    if (action === 'cancel') { await api('cancel_job', id); }
+    else if (action === 'retry') { const r = await api('retry_job', id); if (r && r.ok) toast('已重新加入下载队列', 'ok'); }
+    else if (action === 'dismiss') { await api('dismiss_job', id); }
+    else if (action === 'reveal') { await api('reveal_file', btn.dataset.path || ''); }
+    pollOnce();
+  });
+}
+
+/* ============================================================
+   settings
+   ============================================================ */
+async function setSetting(key, value, opts = {}) {
+  state.settings[key] = value;
+  try {
+    const res = await api('save_settings', { [key]: value });
+    if (res && res.ok) state.settings = res.settings;
+  } catch (e) {
+    toast('保存设置失败：' + e, 'err');
+  }
+  applyTheme();
+  applySettingsToUI();
+  if (!opts.silent) toastThrottled('设置已保存', 'ok');
+}
+
+function applySettingsToUI() {
+  const s = state.settings || {};
+  const setVal = (id, v) => { const el = $(id); if (el) el.value = v; };
+  const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+  setVal('#setOutputDir', s.output_dir || '');
+  setVal('#setMaxConcurrent', String(s.max_concurrent || 2));
+  setVal('#setFragments', String(s.fragments || 8));
+  setVal('#setAudioFormat', s.audio_format || 'mp3');
+  setVal('#setTheme', s.theme === 'dark' ? 'dark' : 'light');
+  setVal('#setProxy', s.proxy || '');
+  setChk('#setSubtitles', s.subtitles);
+  setChk('#setEmbedThumb', s.embed_thumbnail !== false);
+  setChk('#setAutostart', !!(state.boot && state.boot.autostart_enabled));
+  setChk('#setAutoUpdate', s.auto_check_update !== false);
+}
+
+function bindSettings() {
+  $('#btnChooseDir').onclick = async () => {
+    const dir = await api('choose_folder');
+    if (dir) { await setSetting('output_dir', dir, { silent: true }); toast('保存位置已更新', 'ok'); }
+  };
+  $('#btnOpenDir2').onclick = () => api('open_output_dir');
+  $('#btnOpenLogin').onclick = () => openLoginWizard();
+  $('#btnLogout').onclick = async () => {
+    try {
+      const r = await api('logout');
+      if (r && r.ok) {
+        state.settings = r.settings;
+        await refreshLoginOverview();
+        applySettingsToUI();
+        toast('已退出登录', 'ok');
+      }
+    } catch (e) {
+      toast('退出登录失败：' + e, 'err');
+    }
+  };
+  $('#setMaxConcurrent').onchange = (e) => setSetting('max_concurrent', Number(e.target.value) || 2);
+  $('#setFragments').onchange = (e) => setSetting('fragments', Number(e.target.value) || 8);
+  $('#setAudioFormat').onchange = (e) => setSetting('audio_format', e.target.value);
+  $('#setTheme').onchange = (e) => {
+    const v = e.target.value === 'dark' ? 'dark' : 'light';
+    state.settings.theme = v;
+    applyTheme();
+    setSetting('theme', v, { silent: true });
+  };
+  $('#setSubtitles').onchange = (e) => setSetting('subtitles', e.target.checked);
+  $('#setEmbedThumb').onchange = (e) => setSetting('embed_thumbnail', e.target.checked);
+  $('#setProxy').onchange = (e) => setSetting('proxy', e.target.value.trim());
+  $('#setAutostart').onchange = async (e) => {
+    const want = e.target.checked;
+    let r;
+    try { r = await api('set_autostart', want); } catch (err) { r = { ok: false, enabled: !want, message: '设置失败：' + err }; }
+    if (r && r.settings) state.settings = r.settings;
+    state.boot.autostart_enabled = !!(r && r.enabled);
+    e.target.checked = state.boot.autostart_enabled;
+    toast((r && r.message) || (r && r.ok ? '设置已生效' : '设置开机自启动失败'), r && r.ok ? 'ok' : 'err');
+  };
+  $('#btnUpdateYtdlp').onclick = async () => {
+    const btn = $('#btnUpdateYtdlp');
+    const out = $('#updateResult');
+    btn.disabled = true;
+    btn.textContent = '正在检查更新…';
+    out.className = 'hint-inline';
+    out.textContent = '正在连接 PyPI 检查最新版本…';
+    try {
+      const r = await api('update_ytdlp');
+      out.className = 'hint-inline ' + (r.ok ? 'ok' : 'err');
+      out.textContent = (r.ok ? '✓ ' : '✗ ') + (r.message || '');
+      if (r.ok) {
+        state.boot.ytdlp_version = r.version || state.boot.ytdlp_version;
+        state.boot.ytdlp_ok = true;
+        renderAbout();
+        renderLoginStatus();
+        renderUpdateSection();
+      }
+    } catch (e) {
+      out.className = 'hint-inline err';
+      out.textContent = '更新出错：' + e;
+    }
+    btn.disabled = false;
+    btn.textContent = '检查并更新';
+  };
+}
+
+/* ============================================================
+   login wizard (fool-proof, 3 steps)
+   ============================================================ */
+const WIZ = { open: false, step: 'pick', platform: null, result: null, notice: '', timer: null, busy: false };
+let embTimer = null;
+
+function loginTargets() {
+  return state.boot.platforms.groups.flatMap((g) => g.items).filter((it) => it.login_url);
+}
+
+function stopEmbeddedPolling() {
+  if (embTimer) { clearInterval(embTimer); embTimer = null; }
+}
+
+function openLoginWizard(presetName) {
+  WIZ.open = true;
+  WIZ.step = 'pick';
+  WIZ.result = null;
+  WIZ.notice = '';
+  WIZ.busy = false;
+  if (WIZ.timer) { clearTimeout(WIZ.timer); WIZ.timer = null; }
+  const t = presetName ? loginTargets().find((x) => x.name === presetName) : null;
+  WIZ.platform = t || null;
+  const m = $('#loginModal');
+  m.classList.remove('hidden');
+  m.setAttribute('aria-hidden', 'false');
+  if (t) startEmbeddedLogin(t.name);
+  else renderWizard();
+}
+
+function closeLoginWizard() {
+  if (WIZ.timer) { clearTimeout(WIZ.timer); WIZ.timer = null; }
+  stopEmbeddedPolling();
+  WIZ.open = false;
+  WIZ.step = 'pick';
+  WIZ.result = null;
+  WIZ.notice = '';
+  const m = $('#loginModal');
+  if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
+  try { api('embedded_login_cancel'); } catch (e) { /* ignore */ }
+}
+
+function finishWizardAndRefresh() {
+  if (!WIZ.open) return;
+  closeLoginWizard();
+  renderLoginStatus();
+  applySettingsToUI();
+  toast('登录态已生效，可以下载更高清了', 'ok');
+  const url = $('#urlInput').value.trim();
+  if (url && !state.parsing) doParse();
+}
+
+function afterLoginSuccess() {
+  if (WIZ.timer) clearTimeout(WIZ.timer);
+  refreshLoginOverview();
+  WIZ.timer = setTimeout(() => {
+    if (WIZ.open && WIZ.step === 'success') finishWizardAndRefresh();
+  }, 3600);
+}
+
+function wizFootDefault() {
+  return '<span>登录态只保存在本机，不会上传</span><span class="grow"></span>' +
+    '<button type="button" class="link-btn muted" id="wzBrowserLink">用系统浏览器登录（备选）</button>' +
+    '<button type="button" class="link-btn muted" id="wzManualLink">改用 cookies.txt 文件</button>';
+}
+
+function renderWizard() {
+  const step = WIZ.step;
+  const stepIdx = step === 'pick' ? 1 : (step === 'success' ? 3 : 2);
+  $('#wizardSteps').innerHTML = [[1, '选择平台'], [2, '登录并读取'], [3, '完成']].map(([n, label], i) => {
+    const idx = i + 1;
+    const cls = idx < stepIdx ? 'done' : (idx === stepIdx ? 'active' : '');
+    return `${i ? '<span class="w-sep"></span>' : ''}<span class="w-step ${cls}"><span class="n">${idx}</span>${esc(label)}</span>`;
+  }).join('');
+  const body = $('#wizardBody');
+  const foot = $('#wizardFoot');
+  foot.innerHTML = '';
+  const p = WIZ.platform;
+
+  if (step === 'pick') {
+    const ls = loginState();
+    const targets = loginTargets();
+    body.innerHTML = `
+      <div class="wz-title">登录平台账号</div>
+      <p class="wz-desc">选一个要登录的平台 → 应用内会弹出该平台的登录窗口 → 扫码或登录后自动完成。不需要安装插件，也不用手动导出 Cookie。</p>
+      ${ls.active ? `<div class="wz-note info">当前已启用登录态：<b>${esc(ls.title.replace('已登录 · ', ''))}</b>。重新登录一次可以刷新登录状态。</div>` : ''}
+      <div class="wz-grid">${targets.map((it) => `<button type="button" class="wz-plat ${isLoggedInPlatform(it.name) ? 'on' : ''}" data-plat="${esc(it.name)}"><span class="wz-plat-logo">${logoImg(it)}</span><span class="wz-plat-name">${esc(it.name)}</span>${isLoggedInPlatform(it.name) ? '<span class="wz-on" title="已登录"></span>' : ''}</button>`).join('')}</div>`;
+    foot.innerHTML = wizFootDefault();
+    $$('#wizardBody .wz-plat').forEach((b) => {
+      b.onclick = () => startEmbeddedLogin(b.dataset.plat);
+    });
+    return;
+  }
+
+  if (step === 'embedded') {
+    const name = p ? p.name : '平台';
+    body.innerHTML = `
+      <div class="wz-title">在登录窗口中登录 ${esc(name)}</div>
+      <p class="wz-desc">已经为你打开 ${esc(name)} 的登录窗口（在应用内）。直接扫码或输入账号登录，登录成功后程序会自动识别并保存登录态，不需要其他操作。</p>
+      <div class="wz-wait">
+        <span class="spinner"></span>
+        <div class="wz-wait-txt">
+          <div class="wz-wait-ttl" id="wzWaitTitle">等待你在登录窗口中完成登录…</div>
+          <div class="wz-wait-sub" id="wzWaitSub">扫码后等待页面跳转即可，通常几秒钟自动完成</div>
+        </div>
+      </div>
+      <div class="wz-steps">
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的登录窗口里扫码或输入账号</div><div class="d">登录窗口由应用内置浏览器打开，与系统浏览器互不影响，不用关闭任何浏览器。</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">看到登录成功页面后什么都不用做</div><div class="d">程序检测到登录 Cookie 后会自动保存登录态，本窗口自动跳到「完成」。</div></div></div>
+      </div>
+      ${WIZ.notice ? `<div class="wz-note">${esc(WIZ.notice)}</div>` : ''}
+      <div class="wz-actions">
+        <button type="button" class="btn primary" id="wzRead">我已完成登录，立即读取</button>
+        <button type="button" class="btn ghost" id="wzReopen">重新打开登录窗口</button>
+        <button type="button" class="btn ghost" id="wzBack">换一个平台</button>
+      </div>`;
+    foot.innerHTML = wizFootDefault();
+    $('#wzRead').onclick = () => embeddedManualFinish();
+    $('#wzReopen').onclick = () => { if (p) startEmbeddedLogin(p.name); };
+    $('#wzBack').onclick = async () => {
+      stopEmbeddedPolling();
+      try { await api('embedded_login_cancel'); } catch (e) { /* ignore */ }
+      WIZ.step = 'pick';
+      WIZ.notice = '';
+      renderWizard();
+    };
+    return;
+  }
+
+  if (step === 'embedded_closed') {
+    body.innerHTML = `
+      <div class="wz-title">还没有检测到登录</div>
+      <p class="wz-desc">${esc(WIZ.notice || '登录窗口已关闭，但还没有检测到登录状态。')}</p>
+      <div class="wz-actions">
+        <button type="button" class="btn primary big" id="wzReopen">重新打开登录窗口</button>
+        <button type="button" class="btn ghost" id="wzBack">换一个平台</button>
+      </div>`;
+    foot.innerHTML = wizFootDefault();
+    $('#wzReopen').onclick = () => { if (p) startEmbeddedLogin(p.name); else { WIZ.step = 'pick'; renderWizard(); } };
+    $('#wzBack').onclick = () => { WIZ.step = 'pick'; WIZ.notice = ''; renderWizard(); };
+    return;
+  }
+
+  if (step === 'guide') {
+    const name = p ? p.name : '平台';
+    body.innerHTML = `
+      <div class="wz-title">在浏览器中登录 ${esc(name)}</div>
+      <p class="wz-desc">登录页已经为你打开（在系统默认浏览器里）。完成登录后回到这里，点下面的按钮即可。</p>
+      <div class="wz-steps">
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的页面完成登录</div><div class="d">扫码或用账号密码都可以，看到自己的头像或会员标识就是登录成功了。</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">回到这里，点「我已登录，读取登录态」</div><div class="d">程序会自动尝试 Edge、Chrome、Firefox 等浏览器，成功后把登录态保存在本机，之后下载不用再开浏览器。</div></div></div>
+      </div>
+      ${WIZ.notice ? `<div class="wz-note">${esc(WIZ.notice)}</div>` : ''}
+      <div class="wz-actions">
+        <button type="button" class="btn primary big" id="wzRead">我已登录，读取登录态</button>
+        <button type="button" class="btn ghost" id="wzReopen">重新打开登录页</button>
+        <button type="button" class="btn ghost" id="wzBack">换一个平台</button>
+      </div>`;
+    foot.innerHTML = wizFootDefault();
+    $('#wzRead').onclick = () => wizardReadCookies();
+    $('#wzReopen').onclick = async () => { if (p && p.login_url) { await api('open_url', p.login_url); toast('已重新打开登录页', 'ok'); } };
+    $('#wzBack').onclick = () => { WIZ.step = 'pick'; WIZ.notice = ''; renderWizard(); };
+    return;
+  }
+
+  if (step === 'reading') {
+    body.innerHTML = `
+      <div class="wz-reading">
+        <span class="spinner lg"></span>
+        <div class="wz-title">正在读取登录态…</div>
+        <p class="wz-desc">正在自动尝试已安装的浏览器（Edge / Chrome / Firefox 等），通常只需要几秒钟。</p>
+      </div>`;
+    return;
+  }
+
+  if (step === 'close_browser') {
+    const names = ((WIZ.result && WIZ.result.running) || []).map((b) => b.name).join('、') || '浏览器';
+    body.innerHTML = `
+      <div class="wz-title">还差一步：先关闭 ${esc(names)}</div>
+      <p class="wz-desc">${esc(names)} 正在运行，浏览器会锁住 Cookie 文件，所以暂时读不到。关掉它再点一次就好。</p>
+      <div class="wz-steps">
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">关闭 ${esc(names)} 的所有窗口</div><div class="d">点右上角 × 关闭全部窗口即可。不用担心，重新打开后登录仍然有效。</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">回到这里点「我已关闭，重新检测」</div><div class="d">检测通过后会自动保存登录态，之后哪怕浏览器开着也不影响下载。</div></div></div>
+      </div>
+      <div class="wz-actions">
+        <button type="button" class="btn primary big" id="wzRead">我已关闭，重新检测</button>
+        <button type="button" class="btn ghost" id="wzReopen">重新打开登录页</button>
+      </div>`;
+    foot.innerHTML = wizFootDefault();
+    $('#wzRead').onclick = () => wizardReadCookies();
+    $('#wzReopen').onclick = async () => { if (p && p.login_url) { await api('open_url', p.login_url); toast('已重新打开登录页', 'ok'); } };
+    return;
+  }
+
+  if (step === 'manual') {
+    body.innerHTML = `
+      <div class="wz-title">用 cookies.txt 文件登录</div>
+      <p class="wz-desc">如果浏览器关不掉，或者自动读取失败，用这个方式也一样简单。</p>
+      <div class="wz-steps">
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">给浏览器装一个导出扩展</div><div class="d"><button type="button" class="link-btn" id="wzExtStore">打开扩展商店搜索页</button>，安装「Get cookies.txt LOCALLY」（Edge / Chrome 通用）。</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">打开并登录目标平台，点扩展的 Export 导出</div><div class="d">会下载得到一个 cookies.txt 文件（通常在「下载」文件夹里）。</div></div></div>
+        <div class="wz-step-item"><span class="n">3</span><div><div class="t">选择刚导出的 cookies.txt</div><div class="d">选定后立刻生效，浏览器开着也不影响下载。</div></div></div>
+      </div>
+      ${WIZ.notice ? `<div class="wz-note">${esc(WIZ.notice)}</div>` : ''}
+      <div class="wz-actions">
+        <button type="button" class="btn primary big" id="wzChooseFile">选择 cookies.txt 文件</button>
+        <button type="button" class="btn ghost" id="wzBack">返回一键登录</button>
+      </div>`;
+    $('#wzExtStore').onclick = () => api('open_url', 'https://chromewebstore.google.com/search/get%20cookies.txt');
+    $('#wzBack').onclick = () => { WIZ.step = 'pick'; WIZ.notice = ''; renderWizard(); };
+    $('#wzChooseFile').onclick = () => wizardChooseFile();
+    return;
+  }
+
+  if (step === 'success') {
+    const r = WIZ.result || {};
+    const src = r.browser_name || (p ? p.name : '') || '';
+    const cookieTxt = r.cookies ? ` · ${r.cookies} 条 Cookie` : '';
+    body.innerHTML = `
+      <div class="wz-success">
+        <div class="ok-badge">${ICON.check}</div>
+        <div class="wz-title">登录成功</div>
+        <p class="wz-desc">${esc(r.message || '登录态已生效，现在可以下载更高清的内容了。')}</p>
+        ${src ? `<div class="wz-src"><span class="p-dot" style="--c:var(--ok)"></span>${esc(src)}${esc(cookieTxt)}</div>` : ''}
+        <div class="wz-hint">登录态只保存在本机；退出浏览器或重启软件后依然有效，随时可以在「设置」里退出登录。</div>
+        <div class="wz-actions" style="justify-content:center;margin-top:6px"><button type="button" class="btn primary" id="wzDone">完成</button></div>
+      </div>`;
+    $('#wzDone').onclick = () => finishWizardAndRefresh();
+    return;
+  }
+}
+
+async function wizardReadCookies() {
+  if (WIZ.busy) return;
+  WIZ.busy = true;
+  WIZ.step = 'reading';
+  renderWizard();
+  let res;
+  try {
+    res = await api('auto_login');
+  } catch (e) {
+    res = { ok: false, code: 'exception', message: '读取登录态出错：' + e };
+  }
+  WIZ.busy = false;
+  if (!WIZ.open) return;
+  if (res && res.settings) state.settings = res.settings;
+  WIZ.result = res;
+  if (res && res.ok) {
+    WIZ.step = 'success';
+    WIZ.notice = '';
+    renderWizard();
+    afterLoginSuccess();
+    return;
+  }
+  if (res && res.code === 'browser_running') {
+    WIZ.step = 'close_browser';
+    renderWizard();
+    return;
+  }
+  WIZ.notice = (res && res.message) || '读取失败，请重试。';
+  WIZ.step = 'guide';
+  renderWizard();
+}
+
+/* ---------- embedded (in-app) login flow ---------- */
+async function startEmbeddedLogin(platformName) {
+  const t = loginTargets().find((x) => x.name === platformName);
+  if (!t) return;
+  stopEmbeddedPolling();
+  WIZ.platform = t;
+  WIZ.result = null;
+  WIZ.notice = '';
+  WIZ.step = 'embedded';
+  renderWizard();
+  let r;
+  try { r = await api('embedded_login_start', t.name); } catch (e) { r = { ok: false, message: '打开登录窗口失败：' + e }; }
+  if (!WIZ.open) { try { api('embedded_login_cancel'); } catch (e) { /* ignore */ } return; }
+  if (WIZ.step !== 'embedded' || !WIZ.platform || WIZ.platform.name !== platformName) {
+    try { api('embedded_login_cancel'); } catch (e) { /* ignore */ }
+    return;
+  }
+  if (!r || !r.ok) {
+    WIZ.notice = (r && r.message) || '无法打开登录窗口，请重试或改用备选方式。';
+    WIZ.step = 'embedded_closed';
+    renderWizard();
+    return;
+  }
+  startEmbeddedPolling();
+}
+
+function startEmbeddedPolling() {
+  stopEmbeddedPolling();
+  embTimer = setInterval(pollEmbedded, 900);
+  pollEmbedded();
+}
+
+async function pollEmbedded() {
+  if (!WIZ.open || WIZ.step !== 'embedded') { stopEmbeddedPolling(); return; }
+  let st;
+  try { st = await api('embedded_login_poll'); } catch (e) { return; }
+  if (!WIZ.open || WIZ.step !== 'embedded') { stopEmbeddedPolling(); return; }
+  const res = st && st.result;
+  if (res && res.ok) {
+    stopEmbeddedPolling();
+    if (res.settings) state.settings = res.settings;
+    WIZ.result = res;
+    WIZ.notice = '';
+    WIZ.step = 'success';
+    renderWizard();
+    afterLoginSuccess();
+    return;
+  }
+  if (res && !res.ok) {
+    stopEmbeddedPolling();
+    if (res.settings && res.code !== 'canceled') state.settings = res.settings;
+    WIZ.notice = res.message || '登录没有完成，请再试一次。';
+    WIZ.step = 'embedded_closed';
+    renderWizard();
+    return;
+  }
+  updateEmbeddedStatus(st);
+}
+
+function updateEmbeddedStatus(st) {
+  const t = $('#wzWaitTitle');
+  const sub = $('#wzWaitSub');
+  if (!t || !sub) return;
+  const p = WIZ.platform;
+  const name = p ? p.name : '';
+  const n = (st && st.domain_cookies) || 0;
+  if (n > 0) {
+    t.textContent = `已检测到 ${name} 的 ${n} 条 Cookie，等待登录完成…`;
+    sub.textContent = '如果已经看到登录成功页面，也可以点下方「我已完成登录，立即读取」';
+  } else if (st && !st.open && !st.result) {
+    t.textContent = '登录窗口已关闭，正在确认登录状态…';
+  } else {
+    t.textContent = '等待你在登录窗口中完成登录…';
+    sub.textContent = '扫码后等待页面跳转即可，通常几秒钟自动完成';
+  }
+}
+
+async function embeddedManualFinish() {
+  if (WIZ.busy) return;
+  WIZ.busy = true;
+  let r;
+  try { r = await api('embedded_login_finish'); } catch (e) { r = { ok: false, message: '读取登录态出错：' + e }; }
+  WIZ.busy = false;
+  if (!WIZ.open) return;
+  if (r && r.ok) {
+    stopEmbeddedPolling();
+    if (r.settings) state.settings = r.settings;
+    WIZ.result = r;
+    WIZ.notice = '';
+    WIZ.step = 'success';
+    renderWizard();
+    afterLoginSuccess();
+    return;
+  }
+  const code = (r && r.code) || '';
+  if (code === 'not_open' || code === 'canceled') {
+    stopEmbeddedPolling();
+    WIZ.notice = (r && r.message) || '登录窗口已经关闭，请重新打开。';
+    WIZ.step = 'embedded_closed';
+    renderWizard();
+    return;
+  }
+  WIZ.notice = (r && r.message) || '还没有检测到登录，请完成登录后再试一次。';
+  if (WIZ.step === 'embedded') renderWizard();
+}
+
+async function wizardChooseFile() {
+  let f;
+  try {
+    f = await api('choose_cookies_file');
+  } catch (e) {
+    f = null;
+  }
+  if (!f) return;
+  try {
+    const saved = await api('save_settings', { cookie_mode: 'file', cookies_file: f, login_origin: 'file' });
+    if (saved && saved.ok) {
+      state.settings = saved.settings;
+      WIZ.result = {
+        ok: true, browser_name: 'cookies.txt', cookies: null,
+        message: '已使用 cookies.txt 文件登录，登录态现在可以用了。',
+      };
+      WIZ.step = 'success';
+      WIZ.notice = '';
+      renderWizard();
+      afterLoginSuccess();
+      return;
+    }
+  } catch (e) { /* fallthrough */ }
+  WIZ.notice = '保存 cookies.txt 失败，请重新选择文件。';
+  WIZ.step = 'manual';
+  renderWizard();
+}
+
+function bindWizard() {
+  $('#btnWizardClose').onclick = () => { if (WIZ.step !== 'reading') closeLoginWizard(); };
+  $('#loginModal').addEventListener('click', async (e) => {
+    const ml = e.target.closest('#wzManualLink');
+    if (ml) {
+      stopEmbeddedPolling();
+      try { await api('embedded_login_cancel'); } catch (err) { /* ignore */ }
+      WIZ.notice = '';
+      WIZ.step = 'manual';
+      renderWizard();
+      return;
+    }
+    const bl = e.target.closest('#wzBrowserLink');
+    if (bl) {
+      stopEmbeddedPolling();
+      try { await api('embedded_login_cancel'); } catch (err) { /* ignore */ }
+      WIZ.notice = '';
+      WIZ.step = 'guide';
+      renderWizard();
+      if (WIZ.platform && WIZ.platform.login_url) {
+        try { await api('open_url', WIZ.platform.login_url); } catch (err) { /* ignore */ }
+      }
+    }
+  });
+}
+function bindKeys() {
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      const s = $('#sideSearch');
+      if (s) { s.focus(); s.select(); }
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (state.updModalOpen) { closeUpdateModal(true); return; }
+      if (clipPromptOpen) { closeClipPrompt(true); return; }
+      if (WIZ.open) { if (WIZ.step !== 'reading') closeLoginWizard(); return; }
+      const ae = document.activeElement;
+      if (ae && ae.id === 'sideSearch') {
+        if (ae.value) { ae.value = ''; setFilter('', 'side'); }
+        ae.blur();
+      }
+    }
+  });
+}
+
+/* ============================================================
+   platforms
+   ============================================================ */
+function setFilter(q, source) {
+  state.platformFilter = q;
+  state.extFilter = q;
+  state.extLimit = 240;
+  const ss = $('#sideSearch'), ps = $('#platSearch');
+  if (ss && source !== 'side') ss.value = q;
+  if (ps && source !== 'plat') ps.value = q;
+  renderPlatforms();
+  renderExtractors();
+}
+
+function platCardHtml(it) {
+  const logged = isLoggedInPlatform(it.name);
+  const actions = [];
+  if (it.login_url) actions.push(`<button type="button" class="link-btn muted" data-login-plat="${esc(it.name)}" title="${logged ? '重新登录 / 切换账号' : '一键登录，解锁最高清画质'}">${logged ? '切换' : '登录'}</button>`);
+  if (it.url) actions.push(`<button type="button" class="link-btn muted" data-open-url="${esc(it.url)}" title="打开网站">官网</button>`);
+  let tag = '';
+  if (logged) tag = '<span class="mini-tag ok">已登录</span>';
+  else if (it.login) tag = '<span class="mini-tag" title="需要登录才能解锁最高清画质">登录解锁最高清</span>';
+  return `<div class="plat-card ${logged ? 'logged' : ''}">
+    <div class="plat-logo">${logoImg(it)}</div>
+    <div class="plat-body">
+      <div class="plat-top"><span class="plat-name">${esc(it.name)}</span>${tag}</div>
+      <div class="plat-domain">${esc(it.domain)}</div>
+      <div class="plat-note">${esc(it.note || '公开内容可直接解析下载')}</div>
+      <div class="plat-foot"><span>适配 ${it.adapters} 个提取器</span><span class="plat-links">${actions.join('')}</span></div>
+    </div>
+  </div>`;
+}
+
+function renderPlatforms() {
+  const groups = state.boot.platforms.groups;
+  const ex = state.boot.extractors;
+  const all = groups.flatMap((g) => g.items);
+  $('#platStats').innerHTML = `
+    <div class="stat"><div class="num">${Number(ex.working).toLocaleString()}</div><div class="lbl">可用提取器（站点适配）</div></div>
+    <div class="stat"><div class="num">${all.length}</div><div class="lbl">精选平台目录</div></div>
+    <div class="stat"><div class="num">${Number(ex.total).toLocaleString()}</div><div class="lbl">提取器总数</div></div>
+    <div class="stat"><div class="num warn">${ex.broken}</div><div class="lbl">上游标注已失效</div></div>`;
+  const q = state.platformFilter.trim().toLowerCase();
+  const match = (it) => !q || [it.name, it.domain, it.note, it.short, ...(it.match || [])].join(' ').toLowerCase().includes(q);
+  const html = [];
+  groups.forEach((g) => {
+    const items = g.items.filter(match);
+    if (!items.length) return;
+    html.push(`<div class="group-title">${esc(g.name)}<span class="group-count">${items.length} 个${q ? '匹配' : ''}</span></div>`);
+    html.push(`<div class="plat-grid">${items.map(platCardHtml).join('')}</div>`);
+  });
+  $('#platformGroups').innerHTML = html.join('') || `<div class="card"><div class="empty-state">没有找到匹配「${esc(state.platformFilter)}」的平台<br>试试搜索 bilibili、youtube、抖音，或查看下方完整提取器列表</div></div>`;
+  $$('#platformGroups [data-open-url]').forEach((b) => {
+    b.onclick = () => { if (b.dataset.openUrl) api('open_url', b.dataset.openUrl); };
+  });
+  $$('#platformGroups [data-login-plat]').forEach((b) => {
+    b.onclick = () => openLoginWizard(b.dataset.loginPlat);
+  });
+}
+
+function renderExtractors() {
+  const ex = state.boot.extractors;
+  const items = ex.items || [];
+  $('#extTitle').textContent = `全部提取器（${Number(ex.working).toLocaleString()} 个可用 / 共 ${Number(ex.total).toLocaleString()} 个）`;
+  const q = state.extFilter.trim().toLowerCase();
+  const list = items
+    .filter((it) => it.name.toLowerCase().includes(q) && (state.extShowBroken || !it.broken))
+    .slice()
+    .sort((a, b) => Number(a.broken) - Number(b.broken));
+  const shown = list.slice(0, state.extLimit);
+  $('#extGrid').innerHTML = shown.map((it) =>
+    `<span class="ext-chip ${it.broken ? 'broken' : ''}" title="${it.broken ? '上游标注：已失效（CURRENTLY BROKEN）' : '可用'}">${esc(it.name)}</span>`).join('')
+    || '<span style="font-size:12.5px;color:var(--faint)">没有匹配的提取器</span>';
+  $('#extCountNote').textContent = `显示 ${shown.length} / ${list.length} 个` +
+    (q ? `（搜索「${state.extFilter.trim()}」）` : '') +
+    (!state.extShowBroken ? `，已失效的 ${ex.broken} 个已隐藏` : '');
+  $('#btnExtMore').classList.toggle('hidden', shown.length >= list.length);
+}
+
+function bindPlatforms() {
+  let pTimer = null;
+  $('#sideSearch').addEventListener('input', (e) => {
+    const q = e.target.value;
+    clearTimeout(pTimer);
+    pTimer = setTimeout(() => {
+      if (q.trim() && state.activePage !== 'platforms') switchPage('platforms');
+      setFilter(q, 'side');
+    }, 90);
+  });
+  $('#platSearch').addEventListener('input', (e) => {
+    const q = e.target.value;
+    clearTimeout(pTimer);
+    pTimer = setTimeout(() => setFilter(q, 'plat'), 90);
+  });
+  $('#extSearch').addEventListener('input', (e) => {
+    state.extFilter = e.target.value;
+    state.extLimit = 240;
+    renderExtractors();
+  });
+  $('#extShowBroken').onchange = (e) => { state.extShowBroken = e.target.checked; renderExtractors(); };
+  $('#btnExtMore').onclick = () => { state.extLimit += 240; renderExtractors(); };
+}
+
+/* ============================================================
+   URL modes: single link / batch paste
+   ============================================================ */
+function setUrlMode(mode) {
+  state.urlMode = mode === 'batch' ? 'batch' : 'single';
+  const single = state.urlMode === 'single';
+  const sr = $('#singleRow'); if (sr) sr.classList.toggle('hidden', !single);
+  const br = $('#batchRow'); if (br) br.classList.toggle('hidden', single);
+  const tip = $('#urlTip'); if (tip) tip.classList.toggle('hidden', !single);
+  const lbl = $('#urlLabel'); if (lbl) lbl.textContent = single ? '视频链接' : '批量链接';
+  $$('#urlModeSeg button').forEach((b) => b.classList.toggle('active', b.dataset.umode === state.urlMode));
+  if (!single) setTimeout(() => { const t = $('#urlBatch'); if (t) t.focus(); }, 60);
+}
+
+function bindUrlModes() {
+  const seg = $('#urlModeSeg');
+  if (seg) seg.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    setUrlMode(b.dataset.umode);
+    if (state.urlMode === 'single') { const i = $('#urlInput'); if (i) i.focus(); }
+  });
+  const bp = $('#btnBatchParse');
+  if (bp) bp.onclick = () => runBatchFromText($('#urlBatch').value);
+  const ub = $('#urlBatch');
+  if (ub) ub.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runBatchFromText(ub.value); }
+  });
+  const ui = $('#urlInput');
+  if (ui) ui.addEventListener('paste', (e) => {
+    const txt = (e.clipboardData && e.clipboardData.getData('text')) || '';
+    if (!txt) return;
+    const lines = txt.split(/\r?\n/).filter((x) => x.trim());
+    const urlCount = (txt.match(/https?:\/\//g) || []).length;
+    if (lines.length > 1 || urlCount > 1) {
+      e.preventDefault();
+      setUrlMode('batch');
+      const ta = $('#urlBatch');
+      if (ta) { ta.value = txt.trim(); ta.focus(); }
+      toast('检测到多条内容，已切换到批量模式，点「批量解析」即可', 'ok');
+    }
+  });
+}
+
+async function runBatchFromText(text) {
+  const t = String(text || '').trim();
+  if (!t) { toast('请先粘贴链接或网页文本', 'warn'); const ta = $('#urlBatch'); if (ta) ta.focus(); return; }
+  let r = null;
+  try { r = await api('extract_batch_links', t); } catch (e) { r = null; }
+  if (!r || !r.ok || !r.urls || !r.urls.length) {
+    state.batch = null; renderBatch();
+    $('#resultArea').innerHTML = '';
+    showParseError({ error: (r && r.message) || '没有识别到支持的视频链接。', detail: '' });
+    return;
+  }
+  $('#parseError').classList.add('hidden');
+  state.result = null; renderResult();
+  state.batchOpts = { quality: 'auto' };
+  state.batch = {
+    items: r.urls.map((u) => ({ url: u, status: 'pending', data: null, error: '', checked: false })),
+    busy: true, total: r.urls.length,
+  };
+  renderBatch();
+  const batchRef = state.batch;
+  let idx = 0;
+  const worker = async () => {
+    while (state.batch === batchRef) {
+      const my = idx++;
+      if (my >= batchRef.items.length) break;
+      const it = batchRef.items[my];
+      it.status = 'parsing';
+      renderBatch();
+      let res = null;
+      try { res = await api('parse_url', it.url); } catch (e) { res = { ok: false, error: '解析异常：' + e }; }
+      if (state.batch !== batchRef) return;
+      if (res && res.ok && res.kind === 'video') {
+        it.status = 'ok'; it.data = res; it.checked = true;
+      } else if (res && res.ok && res.kind === 'playlist') {
+        it.status = 'error'; it.error = '这是合集/播放列表链接，请切回「单条」模式解析后再勾选下载';
+        it.checked = false;
+      } else {
+        it.status = 'error'; it.error = (res && res.error) || '解析失败';
+        it.checked = false;
+      }
+      renderBatch();
+    }
+  };
+  const n = Math.min(3, batchRef.items.length);
+  await Promise.all(Array.from({ length: n }, () => worker()));
+  if (state.batch === batchRef) {
+    batchRef.busy = false;
+    renderBatch();
+    const okN = batchRef.items.filter((x) => x.status === 'ok').length;
+    toast(okN ? `批量解析完成：成功 ${okN} 个` : '批量解析完成，但没有解析成功的链接', okN ? 'ok' : 'warn');
+  }
+}
+
+function renderBatch() {
+  const box = $('#batchArea');
+  if (!box) return;
+  const b = state.batch;
+  if (!b) { box.innerHTML = ''; return; }
+  const items = b.items;
+  const okCount = items.filter((i) => i.status === 'ok').length;
+  const errCount = items.filter((i) => i.status === 'error').length;
+  const done = items.filter((i) => i.status === 'ok' || i.status === 'error').length;
+  const selCount = items.filter((i) => i.status === 'ok' && i.checked).length;
+  const qopts = BATCH_QUALITIES.map((q) => `<option value="${q.id}" ${q.id === state.batchOpts.quality ? 'selected' : ''}>${esc(q.label)}</option>`).join('');
+  const rows = items.map((it, i) => {
+    let statusIcon = '<span class="pl-status">' + ICON.clock + '</span>';
+    let sub = '排队等待解析…';
+    let title = it.url;
+    let thumb = ICON.play;
+    if (it.status === 'parsing') {
+      statusIcon = '<span class="pl-status"><span class="spinner"></span></span>';
+      sub = '正在解析…';
+    } else if (it.status === 'ok') {
+      statusIcon = '<span class="pl-status ok">' + ICON.check + '</span>';
+      const d = it.data || {};
+      title = d.title || it.url;
+      thumb = d.thumbnail ? `<img src="${esc(d.thumbnail)}" loading="lazy" alt="" onerror="this.remove()">` : ICON.play;
+      const topQ = (d.qualities || []).length ? `最高 ${d.qualities[0].label}` : '';
+      sub = [d.uploader, d.duration_text, topQ].filter(Boolean).join(' · ') || '解析成功';
+    } else if (it.status === 'error') {
+      statusIcon = '<span class="pl-status err">' + ICON.x + '</span>';
+      sub = it.error || '解析失败';
+    }
+    const selectable = it.status === 'ok';
+    return `<label class="pl-row ${selectable ? '' : 'disabled'}">
+      <input type="checkbox" data-bidx="${i}" ${selectable && it.checked ? 'checked' : ''} ${selectable ? '' : 'disabled'}>
+      ${statusIcon}
+      <span class="pl-idx">${i + 1}</span>
+      <div class="pl-thumb">${thumb}</div>
+      <div class="pl-txt">
+        <div class="pl-title" title="${esc(title)}">${esc(title)}</div>
+        <div class="pl-sub ${it.status === 'error' ? 'pl-err' : ''}">${esc(sub)}</div>
+      </div>
+    </label>`;
+  }).join('');
+  box.innerHTML = `
+  <div class="card playlist-card batch-card" id="batchCard">
+    <div class="batch-head">
+      <div class="batch-head-info">
+        <span class="batch-title">批量解析</span>
+        <span class="badge">共 ${items.length} 条</span>
+        <span class="badge" style="color:var(--ok);border-color:color-mix(in srgb, var(--ok) 30%, transparent)">成功 ${okCount}</span>
+        ${errCount ? `<span class="badge" style="color:var(--err);border-color:color-mix(in srgb, var(--err) 30%, transparent)">失败 ${errCount}</span>` : ''}
+        ${b.busy ? `<span class="badge">解析中 ${done}/${items.length}</span>` : ''}
+      </div>
+      <div class="batch-head-info">
+        <button type="button" class="btn ghost sm" id="btnBatchSelAll">全选</button>
+        <button type="button" class="btn ghost sm" id="btnBatchSelNone">取消全选</button>
+        <button type="button" class="btn ghost sm" id="btnBatchClose">清空</button>
+      </div>
+    </div>
+    <div class="opt-row" style="margin-top:12px">
+      <div class="opt-group">
+        <span class="opt-label">批量清晰度</span>
+        <select class="input" id="batchQuality">${qopts}</select>
+      </div>
+      <div class="opt-group">
+        <span class="opt-label">&nbsp;</span>
+        <div class="audio-hint">解析成功的条目会按此清晰度一起加入下载队列</div>
+      </div>
+      <div class="result-action">
+        <button type="button" class="btn primary big" id="btnBatchDownload" ${selCount && !b.busy ? '' : 'disabled'}>下载所选 (${selCount})</button>
+      </div>
+    </div>
+    <div class="pl-list" id="batchList" style="max-height:360px">${rows}</div>
+  </div>`;
+  const list = $('#batchList');
+  if (list) list.addEventListener('change', (e) => {
+    const cb = e.target.closest('input[type=checkbox][data-bidx]');
+    if (!cb || !state.batch) return;
+    const it = state.batch.items[Number(cb.dataset.bidx)];
+    if (it && it.status === 'ok') it.checked = cb.checked;
+    const sel = state.batch.items.filter((i) => i.status === 'ok' && i.checked).length;
+    const btn = $('#btnBatchDownload');
+    if (btn) { btn.textContent = `下载所选 (${sel})`; btn.disabled = !(sel && !state.batch.busy); }
+  });
+  const q = $('#batchQuality');
+  if (q) q.onchange = () => { state.batchOpts.quality = q.value || 'auto'; };
+  const selAll = $('#btnBatchSelAll');
+  if (selAll) selAll.onclick = () => { if (!state.batch) return; state.batch.items.forEach((i) => { if (i.status === 'ok') i.checked = true; }); renderBatch(); };
+  const selNone = $('#btnBatchSelNone');
+  if (selNone) selNone.onclick = () => { if (!state.batch) return; state.batch.items.forEach((i) => { if (i.status === 'ok') i.checked = false; }); renderBatch(); };
+  const closeB = $('#btnBatchClose');
+  if (closeB) closeB.onclick = () => { state.batch = null; renderBatch(); };
+  const dl = $('#btnBatchDownload');
+  if (dl) dl.onclick = () => queueBatchDownload();
+}
+
+async function queueBatchDownload() {
+  const b = state.batch;
+  if (!b || b.busy) return;
+  const qsel = BATCH_QUALITIES.find((q) => q.id === (state.batchOpts.quality || 'auto')) || BATCH_QUALITIES[0];
+  const picked = b.items.filter((i) => i.status === 'ok' && i.checked && i.data);
+  if (!picked.length) { toast('请先勾选解析成功的视频', 'warn'); return; }
+  const items = picked.map((it) => ({
+    url: it.data.url || it.url,
+    title: it.data.title || it.url,
+    uploader: it.data.uploader || '',
+    thumbnail: it.data.thumbnail || '',
+    mode: 'video',
+    selector: qsel.selector,
+    quality_label: qsel.label,
+    subtitles: !!state.settings.subtitles,
+    extractor: it.data.extractor || '',
+  }));
+  const btn = $('#btnBatchDownload');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('start_downloads', items);
+    if (r && r.ok) {
+      toast(`已加入下载队列（${items.length} 个任务）`, 'ok');
+      pollOnce();
+      setTimeout(() => { const jl = $('#jobList'); if (jl && jl.scrollIntoView) jl.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, 120);
+    } else {
+      toast((r && r.error) || '加入下载队列失败', 'err');
+    }
+  } catch (e) {
+    toast('加入下载队列失败：' + e, 'err');
+  } finally {
+    if (btn) btn.disabled = !(state.batch && state.batch.items.some((i) => i.status === 'ok' && i.checked) && !state.batch.busy);
+  }
+}
+
+/* ============================================================
+   Foreground-only clipboard detector (IDM-like "download this link?")
+   ============================================================ */
+let clipTimer = null;
+let clipBusy = false;
+let clipPromptOpen = false;
+let clipCurrent = null;
+
+function startClipboardWatch() {
+  if (clipTimer) clearInterval(clipTimer);
+  clipTimer = setInterval(clipTick, 1100);
+  window.addEventListener('focus', () => { setTimeout(clipTick, 420); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(clipTick, 420); });
+}
+
+async function clipTick() {
+  if (clipPromptOpen || clipBusy) return;
+  // Only watch while our own window is open, visible and focused — never in the background.
+  if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+  if (WIZ.open || state.parsing) return;
+  if (state.batch && state.batch.busy) return;
+  if (state.updModalOpen) return;
+  clipBusy = true;
+  let r = null;
+  try { r = await api('clipboard_peek'); } catch (e) { r = null; }
+  clipBusy = false;
+  if (!r || !r.ok || !r.urls || !r.urls.length) return;
+  if (!document.hasFocus() || document.visibilityState !== 'visible') return;
+  if (r.urls.length === 1) {
+    const u = r.urls[0];
+    if ((($('#urlInput') || {}).value || '').trim() === u) return;
+    if (state.result && state.result.url === u) return;
+    if (state.batch && state.batch.items.some((it) => it.url === u || (it.data && it.data.url === u))) return;
+  }
+  showClipPrompt(r);
+}
+
+function showClipPrompt(data) {
+  clipCurrent = data;
+  clipPromptOpen = true;
+  const plat = data.platform || {};
+  const ico = $('#clipIco');
+  if (plat.logo) ico.innerHTML = `<span class="clip-logo"><img class="logo-img" src="logos/${esc(plat.logo)}" alt=""></span>`;
+  else ico.innerHTML = `<span class="clip-logo clip-logo-generic">${ICON.link}</span>`;
+  const multi = data.count > 1;
+  $('#clipTitle').textContent = multi ? `检测到剪贴板中的 ${data.count} 个视频链接` : '检测到剪贴板中的视频链接';
+  const shown = multi
+    ? data.urls.slice(0, 3).join('\n') + (data.count > 3 ? `\n… 以及另外 ${data.count - 3} 个链接` : '')
+    : data.urls[0];
+  $('#clipLink').textContent = shown;
+  $('#clipLink').title = data.urls.join('\n');
+  const srcTxt = plat.name ? `${plat.name} 链接` : '视频链接';
+  $('#clipSub').textContent = multi ? `${srcTxt} · 是否立即批量解析并下载？` : `${srcTxt} · 是否立即解析并下载？`;
+  const go = $('#btnClipGo');
+  if (go) go.textContent = multi ? `批量解析 (${data.count})` : '解析并下载';
+  const m = $('#clipModal');
+  m.classList.remove('hidden');
+  m.setAttribute('aria-hidden', 'false');
+}
+
+function closeClipPrompt(dismiss) {
+  if (dismiss && clipCurrent && clipCurrent.sig) {
+    try { api('clipboard_dismiss', clipCurrent.sig); } catch (e) { /* ignore */ }
+  }
+  clipPromptOpen = false;
+  clipCurrent = null;
+  const m = $('#clipModal');
+  if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
+}
+
+function clipAccept() {
+  const data = clipCurrent;
+  closeClipPrompt(true);
+  if (!data || !data.urls || !data.urls.length) return;
+  switchPage('download');
+  if (data.count > 1) {
+    setUrlMode('batch');
+    const ta = $('#urlBatch');
+    if (ta) ta.value = data.urls.join('\n');
+    runBatchFromText(data.urls.join('\n'));
+  } else {
+    setUrlMode('single');
+    const inp = $('#urlInput');
+    if (inp) inp.value = data.urls[0];
+    doParse();
+  }
+}
+
+function bindClipboard() {
+  const go = $('#btnClipGo'); if (go) go.onclick = () => clipAccept();
+  const ig = $('#btnClipIgnore'); if (ig) ig.onclick = () => closeClipPrompt(true);
+  const cl = $('#btnClipClose'); if (cl) cl.onclick = () => closeClipPrompt(true);
+  const m = $('#clipModal');
+  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'clipModal') closeClipPrompt(true); });
+}
+
+/* ============================================================
+   Cloud self-update (GitHub manifest + notification popup)
+   ============================================================ */
+function appVersion() { return (state.boot && state.boot.app && state.boot.app.version) || ''; }
+function updatePhaseActive() { return ['checking', 'downloading', 'verifying', 'extracting', 'ready'].includes(state.updatePhase); }
+
+function setUpdateProgressUI(percent, msg, visible) {
+  const p = $('#appUpdateProgress');
+  if (p) p.classList.toggle('hidden', !visible);
+  const bar = $('#appUpdateBar');
+  if (bar && typeof percent === 'number') bar.style.width = Math.max(0, Math.min(100, percent)) + '%';
+  const m = $('#appUpdateMsg');
+  if (m && msg) m.textContent = msg;
+  const mp = $('#updModalProgress');
+  if (mp) mp.classList.toggle('hidden', !visible);
+  const mbar = $('#updModalBar');
+  if (mbar && typeof percent === 'number') mbar.style.width = Math.max(0, Math.min(100, percent)) + '%';
+  const mm = $('#updModalMsg');
+  if (mm && msg) mm.textContent = msg;
+}
+
+function renderUpdateModalBody() {
+  const info = state.updateInfo;
+  if (!info) return;
+  const nv = $('#updNewVer'); if (nv) nv.textContent = 'v' + (info.latest || '');
+  const ov = $('#updOldVer'); if (ov) ov.textContent = '当前 v' + appVersion();
+  const pub = $('#updPub');
+  if (pub) pub.textContent = info.published_at ? `发布于 ${info.published_at}${info.update_size ? ' · 更新包 ' + humanBytes(info.update_size) : ''}` : '';
+  const ul = $('#updNotes');
+  if (ul) ul.innerHTML = (Array.isArray(info.notes) ? info.notes : []).map((n) => `<li>${esc(n)}</li>`).join('') || '<li>常规优化与问题修复</li>';
+  const later = $('#btnUpdLater'); const now = $('#btnUpdNow'); const closeB = $('#btnUpdClose');
+  const active = updatePhaseActive() && state.updatePhase !== 'ready';
+  if (later) later.disabled = active;
+  if (closeB) closeB.disabled = active;
+  if (now) {
+    now.disabled = active || state.updatePhase === 'ready';
+    now.textContent = state.updatePhase === 'ready' ? '正在重启…' : (active ? '更新中…' : '立即更新');
+  }
+}
+
+function renderUpdateSection() {
+  const cur = appVersion();
+  const tag = $('#appVerTag'); if (tag) tag.textContent = 'v' + cur;
+  const core = (state.boot && state.boot.ytdlp_version) || '';
+  const ctag = $('#coreVerTag'); if (ctag) ctag.textContent = core || '未安装';
+  const info = state.updateInfo;
+  const status = $('#appUpdateStatus');
+  const btnCheck = $('#btnCheckUpdate');
+  const btnDo = $('#btnDoUpdate');
+  const notesBox = $('#appUpdateNotes');
+  if (status) {
+    if (state.updateChecking) status.textContent = '正在检查 GitHub 上的最新版本…';
+    else if (updatePhaseActive() && state.updateState) status.textContent = state.updateState.message || '正在更新…';
+    else if (info && info.ok && info.has_update) status.textContent = `发现新版本 v${info.latest}（当前 v${cur}）`;
+    else if (info && info.ok) status.textContent = `已是最新版本（v${cur}${info.repo ? ' · 来源 GitHub ' + info.repo : ''}）`;
+    else if (info && !info.ok) status.textContent = info.message || '检查更新失败';
+    else status.textContent = '启动时自动检查 GitHub 最新版本，有新版本会弹窗通知';
+  }
+  if (btnCheck) {
+    btnCheck.disabled = state.updateChecking || updatePhaseActive();
+    btnCheck.textContent = state.updateChecking ? '检查中…' : '检查更新';
+  }
+  if (btnDo) btnDo.classList.toggle('hidden', !(info && info.ok && info.has_update));
+  if (notesBox) {
+    if (info && info.ok && info.has_update && Array.isArray(info.notes) && info.notes.length) {
+      notesBox.classList.remove('hidden');
+      notesBox.innerHTML = '<div class="upd-notes-title">更新内容</div>' + info.notes.map((n) => `<div class="upd-note-line">• ${esc(n)}</div>`).join('');
+    } else {
+      notesBox.classList.add('hidden');
+      notesBox.innerHTML = '';
+    }
+  }
+  if (state.updModalOpen) renderUpdateModalBody();
+}
+
+function openUpdateModal(info) {
+  state.updModalOpen = true;
+  const title = $('#updModalTitle');
+  if (title) title.textContent = `发现新版本 v${info.latest || ''}`;
+  renderUpdateModalBody();
+  const m = $('#updateModal');
+  m.classList.remove('hidden');
+  m.setAttribute('aria-hidden', 'false');
+}
+
+function closeUpdateModal(skip) {
+  if (updatePhaseActive()) return;
+  if (skip && state.updateInfo && state.updateInfo.latest) {
+    setSetting('update_skipped_version', state.updateInfo.latest, { silent: true });
+  }
+  state.updModalOpen = false;
+  const m = $('#updateModal');
+  if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
+}
+
+async function checkAppUpdate(manual) {
+  if (state.updateChecking || updatePhaseActive()) return;
+  state.updateChecking = true;
+  renderUpdateSection();
+  let res = null;
+  try { res = await api('check_update', !!manual); } catch (e) { res = { ok: false, message: '检查更新失败：' + e }; }
+  state.updateChecking = false;
+  if (res && res.ok) {
+    state.updateInfo = res;
+    renderUpdateSection();
+    if (manual) toast(res.has_update ? `发现新版本 v${res.latest}` : `已是最新版本 v${res.current}`, 'ok');
+    const skipped = state.settings.update_skipped_version === res.latest;
+    if (res.has_update && (manual || !skipped)) openUpdateModal(res);
+  } else {
+    state.updateInfo = res;
+    renderUpdateSection();
+    if (manual) toast((res && res.message) || '检查更新失败', 'err');
+  }
+}
+
+function stopUpdatePolling() {
+  if (state.updPoll) { clearInterval(state.updPoll); state.updPoll = null; }
+}
+
+function updatePollTick() {
+  if (!state.updPoll) return;
+  api('update_poll').then((st) => {
+    if (!st || !state.updPoll) return;
+    state.updateState = st;
+    state.updatePhase = st.phase || 'idle';
+    const pct = typeof st.percent === 'number' ? st.percent : 0;
+    const msg = st.message || '';
+    if (state.updatePhase === 'downloading') {
+      const line = (st.total && st.downloaded)
+        ? `正在下载 v${st.version || ''} 更新包… ${pct}%（${humanBytes(st.downloaded)} / ${humanBytes(st.total)}）`
+        : `正在下载 v${st.version || ''} 更新包… ${pct}%`;
+      setUpdateProgressUI(pct, line, true);
+      renderUpdateModalBody();
+    } else if (state.updatePhase === 'checking' || state.updatePhase === 'verifying' || state.updatePhase === 'extracting') {
+      setUpdateProgressUI(state.updatePhase === 'checking' ? 0 : 100, msg, true);
+      renderUpdateModalBody();
+    } else if (state.updatePhase === 'ready') {
+      stopUpdatePolling();
+      setUpdateProgressUI(100, msg || '更新已就绪，正在重启应用并完成更新…', true);
+      renderUpdateSection();
+      setTimeout(() => { applyAppUpdate(); }, 800);
+    } else if (state.updatePhase === 'error' || state.updatePhase === 'uptodate') {
+      stopUpdatePolling();
+      const isErr = state.updatePhase === 'error';
+      state.updatePhase = isErr ? 'error' : 'idle';
+      setUpdateProgressUI(0, isErr ? (msg || '更新失败') : '', isErr);
+      renderUpdateSection();
+      renderUpdateModalBody();
+      toast(msg || (isErr ? '更新失败' : '已是最新版本'), isErr ? 'err' : 'ok');
+    }
+  }).catch(() => {});
+}
+
+async function startAppUpdate() {
+  if (updatePhaseActive()) return;
+  if (!state.updateInfo || !state.updateInfo.has_update) { toast('当前没有可用更新', 'warn'); return; }
+  state.updatePhase = 'checking';
+  state.updateState = { phase: 'checking', message: '正在准备更新…' };
+  setUpdateProgressUI(0, '正在准备更新…', true);
+  renderUpdateSection();
+  renderUpdateModalBody();
+  let r = null;
+  try { r = await api('start_update'); } catch (e) { r = { ok: false, message: '启动更新失败：' + e }; }
+  if (!r || !r.ok) {
+    state.updatePhase = 'idle';
+    setUpdateProgressUI(0, '', false);
+    renderUpdateSection();
+    renderUpdateModalBody();
+    toast((r && r.message) || '启动更新失败', 'err');
+    return;
+  }
+  stopUpdatePolling();
+  state.updPoll = setInterval(updatePollTick, 500);
+  updatePollTick();
+}
+
+async function applyAppUpdate() {
+  let r = null;
+  try { r = await api('apply_update'); } catch (e) { r = { ok: false, message: '应用更新失败：' + e }; }
+  if (r && r.ok) {
+    setUpdateProgressUI(100, '更新完成，正在重启应用…', true);
+  } else {
+    state.updatePhase = 'error';
+    setUpdateProgressUI(0, (r && r.message) || '应用更新失败', true);
+    renderUpdateSection();
+    toast((r && r.message) || '应用更新失败', 'err');
+  }
+}
+
+function bindUpdateUI() {
+  const bc = $('#btnCheckUpdate'); if (bc) bc.onclick = () => checkAppUpdate(true);
+  const bd = $('#btnDoUpdate');
+  if (bd) bd.onclick = () => {
+    if (!state.updateInfo) return;
+    if (!state.updModalOpen) openUpdateModal(state.updateInfo);
+    startAppUpdate();
+  };
+  const now = $('#btnUpdNow'); if (now) now.onclick = () => startAppUpdate();
+  const later = $('#btnUpdLater'); if (later) later.onclick = () => closeUpdateModal(true);
+  const cl = $('#btnUpdClose'); if (cl) cl.onclick = () => closeUpdateModal(true);
+  const m = $('#updateModal');
+  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'updateModal') closeUpdateModal(true); });
+  const au = $('#setAutoUpdate');
+  if (au) au.onchange = () => setSetting('auto_check_update', au.checked, { silent: false });
+}
