@@ -875,3 +875,22 @@ body[data-side="collapsed"] .side-foot { display: none; }
 .job-card { transition: border-color .2s, background .2s, transform .15s var(--ease); }
 .job-card.running { border-color: color-mix(in srgb, var(--ok) 30%, var(--line)); }
 .result-card, .job-card, .card { transition: border-color .18s, background .18s; }
+
+/* ---------------- v2.3.0: jobs tools / profiles / misc ---------------- */
+.jobs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: -2px 0 10px; }
+.jobs-bulk { display: flex; gap: 6px; flex-wrap: wrap; }
+.jobs-bulk .btn { height: 28px; padding: 0 10px; font-size: 11.5px; }
+.empty-inline { padding: 18px; text-align: center; color: var(--faint); font-size: 12px; border: 1px dashed var(--line-2); border-radius: 12px; }
+.input-row { display: flex; align-items: center; gap: 8px; }
+.input-row .input { flex: 1; min-width: 0; }
+.tools-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.tools-row .btn { height: 30px; font-size: 11.5px; }
+.login-profiles { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.lp-row { display: flex; align-items: center; gap: 8px; }
+.lp-plat { width: 84px; font-size: 12px; color: var(--text-2); flex-shrink: 0; }
+.lp-sel { height: 32px; flex: 1; font-size: 12px; min-width: 0; }
+.welcome-keys { margin-top: 11px; font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.welcome-keys kbd { display: inline-flex; align-items: center; justify-content: center; height: 20px; padding: 0 6px; border-radius: 5px; background: var(--card-hi); border: 1px solid var(--line-2); font-size: 10.5px; color: var(--text-2); }
+.job-actions { flex-wrap: wrap; max-width: 178px; justify-content: flex-end; }
+.page-sub, .card-desc, .hero-note { display: none; }
+.job-card.paused { border-color: color-mix(in srgb, var(--warn) 26%, var(--line)); }
