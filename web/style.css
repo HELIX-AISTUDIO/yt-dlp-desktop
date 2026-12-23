@@ -903,3 +903,7 @@ body[data-side="collapsed"] .side-foot { display: none; }
 .guide-step { display: none; }
 .guide-step.current { display: flex; animation: viewIn .24s var(--ease); }
 .welcome-actions .grow { flex: 1; }
+
+/* v1.3.2: hidden footer / right-aligned platform links */
+.side-foot { display: none; }
+.plat-foot { justify-content: flex-end; }
