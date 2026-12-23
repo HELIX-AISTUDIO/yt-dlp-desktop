@@ -46,11 +46,6 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg>
         </button>
       </div>
-      <div class="side-search">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input id="sideSearch" type="text" placeholder="搜索平台或站点" spellcheck="false" autocomplete="off">
-        <span class="keys"><kbd>Ctrl</kbd><kbd>K</kbd></span>
-      </div>
     </div>
 
     <div class="side-divider"></div>
@@ -81,7 +76,7 @@
   <main class="main" id="main">
     <div class="topbar">
       <div class="crumbs">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg>
+        <svg id="crumbIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5v10.5m0 0 4.2-4.2M12 15l-4.2-4.2"/><path d="M5 19.5h14"/></svg>
         <span id="crumbText">下载</span>
       </div>
       <div class="topbar-right">
@@ -132,7 +127,7 @@
         <div class="url-hint">
           <span class="hint-label">支持</span>
           <span class="chips" id="quickPlatforms"></span>
-          <span class="hint-more">等 1600+ 站点 · 前台自动识别剪贴板</span>
+          <span class="hint-more" id="hintMore">收录 1,600+ 站点 · 前台自动识别剪贴板</span>
         </div>
       </div>
 
@@ -188,10 +183,8 @@
         </div>
       </div>
 
-      <div id="platformGroups"></div>
-
-      <div class="card" id="unsupportedCard">
-        <div class="card-title">暂不支持下载的网页</div>
+      <details class="card unsup-card" id="unsupportedCard">
+        <summary class="card-title">暂不支持下载的网页</summary>
         <div class="unsup-grid">
           <div class="unsup-item"><div class="unsup-t">Netflix / Disney+ / HBO / Prime Video / Apple TV+ / Spotify 等订阅流媒体</div><div class="unsup-d">这些平台使用 DRM 加密（Widevine / PlayReady / FairPlay），解密密钥在受保护的硬件模块里，绕过它等于破解版权保护，工具不提供也不支持。</div></div>
           <div class="unsup-item"><div class="unsup-t">国内平台 VIP 加密正片（爱奇艺 / 腾讯视频 / 优酷 / 芒果TV 等）</div><div class="unsup-d">会员内容走 DRM 或私有加密协议，必须用已授权的客户端播放器解密；普通网页链接只会拿到预告片或低清试看片段。</div></div>
@@ -200,7 +193,9 @@
           <div class="unsup-item"><div class="unsup-t">普通网页 / 图文页面 / 失效的网盘直链（页面里没有视频流）</div><div class="unsup-d">通用解析只嗅探页面中的 mp4 / m3u8 / mpd 视频流；如果页面没有视频源，或视频地址带防盗链签名且仅限站内播放，就无法生成可下载地址。</div></div>
           <div class="unsup-item"><div class="unsup-t">未登录状态下的私密 / 会员内容</div><div class="unsup-d">视频受账号权限控制，需要先在应用内登录对应平台并保存登录态，再解析下载即可解锁。</div></div>
         </div>
-      </div>
+      </details>
+
+      <div id="platformGroups"></div>
 
     </section>
 
@@ -225,7 +220,7 @@
           <div class="login-row" id="loginStatusRow"></div>
           <div class="login-actions">
             <button class="btn primary" id="btnOpenLogin">登录平台账号</button>
-            <button class="btn ghost hidden" id="btnLogout">退出登录</button>
+            <button class="btn ghost danger hidden" id="btnLogout">清除登录数据</button>
             <button class="btn ghost" id="btnCheckHealth">检查登录态</button>
             <span class="hint-inline" id="loginHealth"></span>
           </div>
@@ -296,12 +291,14 @@
           <div class="card-title">系统集成</div>
           <div class="form-grid">
             <label class="check"><input type="checkbox" id="setAutostart"><span>开机自动启动</span></label>
+            <label class="check"><input type="checkbox" id="setAutoUpdate"><span>自动检查更新</span></label>
           </div>
           <div class="tools-row">
             <button class="btn ghost sm" id="btnCleanCache">清理缓存</button>
+            <button class="btn ghost sm" id="btnClipReset">恢复剪贴板提醒</button>
             <button class="btn ghost sm" id="btnExportSettings">导出设置</button>
             <button class="btn ghost sm" id="btnImportSettings">导入设置</button>
-            <button class="btn ghost sm" id="btnResetSettings">恢复默认</button>
+            <button class="btn ghost sm danger" id="btnResetSettings">恢复默认</button>
           </div>
         </div>
 
@@ -310,7 +307,7 @@
           <div class="upd-block">
             <div class="upd-row">
               <div class="upd-info">
-                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.3.2</span></div>
+                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.3.4</span></div>
                 <div class="upd-sub" id="appUpdateStatus">自动检查更新</div>
               </div>
               <div class="upd-actions">
@@ -349,7 +346,7 @@
   <div class="clip-card" role="dialog" aria-modal="true" aria-label="检测到剪贴板链接">
     <div class="clip-head">
       <div class="clip-title" id="clipTitle">检测到剪贴板中的视频链接</div>
-      <button class="icon-ghost" id="btnClipClose" title="忽略 (Esc)">
+      <button class="icon-ghost" id="btnClipClose" title="关闭 (Esc)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </div>
@@ -357,12 +354,12 @@
       <div class="clip-ico" id="clipIco"></div>
       <div class="clip-txt">
         <div class="clip-link" id="clipLink"></div>
-        <div class="clip-sub" id="clipSub">是否立即解析并下载？</div>
+        <div class="clip-sub" id="clipSub">是否立即解析？</div>
       </div>
     </div>
     <div class="clip-actions">
-      <button type="button" class="btn ghost" id="btnClipIgnore">忽略</button>
-      <button type="button" class="btn primary" id="btnClipGo">解析并下载</button>
+      <button type="button" class="btn ghost" id="btnClipIgnore" title="以后不再提示这个链接">不再提示</button>
+      <button type="button" class="btn primary" id="btnClipGo">立即解析</button>
     </div>
   </div>
 </div>
@@ -390,7 +387,7 @@
   <div class="clip-card welcome-card" role="dialog" aria-modal="true" aria-label="快速上手">
     <div class="clip-head">
       <div class="clip-title" id="welcomeTitle">欢迎使用 yt-dlp 桌面版</div>
-      <button class="icon-ghost" id="btnWelcomeClose" title="关闭 (Esc)">
+      <button class="icon-ghost" id="btnWelcomeClose" title="关闭">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </div>
@@ -400,7 +397,7 @@
       <div class="guide-step"><span class="guide-n">2</span><div><div class="guide-t">复制链接切回窗口，自动询问下载</div><div class="guide-d">仅窗口在前台时生效</div></div></div>
       <div class="guide-step"><span class="guide-n">3</span><div><div class="guide-t">解析 → 选清晰度 → 下载</div></div></div>
     </div>
-    <div class="welcome-keys"><kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴解析 · <kbd>Ctrl</kbd>+<kbd>1/2/3</kbd> 切页 · <kbd>Ctrl</kbd>+<kbd>B</kbd> 批量 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> 文件夹</div>
+    <div class="welcome-keys"><kbd>Ctrl</kbd>+<kbd>V</kbd> 解析剪贴板 · <kbd>Ctrl</kbd>+<kbd>1/2/3</kbd> 切页 · <kbd>Ctrl</kbd>+<kbd>B</kbd> 批量 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> 文件夹</div>
     <div class="clip-actions welcome-actions">
       <button type="button" class="btn ghost hidden" id="btnWelcomePrev">上一步</button>
       <span class="grow"></span>
@@ -421,8 +418,8 @@
     </div>
     <div class="upd-modal-body">
       <div class="upd-ver">
-        <span class="upd-ver-new" id="updNewVer">v2.2.0</span>
-        <span class="upd-ver-old" id="updOldVer">当前 v2.0.0</span>
+        <span class="upd-ver-new" id="updNewVer">v—</span>
+        <span class="upd-ver-old" id="updOldVer">当前 v—</span>
       </div>
       <div class="upd-pub" id="updPub"></div>
       <ul class="upd-list" id="updNotes"></ul>
@@ -431,9 +428,24 @@
         <div class="upd-sub" id="updModalMsg"></div>
       </div>
     </div>
-    <div class="clip-actions">
+    <div class="clip-actions upd-actions-row">
+      <button type="button" class="link-btn muted upd-skip" id="btnUpdSkip">跳过此版本</button>
       <button type="button" class="btn ghost" id="btnUpdLater">稍后提醒</button>
       <button type="button" class="btn primary" id="btnUpdNow">立即更新</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 应用内确认 ==================== -->
+<div id="confirmModal" class="modal clip-modal hidden" aria-hidden="true">
+  <div class="clip-card confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="clip-head">
+      <div class="clip-title" id="confirmTitle">请确认</div>
+    </div>
+    <div class="confirm-msg" id="confirmMsg"></div>
+    <div class="clip-actions">
+      <button type="button" class="btn ghost" id="btnConfirmCancel">取消</button>
+      <button type="button" class="btn primary" id="btnConfirmOk">确定</button>
     </div>
   </div>
 </div>
