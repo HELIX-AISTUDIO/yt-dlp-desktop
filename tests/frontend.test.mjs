@@ -874,6 +874,88 @@ await test('CSP removes unsafe-inline from script-src, toast caps at 3, and CSS 
   assert.ok(cr(hex2rgb(readVar('accent-text')), mix(hex2rgb(readVar('accent')), W, 0.09)) >= 4.5);
 });
 
+await test('R2 UX: danger confirm keeps primary+danger-solid, toasts above modal, #btnPaste multi-link batch, loginState verified, thumb fallback', async () => {
+  // UX-P1-1: appConfirm danger button keeps both primary and danger-solid, high-contrast red CSS >= 5.5:1
+  const p = T.appConfirm({ title: '删除？', message: '确认删除', okText: '删除账号', danger: true });
+  const okBtn = el('#btnConfirmOk');
+  assert.ok(okBtn.classList.contains('primary'), 'danger confirm ok button must keep .primary');
+  assert.ok(okBtn.classList.contains('danger-solid'), 'danger confirm ok button must have .danger-solid');
+  T.resolveConfirm(false);
+  await p;
+  assert.match(css, /\.btn\.danger-solid,\s*\.btn\.primary\.danger-solid\s*\{[^}]*background:\s*#b42318;[^}]*color:\s*#ffffff;/);
+
+  // UX-P1-2: #toasts z-index above modals (>= 1200)
+  const toastZMatch = css.match(/#toasts\s*\{[\s\S]*?z-index:\s*(\d+)/);
+  assert.ok(toastZMatch && Number(toastZMatch[1]) >= 1200, '#toasts z-index must be >= 1200 to stay above modals');
+
+  // UX-P2-1: #btnPaste with 2 newline-separated links switches to batch mode instead of concatenating
+  const oldNavClip = window.navigator.clipboard;
+  const oldExtract = mockApi.extract_batch_links;
+  const oldParse = mockApi.parse_url;
+  const multiTxt = 'https://www.bilibili.com/video/BV1multi00001\nhttps://www.bilibili.com/video/BV1multi00002';
+  Object.defineProperty(window.navigator, 'clipboard', {
+    configurable: true,
+    value: { readText: async () => multiTxt },
+  });
+  mockApi.extract_batch_links = async () => ({
+    ok: true,
+    urls: ['https://www.bilibili.com/video/BV1multi00001', 'https://www.bilibili.com/video/BV1multi00002'],
+    count: 2, total: 2, truncated: false,
+  });
+  mockApi.parse_url = async (u) => ({ ok: true, kind: 'video', url: u, title: 'v', uploader: 'up', qualities: [{ label: '1080p', selector: 'bv*+ba/b', height: 1080 }], has_subtitles: true, extractor: 'BiliBili' });
+  try {
+    T.bindDownload();
+    T.setUrlMode('single');
+    el('#urlInput').value = '';
+    el('#btnPaste').click();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(T.state.urlMode, 'batch', '#btnPaste with 2 links must switch to batch mode');
+    assert.ok(el('#urlBatch').value.includes('BV1multi00001') && el('#urlBatch').value.includes('BV1multi00002'));
+    assert.equal(el('#urlInput').value, '', 'single urlInput must not receive concatenated broken URL');
+  } finally {
+    Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: oldNavClip });
+    mockApi.extract_batch_links = oldExtract;
+    mockApi.parse_url = oldParse;
+    T.state.batch = null;
+    T.setUrlMode('single');
+  }
+
+  // UX-P2-2: loginState reflects online verified status and concise sidebar label
+  const oldSettings = { ...T.state.settings };
+  const oldLoginInfo = T.state.loginInfo;
+  const oldHealth = T.state.health;
+  try {
+    T.state.settings = { ...oldSettings, cookie_mode: 'file', cookies_file: 'C:\\x\\cookies.txt', login_origin: 'embedded' };
+    T.state.loginInfo = { active: true, platforms: { '哔哩哔哩': true } };
+    T.state.health = { '哔哩哔哩': { checked: true, valid: true } };
+    const lsVerified = T.loginState();
+    assert.ok(lsVerified.title.includes('已验证有效') && !lsVerified.title.includes('未在线验证'), 'verified loginState title must not say 未在线验证');
+    assert.equal(lsVerified.short, '已验证 · 1 平台');
+
+    T.state.health = {};
+    const lsUnverified = T.loginState();
+    assert.ok(lsUnverified.title.includes('未在线验证'));
+    assert.equal(lsUnverified.short, '已保存 · 1 平台', 'sidebar short label must stay concise to avoid ellipsis');
+  } finally {
+    T.state.settings = oldSettings;
+    T.state.loginInfo = oldLoginInfo;
+    T.state.health = oldHealth;
+  }
+
+  // UX-P2-3: broken thumbnail <img> error removes img and injects fallback <svg> play icon
+  const host = document.createElement('div');
+  host.innerHTML = '<div class="pl-thumb"><img src="https://bad.example/a.jpg" data-thumb-err="1" alt=""></div>';
+  document.body.appendChild(host);
+  try {
+    const img = host.querySelector('img');
+    img.dispatchEvent(new window.Event('error', { bubbles: false }));
+    assert.equal(host.querySelector('img'), null, 'broken img must be removed');
+    assert.ok(host.querySelector('.pl-thumb > svg'), 'fallback play svg must be injected after broken img removal');
+  } finally {
+    host.remove();
+  }
+});
+
 for (const [status, name, extra] of results) {
   console.log(status, name);
   if (extra) console.error(extra);

@@ -746,7 +746,7 @@ code.inline { font-family: var(--mono); font-size: 11.5px; background: var(--car
 /* ---------------- toasts ---------------- */
 #toasts {
   position: fixed; right: 22px; bottom: 22px; display: flex; flex-direction: column; gap: 8px;
-  z-index: 880; align-items: flex-end; pointer-events: none; max-width: 460px;
+  z-index: 1200; align-items: flex-end; pointer-events: none; max-width: 460px;
 }
 .toast {
   display: flex; align-items: center; gap: 10px; background: var(--toast-bg); color: var(--toast-text);
@@ -862,8 +862,8 @@ body[data-side="collapsed"] .side-foot { display: none; }
 /* ---------------- confirm dialog / unsupported card ---------------- */
 .confirm-card { max-width: 440px; }
 .confirm-msg { font-size: 13px; color: var(--text-2); line-height: 1.7; padding: 2px 2px 4px; white-space: pre-line; }
-.btn.primary.danger-solid { background: var(--err); color: #fff; }
-.btn.primary.danger-solid:hover { background: color-mix(in srgb, var(--err) 86%, #000); }
+.btn.danger-solid, .btn.primary.danger-solid { background: #b42318; border-color: #b42318; color: #ffffff; }
+.btn.danger-solid:hover, .btn.primary.danger-solid:hover { background: #991b1b; border-color: #991b1b; }
 .unsup-card { padding: 16px 20px; }
 .unsup-card summary { list-style: none; cursor: pointer; margin-bottom: 0; user-select: none; }
 .unsup-card summary::-webkit-details-marker { display: none; }

@@ -246,7 +246,11 @@ function safeLogo(s) {
 document.addEventListener('error', (e) => {
   const t = e.target;
   if (t && t.tagName === 'IMG' && t.dataset.thumbErr === '1') {
+    const box = t.parentElement;
     try { t.remove(); } catch (_) { /* ignore */ }
+    if (box && (box.classList.contains('job-thumb') || box.classList.contains('pl-thumb')) && !box.querySelector('svg')) {
+      try { box.insertAdjacentHTML('beforeend', ICON.play); } catch (_) { /* ignore */ }
+    }
   }
 }, true);
 function api(name, ...args) {
@@ -476,6 +480,20 @@ function loginState() {
   const s = state.settings || {};
   const names = loggedPlatformNames();
   const namesTxt = names.join('、');
+  const verified = names.filter(isVerifiedPlatform);
+  const vCount = verified.length;
+  const formatStatus = () => {
+    if (vCount > 0 && vCount === names.length) {
+      return { short: `已验证 · ${vCount} 平台`, title: `已验证有效 · ${namesTxt}` };
+    }
+    if (vCount > 0) {
+      return {
+        short: `已验证 ${vCount}/${names.length} 平台`,
+        title: `已验证 ${vCount} 个平台（另有 ${names.length - vCount} 个未在线验证）· ${namesTxt}`,
+      };
+    }
+    return { short: `已保存 · ${names.length} 平台`, title: `已检测到 Cookie（未在线验证）· ${namesTxt}` };
+  };
   if (s.cookie_mode === 'browser') {
     const lbl = (state.boot.browser_labels || {})[s.browser] || s.browser || '浏览器';
     if (!names.length) {
@@ -484,9 +502,10 @@ function loginState() {
         detail: `${lbl} Cookie 中未找到已登录平台`,
       };
     }
+    const st = formatStatus();
     return {
-      active: true, configured: true, source: lbl, short: `已保存 · ${names.length} 平台（未验证）`, title: `已检测到 Cookie（未在线验证）· ${namesTxt}`,
-      detail: `来源 ${lbl} · 可在设置中「检查登录态」`,
+      active: true, configured: true, source: lbl, short: st.short, title: st.title,
+      detail: vCount > 0 ? `来源 ${lbl} · 在线校验已通过` : `来源 ${lbl} · 可在设置中「检查登录态」`,
     };
   }
   if (s.cookie_mode === 'file') {
@@ -499,10 +518,13 @@ function loginState() {
         detail: embedded ? '已保存的 Cookie 中未找到已登录平台' : 'cookies.txt 中未找到已登录平台',
       };
     }
+    const st = formatStatus();
     return {
       active: true, configured: true, source: embedded ? '应用内登录' : 'cookies.txt',
-      short: `已保存 · ${names.length} 平台（未验证）`, title: `已检测到 Cookie（未在线验证）· ${namesTxt}`,
-      detail: embedded ? '应用内登录 · 本机保存 · 可在设置中检查登录态' : 'cookies.txt 文件 · 可在设置中检查登录态',
+      short: st.short, title: st.title,
+      detail: vCount > 0
+        ? (embedded ? '应用内登录 · 本机保存 · 在线校验已通过' : 'cookies.txt 文件 · 在线校验已通过')
+        : (embedded ? '应用内登录 · 本机保存 · 可在设置中检查登录态' : 'cookies.txt 文件 · 可在设置中检查登录态'),
     };
   }
   return {
@@ -1226,15 +1248,35 @@ function bindDownload() {
   const cp = $('#btnCancelParse'); if (cp) cp.onclick = () => cancelParse();
   $('#btnPaste').onclick = async () => {
     try {
-      const t = await navigator.clipboard.readText();
-      if (t && t.trim()) {
-        $('#urlInput').value = t.trim();
-        $('#urlInput').focus();
-        const pb = $('#btnPaste');
-        if (pb) { pb.textContent = '已粘贴'; setTimeout(() => { pb.textContent = '粘贴'; }, 1100); }
-      } else {
-        toast('剪贴板是空的', 'warn');
+      let t = '';
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        try { t = await navigator.clipboard.readText(); } catch (_) { t = ''; }
       }
+      if (!t || !t.trim()) {
+        try {
+          const r = await api('clipboard_read', true);
+          t = String((r && r.text) || '');
+        } catch (_) { /* fallback below */ }
+      }
+      const trimmed = String(t || '').trim();
+      if (!trimmed) {
+        toast('剪贴板是空的', 'warn');
+        return;
+      }
+      const links = extractLocalSupportedLinks(trimmed);
+      if (links.length >= 2) {
+        setUrlMode('batch');
+        const ta = $('#urlBatch');
+        if (ta) { ta.value = trimmed; ta.focus(); }
+        toast(`检测到 ${links.length} 条视频链接，已切换到批量模式并开始解析`, 'ok');
+        runBatchFromText(trimmed);
+        return;
+      }
+      const singleVal = links.length === 1 ? links[0] : trimmed.replace(/[\r\n]+/g, ' ').trim();
+      $('#urlInput').value = singleVal;
+      $('#urlInput').focus();
+      const pb = $('#btnPaste');
+      if (pb) { pb.textContent = '已粘贴'; setTimeout(() => { pb.textContent = '粘贴'; }, 1100); }
     } catch (e) {
       $('#urlInput').focus();
       toast('请按 Ctrl+V 粘贴链接', 'warn');
@@ -2958,8 +3000,8 @@ function appConfirm(opts = {}) {
     const ok = $('#btnConfirmOk');
     if (ok) {
       ok.textContent = opts.okText || '确定';
+      ok.classList.add('primary');
       ok.classList.toggle('danger-solid', !!opts.danger);
-      ok.classList.toggle('primary', !opts.danger);
     }
     pushModal(m, ok);
   });
