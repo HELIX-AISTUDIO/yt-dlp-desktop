@@ -105,7 +105,6 @@
     <section class="page active" id="page-download">
       <div class="page-head">
         <h1 class="display-title">下载<span class="dim">视频</span></h1>
-        <p class="page-sub">粘贴链接，选择画质，一键保存到本地</p>
       </div>
 
       <div class="card url-card">
@@ -136,7 +135,7 @@
         <div class="url-hint">
           <span class="hint-label">支持</span>
           <span class="chips" id="quickPlatforms"></span>
-          <span class="hint-more">等 1600+ 站点 · 切回本窗口时自动识别剪贴板链接</span>
+          <span class="hint-more">等 1600+ 站点 · 前台自动识别剪贴板</span>
         </div>
       </div>
 
@@ -156,9 +155,21 @@
 
       <div class="section-head">
         <h2>下载任务<span class="count" id="jobCount">0</span></h2>
-        <div class="section-side">
-          <span class="job-summary" id="jobSummary"></span>
-          <button class="btn ghost sm" id="btnClearDone">清除已完成</button>
+        <div class="section-side"><span class="job-summary" id="jobSummary"></span></div>
+      </div>
+      <div class="jobs-toolbar">
+        <div class="seg seg-sm" id="jobFilterSeg">
+          <button type="button" data-jfilter="all" class="active">全部</button>
+          <button type="button" data-jfilter="active">进行中</button>
+          <button type="button" data-jfilter="done">已完成</button>
+          <button type="button" data-jfilter="failed">失败</button>
+        </div>
+        <div class="jobs-bulk">
+          <button type="button" class="btn ghost sm" data-bulk="pause_all">暂停</button>
+          <button type="button" class="btn ghost sm" data-bulk="resume_all">继续</button>
+          <button type="button" class="btn ghost sm" data-bulk="retry_failed">重试失败</button>
+          <button type="button" class="btn ghost sm" data-bulk="clear_failed">清除失败</button>
+          <button type="button" class="btn ghost sm" data-bulk="clear_finished">清除完成</button>
         </div>
       </div>
       <div id="jobList"></div>
@@ -168,7 +179,6 @@
     <section class="page" id="page-platforms">
       <div class="page-head">
         <h1 class="display-title">支持<span class="dim">平台</span></h1>
-        <p class="page-sub">已适配的站点目录、全部提取器，以及它不能下载什么</p>
       </div>
 
       <div class="card hero-card">
@@ -179,7 +189,6 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
           <input id="platSearch" type="text" placeholder="搜索平台、域名或说明，例如：B站、youtube、音乐…" spellcheck="false">
         </div>
-        <div class="hero-note">填入链接后，程序会自动匹配对应的站点提取器；没有专门适配的网站会尝试通用嗅探（generic），只要能拿到 mp4 / m3u8 / mpd 流就能下载。</div>
       </div>
 
       <div id="platformGroups"></div>
@@ -188,7 +197,6 @@
         <div class="card-head-row">
           <div>
             <div class="card-title" id="extTitle">全部提取器</div>
-            <p class="card-desc">数据来自 <code class="inline">yt-dlp --list-extractors</code>，包含站点提取器与子分类，可用搜索框查找任意站点。</p>
           </div>
           <div class="ext-controls">
             <input id="extSearch" class="input" type="text" placeholder="搜索提取器，如 bilibili、tiktok…" spellcheck="false">
@@ -216,7 +224,6 @@
     <section class="page" id="page-settings">
       <div class="page-head">
         <h1 class="display-title">偏好<span class="dim">设置</span></h1>
-        <p class="page-sub">所有修改自动保存</p>
       </div>
 
       <div class="settings-grid">
@@ -231,37 +238,38 @@
 
         <div class="card" id="cardLogin">
           <div class="card-title">账号登录 <span class="tag ok hidden" id="loginTag">已登录</span></div>
-          <p class="card-desc">只有「需要登录才能解锁最高清画质」的平台才需要登录：如 B 站 4K / 1080P+、YouTube 2K / 4K、抖音 / TikTok 高清、X / Instagram / 微博 / 网易云等。其余平台无需登录即可下载最高画质。</p>
           <div class="login-row" id="loginStatusRow"></div>
           <div class="login-actions">
             <button class="btn primary" id="btnOpenLogin">登录平台账号</button>
             <button class="btn ghost hidden" id="btnLogout">退出登录</button>
-            <span class="hint-inline">登录态只保存在本机，不会上传</span>
+            <button class="btn ghost" id="btnCheckHealth">检查登录态</button>
+            <span class="hint-inline" id="loginHealth"></span>
           </div>
+          <div id="loginProfiles" class="login-profiles"></div>
         </div>
 
         <div class="card">
           <div class="card-title">下载偏好</div>
           <div class="form-grid">
-            <label class="field"><span>同时下载任务数</span>
+            <label class="field"><span>同时下载</span>
               <select id="setMaxConcurrent" class="input">
-                <option value="1">1 个（最省带宽）</option>
+                <option value="1">1 个</option>
                 <option value="2">2 个（推荐）</option>
                 <option value="3">3 个</option>
                 <option value="4">4 个</option>
               </select>
             </label>
-            <label class="field"><span>分片并发数（HLS / DASH 提速）</span>
+            <label class="field"><span>分片并发</span>
               <select id="setFragments" class="input">
                 <option value="4">4</option>
                 <option value="8">8（推荐）</option>
                 <option value="16">16</option>
-                <option value="32">32（网络好时最快）</option>
+                <option value="32">32</option>
               </select>
             </label>
-            <label class="field"><span>仅音频模式格式</span>
+            <label class="field"><span>仅音频格式</span>
               <select id="setAudioFormat" class="input">
-                <option value="mp3">MP3（兼容性最好）</option>
+                <option value="mp3">MP3</option>
                 <option value="m4a">M4A（原始音质）</option>
               </select>
             </label>
@@ -271,19 +279,46 @@
                 <option value="dark">纯黑（深色）</option>
               </select>
             </label>
-            <label class="field wide"><span>代理地址（可选）</span>
-              <input id="setProxy" class="input" placeholder="http://127.0.0.1:7890" spellcheck="false" autocomplete="off">
+            <label class="field"><span>限速</span>
+              <select id="setRateLimit" class="input">
+                <option value="">不限</option>
+                <option value="1M">1 MB/s</option>
+                <option value="3M">3 MB/s</option>
+                <option value="5M">5 MB/s</option>
+                <option value="10M">10 MB/s</option>
+              </select>
             </label>
-            <label class="check"><input type="checkbox" id="setSubtitles"><span>默认同时下载字幕（中 / 英 .srt）</span></label>
-            <label class="check"><input type="checkbox" id="setEmbedThumb"><span>仅音频模式内嵌封面</span></label>
+            <label class="field"><span>字幕语言</span>
+              <input id="setSubLangs" class="input" placeholder="zh.*,en.*" spellcheck="false" autocomplete="off">
+            </label>
+            <label class="field wide"><span>文件名模板</span>
+              <input id="setFilename" class="input" placeholder="%(uploader).40B - %(title).150B.%(ext)s" spellcheck="false" autocomplete="off">
+            </label>
+            <label class="field wide"><span>代理（http / socks5 可选）</span>
+              <div class="input-row">
+                <input id="setProxy" class="input" placeholder="http://127.0.0.1:7890" spellcheck="false" autocomplete="off">
+                <button type="button" class="btn ghost sm" id="btnTestProxy">测试</button>
+                <span class="hint-inline" id="proxyResult"></span>
+              </div>
+            </label>
+            <label class="check"><input type="checkbox" id="setSubtitles"><span>下载字幕</span></label>
+            <label class="check"><input type="checkbox" id="setEmbedSubs"><span>字幕内嵌</span></label>
+            <label class="check"><input type="checkbox" id="setEmbedThumb"><span>音频内嵌封面</span></label>
+            <label class="check"><input type="checkbox" id="setAutoRetry"><span>失败自动重试 2 次</span></label>
           </div>
         </div>
 
         <div class="card">
           <div class="card-title">系统集成</div>
-          <p class="card-desc">开启开机自启动后，登录 Windows 会自动打开 yt-dlp。</p>
           <div class="form-grid">
-            <label class="check"><input type="checkbox" id="setAutostart"><span>开机自动启动 yt-dlp</span></label>
+            <label class="check"><input type="checkbox" id="setAutostart"><span>开机自动启动</span></label>
+          </div>
+          <div class="tools-row">
+            <button class="btn ghost sm" id="btnDiag">导出诊断包</button>
+            <button class="btn ghost sm" id="btnCleanCache">清理缓存</button>
+            <button class="btn ghost sm" id="btnExportSettings">导出设置</button>
+            <button class="btn ghost sm" id="btnImportSettings">导入设置</button>
+            <button class="btn ghost sm" id="btnResetSettings">恢复默认</button>
           </div>
         </div>
 
@@ -293,7 +328,7 @@
             <div class="upd-row">
               <div class="upd-info">
                 <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v2.2.0</span></div>
-                <div class="upd-sub" id="appUpdateStatus">启动时自动检查 GitHub 最新版本，有新版本会弹窗通知</div>
+                <div class="upd-sub" id="appUpdateStatus">自动检查 GitHub 更新</div>
               </div>
               <div class="upd-actions">
                 <button class="btn ghost sm" id="btnCheckUpdate">检查更新</button>
@@ -305,14 +340,14 @@
               <div class="bar"><div class="bar-fill" id="appUpdateBar" style="width:0%"></div></div>
               <div class="upd-sub" id="appUpdateMsg"></div>
             </div>
-            <label class="check" style="margin-top:10px"><input type="checkbox" id="setAutoUpdate"><span>启动时自动检查更新，有新版本时弹窗提醒</span></label>
+            <label class="check" style="margin-top:10px"><input type="checkbox" id="setAutoUpdate"><span>自动检查更新并弹窗提醒</span></label>
           </div>
           <div class="upd-sep"></div>
           <div class="upd-block">
             <div class="upd-row">
               <div class="upd-info">
                 <div class="upd-name">yt-dlp 下载核心 <span class="tag mute" id="coreVerTag">2026.12.12</span></div>
-                <div class="upd-sub" id="coreUpdateStatus">来自 yt-dlp 官方发布，用于适配各视频站点变化</div>
+                <div class="upd-sub" id="coreUpdateStatus">yt-dlp 官方核心</div>
               </div>
               <div class="upd-actions">
                 <button class="btn ghost sm" id="btnUpdateYtdlp">检查并更新</button>
@@ -364,6 +399,24 @@
   </div>
 </div>
 
+<!-- ==================== 关窗确认 ==================== -->
+<div id="closeModal" class="modal clip-modal hidden" aria-hidden="true">
+  <div class="clip-card" style="max-width:460px">
+    <div class="clip-head">
+      <div class="clip-title">下载还在进行</div>
+      <button class="icon-ghost" id="btnCloseX" title="取消">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="clip-sub" id="closeSub">最小化到托盘后会在后台继续下载。</div>
+    <div class="clip-actions">
+      <button type="button" class="btn ghost" id="btnCloseCancel">取消</button>
+      <button type="button" class="btn ghost" id="btnCloseQuit">退出并取消</button>
+      <button type="button" class="btn primary" id="btnCloseTray">最小化到托盘</button>
+    </div>
+  </div>
+</div>
+
 <!-- ==================== 快速上手 / 引导 ==================== -->
 <div id="welcomeModal" class="modal clip-modal hidden" aria-hidden="true">
   <div class="clip-card welcome-card" role="dialog" aria-modal="true" aria-label="快速上手">
@@ -374,11 +427,12 @@
       </button>
     </div>
     <div class="welcome-steps">
-      <div class="guide-step"><span class="guide-n">1</span><div><div class="guide-t">粘贴链接，或直接拖进来</div><div class="guide-d">把视频链接 / 分享文案 / BV 号粘到输入框；把整页文本拖到卡片上会自动切换「批量」模式并开始解析。</div></div></div>
-      <div class="guide-step"><span class="guide-n">2</span><div><div class="guide-t">复制链接切回窗口，自动询问是否下载</div><div class="guide-d">只有窗口打开且在前台时才检测剪贴板；点「忽略」后同一链接不再打扰，后台复制普通网页不会弹窗。</div></div></div>
-      <div class="guide-step"><span class="guide-n">3</span><div><div class="guide-t">解析 → 选清晰度 → 下载</div><div class="guide-d">只有需要登录解锁最高清的平台才需要登录：点「登录」在应用内扫码即可，无需安装插件、无需导出 Cookie。</div></div></div>
-      <div class="guide-step"><span class="guide-n">4</span><div><div class="guide-t">有新版本会主动弹窗提醒</div><div class="guide-d">软件会定时检查 GitHub 更新，发现新版本弹出通知，一键下载校验并自动重启完成更新。</div></div></div>
+      <div class="guide-step"><span class="guide-n">1</span><div><div class="guide-t">粘贴链接，或拖入整页文本</div></div></div>
+      <div class="guide-step"><span class="guide-n">2</span><div><div class="guide-t">复制链接切回窗口，自动询问下载</div><div class="guide-d">仅窗口在前台时生效</div></div></div>
+      <div class="guide-step"><span class="guide-n">3</span><div><div class="guide-t">解析 → 选清晰度 → 下载</div><div class="guide-d">需 4K 时在应用内扫码登录</div></div></div>
+      <div class="guide-step"><span class="guide-n">4</span><div><div class="guide-t">新版本自动弹窗提醒</div><div class="guide-d">一键更新并重启</div></div></div>
     </div>
+    <div class="welcome-keys"><kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴解析 · <kbd>Ctrl</kbd>+<kbd>1/2/3</kbd> 切页 · <kbd>Ctrl</kbd>+<kbd>B</kbd> 批量 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> 文件夹</div>
     <div class="clip-actions">
       <button type="button" class="btn ghost" id="btnWelcomePlatforms">看看支持平台</button>
       <button type="button" class="btn primary" id="btnWelcomeDone">开始使用</button>
