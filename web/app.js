@@ -34,8 +34,13 @@ const state = {
 };
 
 const QUICK_PLATFORMS = ['哔哩哔哩', 'YouTube', '抖音', '小红书', '微博', 'TikTok', 'X（Twitter）', '网易云音乐'];
-const PAGE_CRUMBS = { download: '下载', platforms: '支持平台', settings: '偏好设置' };
+const PAGE_CRUMBS = { download: '下载', platforms: '支持平台', settings: '设置' };
 const PAGE_TITLES = { download: 'yt-dlp', platforms: '支持平台 - yt-dlp', settings: '设置 - yt-dlp' };
+const CRUMB_ICONS = {
+  download: '<path d="M12 4.5v10.5m0 0 4.2-4.2M12 15l-4.2-4.2"/><path d="M5 19.5h14"/>',
+  platforms: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/>',
+  settings: '<path d="M4 7h9.5m4.7 0H20M4 17h2.8m4.7 0H20"/><circle cx="16" cy="7" r="2.3"/><circle cx="8.2" cy="17" r="2.3"/>',
+};
 
 const ICON = {
   play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8.5 5.6v12.8l10.4-6.4z"/></svg>',
@@ -126,9 +131,11 @@ async function boot() {
   applySettingsToUI();
   renderLoginStatus();
   renderPlatforms();
-  renderExtractors();
+  const hm = $('#hintMore');
+  if (hm && state.boot.extractors) hm.textContent = `收录 ${Number(state.boot.extractors.working || 0).toLocaleString()} 个站点 · 前台自动识别剪贴板`;
   renderJobs();
   bindNav();
+  bindConfirm();
   bindDownload();
   bindUrlModes();
   bindClipboard();
@@ -145,7 +152,8 @@ async function boot() {
   renderUpdateSection();
   positionNavIndicator();
   window.addEventListener('resize', positionNavIndicator);
-  if (state.settings.last_page && state.settings.last_page !== 'download') switchPage(state.settings.last_page);
+  const lp = (state.boot.ui && state.boot.ui.last_page) || state.settings.last_page;
+  if (lp && lp !== 'download') switchPage(lp);
   renderLoginProfiles();
   if (!state.settings.onboarded) {
     setTimeout(() => { if (!WIZ.open && !clipPromptOpen && !state.updModalOpen) openWelcome(); }, 950);
@@ -166,7 +174,12 @@ async function boot() {
    ============================================================ */
 function applyTheme() {
   const t = state.settings.theme === 'dark' ? 'dark' : 'light';
-  document.body.dataset.theme = t;
+  if (document.body.dataset.theme !== t) {
+    document.body.classList.add('theme-switching');
+    document.body.dataset.theme = t;
+    void document.body.offsetWidth;
+    requestAnimationFrame(() => document.body.classList.remove('theme-switching'));
+  }
   const btn = $('#btnTheme');
   if (btn) btn.title = t === 'dark' ? '切换到纯白主题' : '切换到纯黑主题';
 }
@@ -177,13 +190,13 @@ function switchPage(page) {
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
   $$('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + page));
   const crumb = $('#crumbText'); if (crumb) crumb.textContent = PAGE_CRUMBS[page] || '';
+  const ci = $('#crumbIcon'); if (ci) ci.innerHTML = CRUMB_ICONS[page] || '';
   document.title = PAGE_TITLES[page] || 'yt-dlp';
   const main = $('#main'); if (main) main.scrollTop = 0;
   positionNavIndicator();
-  if (page === 'platforms' && changed) setTimeout(animateStatCounters, 80);
   if (changed) {
     state.settings.last_page = page;
-    try { api('save_settings', { last_page: page }); } catch (e) { /* ignore */ }
+    try { api('save_last_page', page); } catch (e) { /* ignore */ }
   }
 }
 function bindNav() {
@@ -195,14 +208,6 @@ function bindNav() {
     applySidebar();
     try { const r = await api('save_settings', { sidebar_collapsed: next }); if (r && r.ok) state.settings = r.settings; } catch (e) { /* ignore */ }
   };
-  const ss = $('.side-search');
-  if (ss) ss.addEventListener('click', () => {
-    if (!state.settings.sidebar_collapsed) return;
-    state.settings.sidebar_collapsed = false;
-    applySidebar();
-    try { api('save_settings', { sidebar_collapsed: false }).then((r) => { if (r && r.ok) state.settings = r.settings; }).catch(() => {}); } catch (e) { /* ignore */ }
-    setTimeout(() => { const s = $('#sideSearch'); if (s) s.focus(); }, 80);
-  });
   const st = $('#sideStatus');
   if (st) st.addEventListener('click', (e) => {
     const row = e.target.closest('[data-side-action]');
@@ -259,31 +264,35 @@ function loginState() {
   const namesTxt = names.join('、');
   if (s.cookie_mode === 'browser') {
     const lbl = (state.boot.browser_labels || {})[s.browser] || s.browser || '浏览器';
+    if (!names.length) {
+      return {
+        active: false, configured: true, source: lbl, short: '未识别登录态', title: '未识别到已登录平台',
+        detail: `${lbl} Cookie 中未找到已登录平台`,
+      };
+    }
     return {
-      active: true, source: lbl, short: `已登录 · ${lbl}`, title: names.length ? `已登录 · ${namesTxt}` : `已登录 · ${lbl}`,
-      detail: `来源 ${lbl}`
+      active: true, configured: true, source: lbl, short: `已登录 · ${names.length} 平台`, title: `已登录 · ${namesTxt}`,
+      detail: `来源 ${lbl}`,
     };
   }
   if (s.cookie_mode === 'file') {
     const path = String(s.cookies_file || '');
     const name = path.split(/[\\/]/).pop() || 'cookies.txt';
     const embedded = s.login_origin === 'embedded' || (!s.login_origin && /yt-dlp-desktop/i.test(path) && name === 'cookies.txt');
-    if (embedded) {
+    if (!names.length) {
       return {
-        active: true, source: '应用内登录',
-        short: names.length ? `已登录 · ${names.length} 平台` : '已登录',
-        title: names.length ? `已登录 · ${namesTxt}` : '已登录 · 应用内登录',
-        detail: '应用内登录 · 本机保存',
+        active: false, configured: true, source: embedded ? '应用内登录' : 'cookies.txt', short: '未识别登录态', title: '未识别到已登录平台',
+        detail: embedded ? '已保存的 Cookie 中未找到已登录平台' : 'cookies.txt 中未找到已登录平台',
       };
     }
     return {
-      active: true, source: 'cookies.txt', short: names.length ? `已登录 · ${names.length} 平台` : '已登录 · 文件',
-      title: names.length ? `已登录 · ${namesTxt}` : '已登录 · cookies.txt',
-      detail: 'cookies.txt 文件',
+      active: true, configured: true, source: embedded ? '应用内登录' : 'cookies.txt',
+      short: `已登录 · ${names.length} 平台`, title: `已登录 · ${namesTxt}`,
+      detail: embedded ? '应用内登录 · 本机保存' : 'cookies.txt 文件',
     };
   }
   return {
-    active: false, source: '', short: '未登录', title: '未登录',
+    active: false, configured: false, source: '', short: '未登录', title: '未登录',
     detail: '公开内容可直接下载',
   };
 }
@@ -307,7 +316,7 @@ function renderLoginStatus() {
     row.innerHTML = `<span class="st-dot ${ls.active ? 'green' : 'gray'}"></span><div class="login-txt"><div class="login-ttl">${esc(ls.title)}</div><div class="login-sub">${esc(ls.detail)}</div></div>`;
   }
   const tag = $('#loginTag'); if (tag) tag.classList.toggle('hidden', !ls.active);
-  const lo = $('#btnLogout'); if (lo) lo.classList.toggle('hidden', !ls.active);
+  const lo = $('#btnLogout'); if (lo) lo.classList.toggle('hidden', !(ls.active || ls.configured));
   const btn = $('#btnOpenLogin'); if (btn) btn.textContent = ls.active ? '刷新 / 更换账号' : '登录平台账号';
   renderSideStatus();
 }
@@ -348,11 +357,24 @@ function findPlatform(extractor) {
 
 function showParseError(res) {
   const box = $('#parseError');
-  box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>` +
-    (res.login ? '<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>' : '') + '</div>';
+  const action = res.error_action || '';
+  const login = !!res.login || action === 'login';
+  const detail = String(res.detail || '').trim();
+  const btns = [];
+  if (login) btns.push('<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>');
+  if (action === 'proxy' || action === 'settings') btns.push(`<button type="button" class="btn ghost" data-err-action="settings">${action === 'proxy' ? '去设置代理' : '去设置'}</button>`);
+  if (action === 'retry') btns.push('<button type="button" class="btn ghost" data-err-action="retry">重试</button>');
+  box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>${btns.join('')}</div>` +
+    (detail ? `<details class="alert-detail"><summary>查看技术详情</summary><pre>${esc(detail)}</pre></details>` : '');
   box.classList.remove('hidden');
-  const b = $('#btnErrLogin');
-  if (b) b.onclick = () => openLoginWizard();
+  const b = $('#btnErrLogin'); if (b) b.onclick = () => openLoginWizard();
+  const st = box.querySelector('[data-err-action="settings"]');
+  if (st) st.onclick = () => {
+    switchPage('settings');
+    if (action === 'proxy') setTimeout(() => { const el = $('#setProxy'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, 120);
+  };
+  const rt = box.querySelector('[data-err-action="retry"]');
+  if (rt) rt.onclick = () => doParse();
 }
 function setParseBtnLoading(on) {
   const btn = $('#btnParse');
@@ -417,7 +439,9 @@ function videoResultHtml(res) {
   if (res.view_count) meta.push(`<span>播放 ${Number(res.view_count).toLocaleString('zh-CN')}</span>`);
   if (res.upload_date) meta.push(`<span>${esc(res.upload_date)}</span>`);
   meta.push(`<span>来源 ${esc(plat.name)}</span>`);
-  const mode = state.parseOpts.mode;
+  const hasSubs = res.has_subtitles !== false;
+  let mode = state.parseOpts.mode;
+  if (mode === 'subs' && !hasSubs) { mode = 'video'; state.parseOpts.mode = 'video'; }
   const afmt = (state.settings.audio_format || 'mp3').toUpperCase();
   return `
   <div class="card result-card" id="videoCard">
@@ -440,7 +464,7 @@ function videoResultHtml(res) {
           <div class="seg" id="modeSeg">
             <button type="button" data-mode="video" class="${mode === 'video' ? 'active' : ''}">视频</button>
             <button type="button" data-mode="audio" class="${mode === 'audio' ? 'active' : ''}">仅音频</button>
-            <button type="button" data-mode="subs" class="${mode === 'subs' ? 'active' : ''}">仅字幕</button>
+            <button type="button" data-mode="subs" class="${mode === 'subs' ? 'active' : ''}" ${hasSubs ? '' : 'disabled title="该视频没有可用字幕"'}>仅字幕</button>
             <button type="button" data-mode="thumb" class="${mode === 'thumb' ? 'active' : ''}">仅封面</button>
           </div>
         </div>
@@ -451,10 +475,13 @@ function videoResultHtml(res) {
         <div class="opt-group ${mode === 'audio' || mode === 'video' ? '' : 'hidden'}" id="sectionGroup">
           <span class="opt-label">片段</span>
           <input class="input" id="sectionInput" placeholder="00:30-02:10" value="${esc(state.parseOpts.sections || '')}" spellcheck="false" style="width:140px">
+          <span class="field-err hidden" id="sectionErr"></span>
         </div>
         <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="subsGroup">
           <span class="opt-label">字幕</span>
-          <label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕</span></label>
+          ${hasSubs
+            ? `<label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕</span></label>`
+            : '<label class="check opt-disabled" style="height:36px" title="该视频没有可用字幕"><input type="checkbox" disabled><span>无可用字幕</span></label>'}
         </div>
         <div class="opt-group ${mode === 'audio' ? '' : 'hidden'}" id="audioHintGroup">
           <span class="opt-label">音频格式</span>
@@ -468,28 +495,67 @@ function videoResultHtml(res) {
   </div>`;
 }
 
+function parseSections(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { ok: true, value: '' };
+  const m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*-\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return { ok: false, msg: '片段格式示例：00:30-02:10' };
+  const validPart = (a, b, c) => Number(b) < 60 && (c === undefined || Number(c) < 60);
+  if (!validPart(m[1], m[2], m[3]) || !validPart(m[4], m[5], m[6])) return { ok: false, msg: '时间无效：分和秒需小于 60' };
+  const toSec = (a, b, c) => (c !== undefined ? Number(a) * 3600 + Number(b) * 60 + Number(c) : Number(a) * 60 + Number(b));
+  const a = toSec(m[1], m[2], m[3]);
+  const b = toSec(m[4], m[5], m[6]);
+  if (a >= b) return { ok: false, msg: '结束时间必须晚于开始时间' };
+  return { ok: true, value: s.replace(/\s+/g, '') };
+}
+
+function applyModeUI() {
+  const res = state.result;
+  if (!res) return;
+  const mode = state.parseOpts.mode;
+  $$('#modeSeg button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+  const qg = $('#qualityGroup'); if (qg) qg.classList.toggle('hidden', mode !== 'video' || (res.kind === 'video' && res.is_live));
+  const sg = $('#sectionGroup'); if (sg) sg.classList.toggle('hidden', !(mode === 'audio' || mode === 'video'));
+  const subg = $('#subsGroup'); if (subg) subg.classList.toggle('hidden', mode !== 'video');
+  const ah = $('#audioHintGroup'); if (ah) ah.classList.toggle('hidden', mode !== 'audio');
+  if (res.kind === 'video') {
+    const dl = $('#btnDownload');
+    if (dl) dl.textContent = res.is_live && mode === 'video' ? '录制直播' : mode === 'subs' ? '下载字幕' : mode === 'thumb' ? '下载封面' : mode === 'audio' ? '下载音频' : '下载';
+  }
+}
+
 function bindVideoEvents() {
   const res = state.result;
   const seg = $('#modeSeg');
   if (seg) seg.addEventListener('click', (e) => {
     const b = e.target.closest('button');
-    if (!b) return;
+    if (!b || b.disabled) return;
     state.parseOpts.mode = b.dataset.mode;
-    renderResult();
+    applyModeUI();
   });
   const qs = $('#qualitySel');
   if (qs) qs.onchange = () => { state.parseOpts.qualityIdx = Number(qs.value) || 0; };
   const sc = $('#subsChk');
   if (sc) sc.onchange = () => { state.parseOpts.subs = sc.checked; };
   const si = $('#sectionInput');
-  if (si) si.oninput = () => { state.parseOpts.sections = si.value.trim(); };
+  if (si) {
+    const validate = () => {
+      const raw = si.value.trim();
+      state.parseOpts.sections = raw;
+      const r = parseSections(raw);
+      si.classList.toggle('invalid', !r.ok);
+      const err = $('#sectionErr');
+      if (err) { err.textContent = r.ok ? '' : r.msg; err.classList.toggle('hidden', r.ok); }
+      return r;
+    };
+    si.oninput = validate;
+    validate();
+  }
   const go = $('#btnGotoLogin');
   if (go) go.onclick = () => openLoginWizard();
   const dl = $('#btnDownload');
   if (dl) dl.onclick = () => queueDownload();
-  if (res.kind === 'video' && res.is_live) {
-    const qg = $('#qualityGroup'); if (qg) qg.classList.add('hidden');
-  }
+  applyModeUI();
 }
 
 function playlistResultHtml(res) {
@@ -557,9 +623,9 @@ function bindPlaylistEvents() {
   const seg = $('#modeSeg');
   if (seg) seg.addEventListener('click', (e) => {
     const b = e.target.closest('button');
-    if (!b) return;
+    if (!b || b.disabled) return;
     state.parseOpts.mode = b.dataset.mode;
-    renderResult();
+    applyModeUI();
   });
   const qs = $('#qualitySel');
   if (qs) qs.onchange = () => { state.parseOpts.qualityIdx = Number(qs.value) || 0; };
@@ -624,20 +690,23 @@ async function queueDownload() {
   if (res.kind === 'video' && (mode === 'video' || mode === 'audio')) {
     const rawSec = String(state.parseOpts.sections || '').trim();
     if (rawSec) {
-      if (!/^\d{1,2}(:\d{2}){1,2}\s*-\s*\d{1,2}(:\d{2}){1,2}$/.test(rawSec)) {
-        toast('片段格式示例：00:30-02:10', 'warn');
-        return;
-      }
-      sections = rawSec.replace(/\s+/g, '');
+      const sec = parseSections(rawSec);
+      if (!sec.ok) { toast(sec.msg, 'warn'); return; }
+      sections = sec.value;
     }
   }
+  if (res.kind === 'video' && mode === 'subs' && res.has_subtitles === false) {
+    toast('该视频没有可用字幕', 'warn');
+    return;
+  }
+  const hasSubs = res.has_subtitles !== false;
   const secTxt = sections ? ` · 片段 ${sections}` : '';
   const qualityLabel = mode === 'audio' ? audioLabel + secTxt : mode === 'subs' ? '仅字幕' : mode === 'thumb' ? '仅封面' : q.label + secTxt;
   const items = [];
   if (res.kind === 'video') {
     items.push({
       url: res.url, title: res.title, uploader: res.uploader, thumbnail: res.thumbnail,
-      mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs, sections, extractor: res.extractor,
+      mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs && hasSubs, sections, extractor: res.extractor,
     });
   } else {
     const sel = Array.from(state.selected).sort((a, b) => a - b);
@@ -711,12 +780,35 @@ async function pollOnce() {
   } catch (e) { /* transient */ }
 }
 
+function updateBulkButtons(jobs) {
+  const has = (fn) => (jobs || []).some(fn);
+  const map = {
+    pause_all: has((j) => ['running', 'queued'].includes(j.status)),
+    resume_all: has((j) => j.status === 'paused'),
+    retry_failed: has((j) => j.status === 'error'),
+    clear_failed: has((j) => ['error', 'canceled'].includes(j.status)),
+    clear_finished: has((j) => j.status === 'done'),
+  };
+  $$('.jobs-bulk [data-bulk]').forEach((b) => { b.disabled = !map[b.dataset.bulk]; });
+}
+
 function renderJobs() {
   const box = $('#jobList');
   if (!box) return;
   const jobs = state.jobs || [];
-  $('#jobCount').textContent = String(jobs.length);
+  const filter = state.jobFilter || 'all';
+  const matchFilter = (x) => filter === 'all' ? true
+    : filter === 'active' ? ['running', 'queued', 'paused'].includes(x.status)
+    : filter === 'done' ? x.status === 'done'
+    : x.status === 'error';
+  const shown = jobs.filter(matchFilter);
+  const countEl = $('#jobCount');
+  if (countEl) {
+    countEl.textContent = String(filter === 'all' ? jobs.length : shown.length);
+    countEl.title = filter === 'all' ? `共 ${jobs.length} 个任务` : `当前筛选 ${shown.length} 个 · 共 ${jobs.length} 个`;
+  }
   const nav = $('#navJobs'); if (nav) nav.textContent = jobs.length ? String(jobs.length) : '';
+  updateBulkButtons(jobs);
   const summary = $('#jobSummary');
   if (summary) {
     const running = jobs.filter((j) => j.status === 'running');
@@ -725,12 +817,6 @@ function renderJobs() {
       summary.textContent = `${running.length} 个下载中${totalSpeed ? ' · ' + humanBytes(totalSpeed) + '/s' : ''}`;
     } else summary.textContent = '';
   }
-  const filter = state.jobFilter || 'all';
-  const matchFilter = (x) => filter === 'all' ? true
-    : filter === 'active' ? ['running', 'queued', 'paused'].includes(x.status)
-    : filter === 'done' ? x.status === 'done'
-    : ['error', 'canceled'].includes(x.status);
-  const shown = jobs.filter(matchFilter);
   if (!jobs.length) {
     box.innerHTML = `<div class="empty-state">
       <div class="empty-ic">${ICON.inbox}</div>
@@ -759,6 +845,7 @@ function jobHtml(job) {
   else if (st === 'queued') pctText = '…';
   else if (st === 'paused') pctText = '暂停';
   else if (st === 'error') pctText = '失败';
+  else if (st === 'canceled') pctText = '已取消';
   let sub = [job.quality_label, job.uploader].filter(Boolean).join(' · ');
   if (st === 'running') sub = [sub, job.stage || '下载中…'].filter(Boolean).join(' · ');
   else if (st === 'queued') sub += ' · 排队中';
@@ -797,13 +884,16 @@ function jobHtml(job) {
   if (st === 'error') {
     if (job.error_action === 'login') actions.push(`<button type="button" class="btn ghost sm" data-job-action="login" data-id="${esc(job.id)}">去登录</button>`);
     else if (job.error_action === 'settings') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-id="${esc(job.id)}">去设置</button>`);
+    else if (job.error_action === 'proxy') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="proxy" data-id="${esc(job.id)}">去设置代理</button>`);
     actions.push(`<button type="button" class="btn primary sm" data-job-action="resume" data-id="${esc(job.id)}">重试</button>`);
   }
   if (st === 'done' || st === 'error' || st === 'canceled') {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="dismiss" data-id="${esc(job.id)}">移除</button>`);
   }
-  const detail = '';
-  const barPct = st === 'done' ? 100 : st === 'queued' ? 0 : st === 'error' ? Math.max(pct, 4) : pct;
+  const detail = (st === 'error' && job.detail)
+    ? `<details class="job-detail"><summary>查看技术详情</summary><pre>${esc(job.detail)}</pre></details>`
+    : '';
+  const barPct = st === 'done' ? 100 : (st === 'running' || st === 'paused') ? pct : 0;
   return `
   <div class="job-card ${esc(st)}">
     <div class="job-thumb">${job.thumbnail ? `<img src="${esc(job.thumbnail)}" alt="" onerror="this.remove()">` : ICON.play}</div>
@@ -843,11 +933,8 @@ function bindDownload() {
   $('#btnOpenOut').onclick = () => api('open_output_dir');
   $('#btnTheme').onclick = async () => {
     const next = state.settings.theme === 'dark' ? 'light' : 'dark';
-    state.settings.theme = next;
-    applyTheme();
     await setSetting('theme', next, { silent: true });
   };
-  const bcd = $('#btnClearDone'); if (bcd) bcd.onclick = async () => { await api('clear_finished'); pollOnce(); };
   $('#jobList').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-job-action]');
     if (!btn) return;
@@ -856,11 +943,13 @@ function bindDownload() {
     if (action === 'cancel') { await api('cancel_job', id); }
     else if (action === 'pause') { await api('pause_job', id); }
     else if (action === 'resume') { await api('resume_job', id); }
-    else if (action === 'retry') { const r = await api('retry_job', id); if (r && r.ok) toast('已重新加入下载队列', 'ok'); }
     else if (action === 'dismiss') { await api('dismiss_job', id); }
     else if (action === 'reveal') { await api('reveal_file', btn.dataset.path || ''); }
     else if (action === 'login') { openLoginWizard(); }
-    else if (action === 'settings') { switchPage('settings'); }
+    else if (action === 'settings') {
+      switchPage('settings');
+      if (btn.dataset.focus === 'proxy') setTimeout(() => { const el = $('#setProxy'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, 120);
+    }
     pollOnce();
   });
 }
@@ -869,16 +958,21 @@ function bindDownload() {
    settings
    ============================================================ */
 async function setSetting(key, value, opts = {}) {
+  const prev = state.settings[key];
   state.settings[key] = value;
+  let ok = false;
   try {
     const res = await api('save_settings', { [key]: value });
-    if (res && res.ok) state.settings = res.settings;
+    if (res && res.ok) { state.settings = res.settings; ok = true; }
+    else { state.settings[key] = prev; toast('保存设置失败，已恢复原值', 'err'); }
   } catch (e) {
-    toast('保存设置失败：' + e, 'err');
+    state.settings[key] = prev;
+    toast('保存设置失败，已恢复原值：' + e, 'err');
   }
   applyTheme();
   applySettingsToUI();
-  if (!opts.silent) toastThrottled('设置已保存', 'ok');
+  if (ok && !opts.silent) toastThrottled('设置已保存', 'ok');
+  return ok;
 }
 
 function applySettingsToUI() {
@@ -891,6 +985,7 @@ function applySettingsToUI() {
   setVal('#setAudioFormat', s.audio_format || 'mp3');
   setVal('#setTheme', s.theme === 'dark' ? 'dark' : 'light');
   setVal('#setProxy', s.proxy || '');
+  const pr = $('#setProxy'); if (pr) pr.classList.remove('invalid');
   setVal('#setRateLimit', s.rate_limit || '');
   setVal('#setSubLangs', s.sub_langs || 'zh.*,en.*');
   setVal('#setFilename', s.filename_template || '');
@@ -910,16 +1005,22 @@ function bindSettings() {
   $('#btnOpenDir2').onclick = () => api('open_output_dir');
   $('#btnOpenLogin').onclick = () => openLoginWizard();
   $('#btnLogout').onclick = async () => {
+    const ok = await appConfirm({
+      title: '清除全部登录数据？',
+      message: '将删除本机保存的所有平台登录账号档案与 Cookie（含多账号存档），且不可恢复。之后需要重新登录。',
+      okText: '清除全部登录数据', danger: true,
+    });
+    if (!ok) return;
     try {
       const r = await api('logout');
       if (r && r.ok) {
         state.settings = r.settings;
         await refreshLoginOverview();
         applySettingsToUI();
-        toast('已退出登录', 'ok');
+        toast('已清除登录数据', 'ok');
       }
     } catch (e) {
-      toast('退出登录失败：' + e, 'err');
+      toast('清除登录数据失败：' + e, 'err');
     }
   };
   $('#setMaxConcurrent').onchange = (e) => setSetting('max_concurrent', Number(e.target.value) || 2);
@@ -927,13 +1028,20 @@ function bindSettings() {
   $('#setAudioFormat').onchange = (e) => setSetting('audio_format', e.target.value);
   $('#setTheme').onchange = (e) => {
     const v = e.target.value === 'dark' ? 'dark' : 'light';
-    state.settings.theme = v;
-    applyTheme();
     setSetting('theme', v, { silent: true });
   };
   $('#setSubtitles').onchange = (e) => setSetting('subtitles', e.target.checked);
   $('#setEmbedThumb').onchange = (e) => setSetting('embed_thumbnail', e.target.checked);
-  $('#setProxy').onchange = (e) => setSetting('proxy', e.target.value.trim());
+  $('#setProxy').onchange = (e) => {
+    const v = e.target.value.trim();
+    if (v && !/^(https?|socks5h?):\/\/[^\s]+$/i.test(v)) {
+      e.target.classList.add('invalid');
+      toast('代理格式示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080', 'warn');
+      return;
+    }
+    e.target.classList.remove('invalid');
+    setSetting('proxy', v);
+  };
   $('#setAutostart').onchange = async (e) => {
     const want = e.target.checked;
     let r;
@@ -1092,7 +1200,7 @@ function renderWizard() {
   if (step === 'guide') {
     const name = p ? p.name : '平台';
     body.innerHTML = `
-      <div class="wz-title">在浏览器中登录 ${esc(name)}</div>
+      <div class="wz-title">在浏览器中登录 ${esc(p ? p.name : '所选平台')}</div>
       <p class="wz-desc">在浏览器中登录后回到这里</p>
       <div class="wz-steps">
         <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的页面完成登录</div></div></div>
@@ -1185,7 +1293,7 @@ async function wizardReadCookies() {
   renderWizard();
   let res;
   try {
-    res = await api('auto_login');
+    res = await api('auto_login', WIZ.platform ? WIZ.platform.name : '');
   } catch (e) {
     res = { ok: false, code: 'exception', message: '读取登录态出错：' + e };
   }
@@ -1358,29 +1466,44 @@ function bindWizard() {
     }
     const bl = e.target.closest('#wzBrowserLink');
     if (bl) {
+      if (!WIZ.platform) { toast('请先选择要登录的平台', 'warn'); return; }
       stopEmbeddedPolling();
       try { await api('embedded_login_cancel'); } catch (err) { /* ignore */ }
       WIZ.notice = '';
       WIZ.step = 'guide';
       renderWizard();
-      if (WIZ.platform && WIZ.platform.login_url) {
+      if (WIZ.platform.login_url) {
         try { await api('open_url', WIZ.platform.login_url); } catch (err) { /* ignore */ }
       }
     }
   });
 }
+function anyModalOpen() {
+  const cm = $('#closeModal');
+  return !!(WIZ.open || welcomeOpen || clipPromptOpen || state.updModalOpen || confirmOpen || (cm && !cm.classList.contains('hidden')));
+}
 function bindKeys() {
   document.addEventListener('keydown', (e) => {
     const tag = ((document.activeElement && document.activeElement.tagName) || '').toLowerCase();
     const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
-    const anyModal = WIZ.open || welcomeOpen || clipPromptOpen || state.updModalOpen;
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); api('open_output_dir'); return; }
+    const anyModal = anyModalOpen();
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
+      if (anyModal) return;
+      e.preventDefault(); api('open_output_dir'); return;
+    }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !typing && !anyModal) {
       const k = e.key.toLowerCase();
       if (k === '1') { e.preventDefault(); switchPage('download'); return; }
       if (k === '2') { e.preventDefault(); switchPage('platforms'); return; }
       if (k === '3') { e.preventDefault(); switchPage('settings'); return; }
-      if (k === 'b') { e.preventDefault(); setUrlMode(state.urlMode === 'batch' ? 'single' : 'batch'); return; }
+      if (k === 'b') {
+        e.preventDefault();
+        const next = state.urlMode === 'batch' ? 'single' : 'batch';
+        switchPage('download');
+        setUrlMode(next);
+        if (next === 'batch') toast('已切换到批量模式', 'ok');
+        return;
+      }
       if (k === 'v') {
         e.preventDefault();
         api('clipboard_read').then((r) => {
@@ -1404,22 +1527,24 @@ function bindKeys() {
     }
     if (e.key === '?' && !typing && !anyModal) { e.preventDefault(); openWelcome(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (anyModal) return;
       e.preventDefault();
-      const s = $('#sideSearch');
+      if (state.activePage !== 'platforms') switchPage('platforms');
+      const s = $('#platSearch');
       if (s) { s.focus(); s.select(); }
       return;
     }
     if (e.key === 'Escape') {
-      if (welcomeOpen) return; // onboarding guide requires X or finishing steps
+      if (confirmOpen) { resolveConfirm(false); return; }
       const cm = $('#closeModal');
       if (cm && !cm.classList.contains('hidden')) { cm.classList.add('hidden'); cm.setAttribute('aria-hidden', 'true'); return; }
-      if (welcomeOpen) { closeWelcome(true); return; }
-      if (state.updModalOpen) { closeUpdateModal(true); return; }
-      if (clipPromptOpen) { closeClipPrompt(true); return; }
+      if (welcomeOpen) return; // guide: close via X or finish the steps
+      if (state.updModalOpen) { closeUpdateModal(false); return; }
+      if (clipPromptOpen) { closeClipPrompt('session'); return; }
       if (WIZ.open) { if (WIZ.step !== 'reading') closeLoginWizard(); return; }
       const ae = document.activeElement;
-      if (ae && ae.id === 'sideSearch') {
-        if (ae.value) { ae.value = ''; setFilter('', 'side'); }
+      if (ae && ae.id === 'platSearch') {
+        if (ae.value) { ae.value = ''; setFilter('', 'plat'); }
         ae.blur();
       }
     }
@@ -1431,8 +1556,7 @@ function bindKeys() {
    ============================================================ */
 function setFilter(q, source) {
   state.platformFilter = q;
-  const ss = $('#sideSearch'), ps = $('#platSearch');
-  if (ss && source !== 'side') ss.value = q;
+  const ps = $('#platSearch');
   if (ps && source !== 'plat') ps.value = q;
   renderPlatforms();
 }
@@ -1449,8 +1573,8 @@ function platCardHtml(it) {
     <div class="plat-logo">${logoImg(it)}</div>
     <div class="plat-body">
       <div class="plat-top"><span class="plat-name">${esc(it.name)}</span>${tag}</div>
-      <div class="plat-domain">${esc(it.domain)}</div>
-      <div class="plat-note">${esc(it.note || '公开内容可直接解析下载')}</div>
+      <div class="plat-domain" title="${esc(it.domain)}">${esc(it.domain)}</div>
+      <div class="plat-note" title="${esc(it.note || '公开内容可直接解析下载')}">${esc(it.note || '公开内容可直接解析下载')}</div>
       <div class="plat-foot"><span class="plat-links">${actions.join('')}</span></div>
     </div>
   </div>`;
@@ -1461,8 +1585,8 @@ function renderPlatforms() {
   const ex = state.boot.extractors;
   const all = groups.flatMap((g) => g.items);
   $('#platStats').innerHTML = `
-    <div class="stat clickable" data-goto="groups" title="查看平台"><div class="num" data-num="${all.length}">${all.length}</div><div class="lbl">精选平台</div></div>
-    <div class="stat"><div class="num" data-num="${Number(ex.working)}">${Number(ex.working).toLocaleString()}</div><div class="lbl">支持站点</div></div>`;
+    <div class="stat"><div class="num">${all.length}</div><div class="lbl">精选平台</div></div>
+    <div class="stat"><div class="num">${Number(ex.working).toLocaleString()}</div><div class="lbl">支持站点</div></div>`;
   const q = state.platformFilter.trim().toLowerCase();
   const match = (it) => !q || [it.name, it.domain, it.note, it.short, ...(it.match || [])].join(' ').toLowerCase().includes(q);
   const html = [];
@@ -1479,45 +1603,12 @@ function renderPlatforms() {
   $$('#platformGroups [data-login-plat]').forEach((b) => {
     b.onclick = () => openLoginWizard(b.dataset.loginPlat);
   });
-  $$('#platStats .stat.clickable').forEach((el) => {
-    el.onclick = () => {
-      const target = document.querySelector('#platformGroups');
-      if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    };
-  });
-}
-
-function renderExtractors() {
-  if (!document.querySelector('#extGrid')) return;
-  const ex = state.boot.extractors;
-  const items = ex.items || [];
-  $('#extTitle').textContent = `全部提取器（${Number(ex.working).toLocaleString()} 个可用 / 共 ${Number(ex.total).toLocaleString()} 个）`;
-  const q = state.extFilter.trim().toLowerCase();
-  const list = items
-    .filter((it) => it.name.toLowerCase().includes(q) && (state.extShowBroken || !it.broken))
-    .slice()
-    .sort((a, b) => Number(a.broken) - Number(b.broken));
-  const shown = list.slice(0, state.extLimit);
-  $('#extGrid').innerHTML = shown.map((it) =>
-    `<span class="ext-chip ${it.broken ? 'broken' : ''}" title="${it.broken ? '上游标注：已失效（CURRENTLY BROKEN）' : '可用'}">${esc(it.name)}</span>`).join('')
-    || '<span style="font-size:12.5px;color:var(--faint)">没有匹配的提取器</span>';
-  $('#extCountNote').textContent = `显示 ${shown.length} / ${list.length} 个` +
-    (q ? `（搜索「${state.extFilter.trim()}」）` : '') +
-    (!state.extShowBroken ? `，已失效的 ${ex.broken} 个已隐藏` : '');
-  $('#btnExtMore').classList.toggle('hidden', shown.length >= list.length);
 }
 
 function bindPlatforms() {
   let pTimer = null;
-  $('#sideSearch').addEventListener('input', (e) => {
-    const q = e.target.value;
-    clearTimeout(pTimer);
-    pTimer = setTimeout(() => {
-      if (q.trim() && state.activePage !== 'platforms') switchPage('platforms');
-      setFilter(q, 'side');
-    }, 90);
-  });
-  $('#platSearch').addEventListener('input', (e) => {
+  const ps = $('#platSearch');
+  if (ps) ps.addEventListener('input', (e) => {
     const q = e.target.value;
     clearTimeout(pTimer);
     pTimer = setTimeout(() => setFilter(q, 'plat'), 90);
@@ -1563,7 +1654,8 @@ function bindUrlModes() {
       setUrlMode('batch');
       const ta = $('#urlBatch');
       if (ta) { ta.value = txt.trim(); ta.focus(); }
-      toast('检测到多条内容，已切换到批量模式，点「批量解析」即可', 'ok');
+      toast('检测到多条内容，已切换到批量模式并开始解析', 'ok');
+      runBatchFromText(txt.trim());
     }
   });
   const card = document.querySelector('.url-card');
@@ -1625,8 +1717,9 @@ async function runBatchFromText(text) {
   state.batchOpts = { quality: 'auto' };
   state.batch = {
     items: r.urls.map((u) => ({ url: u, status: 'pending', data: null, error: '', checked: false })),
-    busy: true, total: r.urls.length,
+    busy: true, total: r.urls.length, truncated: !!r.truncated, grandTotal: Number(r.total) || r.urls.length,
   };
+  if (r.truncated) toast(`共识别到 ${r.total} 条链接，仅解析前 ${r.urls.length} 条`, 'warn');
   renderBatch();
   const batchRef = state.batch;
   let idx = 0;
@@ -1643,7 +1736,8 @@ async function runBatchFromText(text) {
       if (res && res.ok && res.kind === 'video') {
         it.status = 'ok'; it.data = res; it.checked = true;
       } else if (res && res.ok && res.kind === 'playlist') {
-        it.status = 'error'; it.error = '这是合集/播放列表链接，请切回「单条」模式解析后再勾选下载';
+        it.status = 'error'; it.kind = 'playlist';
+        it.error = '这是合集/播放列表链接，请用「单条打开」后勾选下载';
         it.checked = false;
       } else {
         it.status = 'error'; it.error = (res && res.error) || '解析失败';
@@ -1667,6 +1761,8 @@ function renderBatch() {
   if (!box) return;
   const b = state.batch;
   if (!b) { box.innerHTML = ''; return; }
+  const prevList = $('#batchList');
+  const prevScroll = prevList ? prevList.scrollTop : 0;
   const items = b.items;
   const okCount = items.filter((i) => i.status === 'ok').length;
   const errCount = items.filter((i) => i.status === 'error').length;
@@ -1678,6 +1774,7 @@ function renderBatch() {
     let sub = '排队等待解析…';
     let title = it.url;
     let thumb = ICON.play;
+    let extra = '';
     if (it.status === 'parsing') {
       statusIcon = '<span class="pl-status"><span class="spinner"></span></span>';
       sub = '正在解析…';
@@ -1691,6 +1788,7 @@ function renderBatch() {
     } else if (it.status === 'error') {
       statusIcon = '<span class="pl-status err">' + ICON.x + '</span>';
       sub = it.error || '解析失败';
+      if (it.kind === 'playlist') extra = `<button type="button" class="link-btn" data-batch-open="${i}">单条打开</button>`;
     }
     const selectable = it.status === 'ok';
     return `<label class="pl-row ${selectable ? '' : 'disabled'}">
@@ -1700,7 +1798,7 @@ function renderBatch() {
       <div class="pl-thumb">${thumb}</div>
       <div class="pl-txt">
         <div class="pl-title" title="${esc(title)}">${esc(title)}</div>
-        <div class="pl-sub ${it.status === 'error' ? 'pl-err' : ''}">${esc(sub)}</div>
+        <div class="pl-sub ${it.status === 'error' ? 'pl-err' : ''}">${esc(sub)} ${extra}</div>
       </div>
     </label>`;
   }).join('');
@@ -1712,12 +1810,13 @@ function renderBatch() {
         <span class="badge">共 ${items.length} 条</span>
         <span class="badge" style="color:var(--ok);border-color:color-mix(in srgb, var(--ok) 30%, transparent)">成功 ${okCount}</span>
         ${errCount ? `<span class="badge" style="color:var(--err);border-color:color-mix(in srgb, var(--err) 30%, transparent)">失败 ${errCount}</span>` : ''}
+        ${b.truncated ? `<span class="badge" title="单次最多解析 30 条链接">已截断：共 ${b.grandTotal} 条，仅解析前 ${items.length} 条</span>` : ''}
         ${b.busy ? `<span class="badge">解析中 ${done}/${items.length}</span>` : ''}
       </div>
       <div class="batch-head-info">
-        <button type="button" class="btn ghost sm" id="btnBatchSelAll">全选</button>
-        <button type="button" class="btn ghost sm" id="btnBatchSelNone">取消全选</button>
-        <button type="button" class="btn ghost sm" id="btnBatchClose">清空</button>
+        <button type="button" class="btn ghost sm" id="btnBatchSelAll" ${b.busy ? 'disabled' : ''}>全选</button>
+        <button type="button" class="btn ghost sm" id="btnBatchSelNone" ${b.busy ? 'disabled' : ''}>取消全选</button>
+        <button type="button" class="btn ghost sm" id="btnBatchClose" ${b.busy ? 'disabled' : ''}>清空</button>
       </div>
     </div>
     <div class="opt-row" style="margin-top:12px">
@@ -1732,25 +1831,45 @@ function renderBatch() {
     <div class="pl-list" id="batchList" style="max-height:360px">${rows}</div>
   </div>`;
   const list = $('#batchList');
-  if (list) list.addEventListener('change', (e) => {
-    const cb = e.target.closest('input[type=checkbox][data-bidx]');
-    if (!cb || !state.batch) return;
-    const it = state.batch.items[Number(cb.dataset.bidx)];
-    if (it && it.status === 'ok') it.checked = cb.checked;
-    const sel = state.batch.items.filter((i) => i.status === 'ok' && i.checked).length;
-    const btn = $('#btnBatchDownload');
-    if (btn) { btn.textContent = `下载所选 (${sel})`; btn.disabled = !(sel && !state.batch.busy); }
-  });
+  if (list) {
+    list.scrollTop = prevScroll;
+    list.addEventListener('change', (e) => {
+      const cb = e.target.closest('input[type=checkbox][data-bidx]');
+      if (!cb || !state.batch) return;
+      const it = state.batch.items[Number(cb.dataset.bidx)];
+      if (it && it.status === 'ok') it.checked = cb.checked;
+      const sel = state.batch.items.filter((i) => i.status === 'ok' && i.checked).length;
+      const btn = $('#btnBatchDownload');
+      if (btn) { btn.textContent = `下载所选 (${sel})`; btn.disabled = !(sel && !state.batch.busy); }
+    });
+  }
   const q = $('#batchQuality');
   if (q) q.onchange = () => { state.batchOpts.quality = q.value || 'auto'; };
   const selAll = $('#btnBatchSelAll');
-  if (selAll) selAll.onclick = () => { if (!state.batch) return; state.batch.items.forEach((i) => { if (i.status === 'ok') i.checked = true; }); renderBatch(); };
+  if (selAll) selAll.onclick = () => { if (!state.batch || state.batch.busy) return; state.batch.items.forEach((i) => { if (i.status === 'ok') i.checked = true; }); renderBatch(); };
   const selNone = $('#btnBatchSelNone');
-  if (selNone) selNone.onclick = () => { if (!state.batch) return; state.batch.items.forEach((i) => { if (i.status === 'ok') i.checked = false; }); renderBatch(); };
+  if (selNone) selNone.onclick = () => { if (!state.batch || state.batch.busy) return; state.batch.items.forEach((i) => { if (i.status === 'ok') i.checked = false; }); renderBatch(); };
   const closeB = $('#btnBatchClose');
-  if (closeB) closeB.onclick = () => { state.batch = null; renderBatch(); };
+  if (closeB) closeB.onclick = async () => {
+    if (!state.batch || state.batch.busy) return;
+    const ok = await appConfirm({ title: '清空批量列表？', message: '将清空当前批量解析结果，不会影响已开始的下载任务。', okText: '清空', danger: true });
+    if (!ok) return;
+    state.batch = null;
+    renderBatch();
+  };
   const dl = $('#btnBatchDownload');
   if (dl) dl.onclick = () => queueBatchDownload();
+  box.querySelectorAll('[data-batch-open]').forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.preventDefault(); ev.stopPropagation();
+      const it = state.batch && state.batch.items[Number(btn.dataset.batchOpen)];
+      if (!it) return;
+      switchPage('download');
+      setUrlMode('single');
+      const inp = $('#urlInput'); if (inp) inp.value = it.url;
+      doParse();
+    };
+  });
 }
 
 async function queueBatchDownload() {
@@ -1840,27 +1959,28 @@ function showClipPrompt(data) {
   $('#clipLink').textContent = shown;
   $('#clipLink').title = data.urls.join('\n');
   const srcTxt = plat.name ? `${plat.name} 链接` : '视频链接';
-  $('#clipSub').textContent = multi ? `${data.count} 个链接 · 批量解析？` : `${srcTxt} · 立即解析下载？`;
+  $('#clipSub').textContent = multi ? `${data.count} 个链接 · 批量解析？` : `${srcTxt} · 立即解析？`;
   const go = $('#btnClipGo');
-  if (go) go.textContent = multi ? `批量解析 (${data.count})` : '解析并下载';
+  if (go) go.textContent = multi ? `批量解析 (${data.count})` : '立即解析';
   const m = $('#clipModal');
   m.classList.remove('hidden');
   m.setAttribute('aria-hidden', 'false');
 }
 
-function closeClipPrompt(dismiss) {
-  if (dismiss && clipCurrent && clipCurrent.sig) {
-    try { api('clipboard_dismiss', clipCurrent.sig, clipCurrent.urls || []); } catch (e) { /* ignore */ }
+function closeClipPrompt(mode) {
+  const m = mode === true ? 'ignore' : (mode === 'ignore' || mode === 'handled' || mode === 'session' ? mode : '');
+  if (m && clipCurrent && clipCurrent.sig) {
+    try { api('clipboard_dismiss', clipCurrent.sig, clipCurrent.urls || [], m); } catch (e) { /* ignore */ }
   }
   clipPromptOpen = false;
   clipCurrent = null;
-  const m = $('#clipModal');
-  if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
+  const el = $('#clipModal');
+  if (el) { el.classList.add('hidden'); el.setAttribute('aria-hidden', 'true'); }
 }
 
 function clipAccept() {
   const data = clipCurrent;
-  closeClipPrompt(true);
+  closeClipPrompt('handled');
   if (!data || !data.urls || !data.urls.length) return;
   switchPage('download');
   if (data.count > 1) {
@@ -1878,10 +1998,10 @@ function clipAccept() {
 
 function bindClipboard() {
   const go = $('#btnClipGo'); if (go) go.onclick = () => clipAccept();
-  const ig = $('#btnClipIgnore'); if (ig) ig.onclick = () => closeClipPrompt(true);
-  const cl = $('#btnClipClose'); if (cl) cl.onclick = () => closeClipPrompt(true);
+  const ig = $('#btnClipIgnore'); if (ig) ig.onclick = () => closeClipPrompt('ignore');
+  const cl = $('#btnClipClose'); if (cl) cl.onclick = () => closeClipPrompt('session');
   const m = $('#clipModal');
-  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'clipModal') closeClipPrompt(true); });
+  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'clipModal') closeClipPrompt('session'); });
 }
 
 /* ============================================================
@@ -1905,8 +2025,7 @@ function setUpdateProgressUI(percent, msg, visible) {
   if (mm && msg) mm.textContent = msg;
 }
 
-function renderUpdateModalBody() {
-  const info = state.updateInfo;
+function renderUpdateModalBody(info = state.updateInfo) {
   if (!info) return;
   const nv = $('#updNewVer'); if (nv) nv.textContent = 'v' + (info.latest || '');
   const ov = $('#updOldVer'); if (ov) ov.textContent = '当前 v' + appVersion();
@@ -1927,8 +2046,6 @@ function renderUpdateModalBody() {
 function renderUpdateSection() {
   const cur = appVersion();
   const tag = $('#appVerTag'); if (tag) tag.textContent = 'v' + cur;
-  const core = (state.boot && state.boot.ytdlp_version) || '';
-  const ctag = $('#coreVerTag'); if (ctag) ctag.textContent = core || '未安装';
   const info = state.updateInfo;
   const status = $('#appUpdateStatus');
   const btnCheck = $('#btnCheckUpdate');
@@ -1960,19 +2077,21 @@ function renderUpdateSection() {
 }
 
 function openUpdateModal(info) {
+  if (info) state.updateInfo = info;
   state.updModalOpen = true;
   const title = $('#updModalTitle');
-  if (title) title.textContent = `发现新版本 v${info.latest || ''}`;
-  renderUpdateModalBody();
+  if (title) title.textContent = `发现新版本 v${(info && info.latest) || ''}`;
+  renderUpdateModalBody(info || state.updateInfo);
   const m = $('#updateModal');
   m.classList.remove('hidden');
   m.setAttribute('aria-hidden', 'false');
 }
 
-function closeUpdateModal(skip) {
+function closeUpdateModal(permanent) {
   if (updatePhaseActive()) return;
-  if (skip && state.updateInfo && state.updateInfo.latest) {
+  if (permanent === true && state.updateInfo && state.updateInfo.latest) {
     setSetting('update_skipped_version', state.updateInfo.latest, { silent: true });
+    toast(`已跳过 v${state.updateInfo.latest}，不再自动提醒`, 'ok');
   }
   state.updModalOpen = false;
   const m = $('#updateModal');
@@ -2091,10 +2210,11 @@ function bindUpdateUI() {
     startAppUpdate();
   };
   const now = $('#btnUpdNow'); if (now) now.onclick = () => startAppUpdate();
-  const later = $('#btnUpdLater'); if (later) later.onclick = () => closeUpdateModal(true);
-  const cl = $('#btnUpdClose'); if (cl) cl.onclick = () => closeUpdateModal(true);
+  const later = $('#btnUpdLater'); if (later) later.onclick = () => closeUpdateModal(false);
+  const skip = $('#btnUpdSkip'); if (skip) skip.onclick = () => closeUpdateModal(true);
+  const cl = $('#btnUpdClose'); if (cl) cl.onclick = () => closeUpdateModal(false);
   const m = $('#updateModal');
-  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'updateModal') closeUpdateModal(true); });
+  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'updateModal') closeUpdateModal(false); });
   const au = $('#setAutoUpdate');
   if (au) au.onchange = () => setSetting('auto_check_update', au.checked, { silent: false });
 }
@@ -2115,10 +2235,51 @@ function bindJobTools() {
   const bar = document.querySelector('.jobs-toolbar');
   if (bar) bar.addEventListener('click', async (e) => {
     const b = e.target.closest('[data-bulk]');
-    if (!b) return;
-    await api('bulk_job_action', b.dataset.bulk);
+    if (!b || b.disabled) return;
+    let r = null;
+    try { r = await api('bulk_job_action', b.dataset.bulk); } catch (err) { r = null; }
+    const n = (r && r.count) || 0;
+    const label = { pause_all: '已暂停', resume_all: '已继续', retry_failed: '已重新排队', clear_failed: '已清除失败任务', clear_finished: '已清除完成任务' }[b.dataset.bulk] || '已处理';
+    if (n) toast(`${label} ${n} 个`, 'ok');
     pollOnce();
   });
+}
+
+/* ---------- in-app confirmation dialog ---------- */
+let confirmOpen = false;
+let confirmResolve = null;
+function appConfirm(opts = {}) {
+  const m = $('#confirmModal');
+  if (!m) return Promise.resolve(window.confirm(opts.message || opts.title || '确认？'));
+  return new Promise((resolve) => {
+    confirmOpen = true;
+    confirmResolve = resolve;
+    const t = $('#confirmTitle'); if (t) t.textContent = opts.title || '请确认';
+    const msg = $('#confirmMsg'); if (msg) msg.textContent = opts.message || '';
+    const ok = $('#btnConfirmOk');
+    if (ok) {
+      ok.textContent = opts.okText || '确定';
+      ok.classList.toggle('danger-solid', !!opts.danger);
+      ok.classList.toggle('primary', !opts.danger);
+    }
+    m.classList.remove('hidden');
+    m.setAttribute('aria-hidden', 'false');
+    setTimeout(() => { if (ok) ok.focus(); }, 30);
+  });
+}
+function resolveConfirm(val) {
+  const m = $('#confirmModal');
+  if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
+  confirmOpen = false;
+  const fn = confirmResolve;
+  confirmResolve = null;
+  if (fn) fn(!!val);
+}
+function bindConfirm() {
+  const ok = $('#btnConfirmOk'); if (ok) ok.onclick = () => resolveConfirm(true);
+  const ca = $('#btnConfirmCancel'); if (ca) ca.onclick = () => resolveConfirm(false);
+  const m = $('#confirmModal');
+  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'confirmModal') resolveConfirm(false); });
 }
 
 function bindCloseModal() {
@@ -2149,7 +2310,7 @@ async function renderLoginProfiles() {
   if (!plats.length) { box.innerHTML = ''; return; }
   box.innerHTML = plats.map((p) => {
     const active = p.profiles.find((x) => x.active) || p.profiles[0];
-    return `<div class="lp-row"><span class="lp-plat">${esc(p.platform)}</span><select class="input lp-sel" data-lp-plat="${esc(p.platform)}">${p.profiles.map((x) => `<option value="${esc(x.id)}" ${x.id === active.id ? 'selected' : ''}>${esc(x.label)}${x.saved_at ? ' · ' + esc(x.saved_at) : ''}</option>`).join('')}</select><button type="button" class="btn ghost sm" data-lp-del="${esc(p.platform)}" data-lp-id="${esc(active.id)}">删除</button></div>`;
+    return `<div class="lp-row"><span class="lp-plat">${esc(p.platform)}</span><select class="input lp-sel" data-lp-plat="${esc(p.platform)}">${p.profiles.map((x) => `<option value="${esc(x.id)}" ${x.id === active.id ? 'selected' : ''}>${esc(x.label)}${x.saved_at ? ' · ' + esc(x.saved_at) : ''}</option>`).join('')}</select><button type="button" class="btn ghost sm danger" data-lp-del="${esc(p.platform)}" data-lp-id="${esc(active.id)}">删除</button></div>`;
   }).join('');
   $$('#loginProfiles .lp-sel').forEach((sel) => {
     sel.onchange = async () => {
@@ -2167,6 +2328,15 @@ async function renderLoginProfiles() {
   });
   $$('#loginProfiles [data-lp-del]').forEach((b) => {
     b.onclick = async () => {
+      const row = b.closest('.lp-row');
+      const sel = row && row.querySelector('select');
+      const label = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : b.dataset.lpId;
+      const ok = await appConfirm({
+        title: `删除 ${b.dataset.lpDel} 账号？`,
+        message: `将删除该平台保存的账号档案「${label}」，删除后需要重新登录。`,
+        okText: '删除账号', danger: true,
+      });
+      if (!ok) return;
       let rr = null;
       try { rr = await api('delete_profile', b.dataset.lpDel, b.dataset.lpId); } catch (e) { rr = null; }
       if (rr && rr.ok) {
@@ -2187,18 +2357,47 @@ async function checkLoginHealth() {
   let r = null;
   try { r = await api('check_login_health'); } catch (e) { r = null; }
   if (!r || !r.ok) {
-    if (out) out.textContent = '检查失败';
+    if (out) { out.className = 'hint-inline err'; out.textContent = '检查失败'; }
+    toast('检查登录态失败', 'err');
     return;
   }
   const plats = r.platforms || {};
   const keys = Object.keys(plats);
-  const bad = keys.filter((k) => plats[k].checked && !plats[k].valid);
-  const okOnes = keys.filter((k) => plats[k].checked && plats[k].valid && plats[k].account);
-  if (out) {
-    out.className = 'hint-inline ' + (bad.length ? 'err' : 'ok');
-    out.textContent = bad.length ? ('已过期：' + bad.join('、')) : (keys.length ? ('有效' + (okOnes.length ? ' · ' + okOnes.map((k) => plats[k].account || k).join('、') : '')) : '未登录');
+  if (!keys.length) {
+    if (out) { out.className = 'hint-inline'; out.textContent = '未识别到已登录平台'; }
+    toast('未识别到已登录平台', 'warn');
+    return;
   }
-  toast(bad.length ? ('登录已过期：' + bad.join('、')) : '登录态正常', bad.length ? 'err' : 'ok');
+  const expired = keys.filter((k) => plats[k].checked && plats[k].valid === false);
+  const verified = keys.filter((k) => plats[k].checked && plats[k].valid === true);
+  const unchecked = keys.filter((k) => !plats[k].checked);
+  const accounts = verified.map((k) => plats[k].account || k);
+  let cls = 'hint-inline';
+  let txt = '';
+  let toastMsg = '';
+  let toastType = 'ok';
+  if (expired.length) {
+    cls += ' err';
+    txt = '已过期：' + expired.join('、');
+    if (unchecked.length) txt += ` · ${unchecked.join('、')} 暂不支持在线校验`;
+    toastMsg = '登录已过期：' + expired.join('、');
+    toastType = 'err';
+  } else if (verified.length) {
+    cls += ' ok';
+    txt = '已验证有效' + (accounts.length ? ' · ' + accounts.join('、') : '');
+    if (unchecked.length) {
+      txt += ` · ${unchecked.join('、')} 暂不支持在线校验`;
+      toastMsg = `已验证 ${verified.length} 个平台有效，${unchecked.length} 个平台暂不支持在线校验`;
+    } else {
+      toastMsg = '登录态正常';
+    }
+  } else {
+    txt = `${unchecked.join('、')} 暂不支持在线校验`;
+    toastMsg = '已保存登录态，但暂不支持在线校验有效性';
+    toastType = 'warn';
+  }
+  if (out) { out.className = cls; out.textContent = txt; }
+  toast(toastMsg, toastType);
 }
 
 function bindExtraSettings() {
@@ -2222,7 +2421,8 @@ function bindExtraSettings() {
     const out = $('#proxyResult');
     if (out) { out.className = 'hint-inline'; out.textContent = '测试中…'; }
     let r = null;
-    try { r = await api('test_proxy'); } catch (e) { r = null; }
+    const draft = (($('#setProxy') || {}).value || '').trim();
+    try { r = await api('test_proxy', draft); } catch (e) { r = null; }
     if (out) {
       out.className = 'hint-inline ' + (r && r.ok ? 'ok' : 'err');
       out.textContent = (r && r.message) || '测试失败';
@@ -2230,11 +2430,10 @@ function bindExtraSettings() {
   };
   const health = $('#btnCheckHealth');
   if (health) health.onclick = () => checkLoginHealth();
-  const diag = $('#btnDiag');
-  if (diag) diag.onclick = async () => {
-    let r = null;
-    try { r = await api('export_diagnostics'); } catch (e) { r = null; }
-    toast((r && r.message) || '完成', r && r.ok ? 'ok' : 'warn');
+  const clipReset = $('#btnClipReset');
+  if (clipReset) clipReset.onclick = async () => {
+    try { await api('clipboard_clear_ignored'); } catch (e) { /* ignore */ }
+    toast('已恢复剪贴板链接提醒', 'ok');
   };
   const cc = $('#btnCleanCache');
   if (cc) cc.onclick = async () => {
@@ -2262,7 +2461,8 @@ function bindExtraSettings() {
   };
   const rs = $('#btnResetSettings');
   if (rs) rs.onclick = async () => {
-    if (!confirm('恢复默认设置？登录态与下载目录会保留')) return;
+    const ok = await appConfirm({ title: '恢复默认设置？', message: '外观、下载偏好与代理等设置将恢复默认；登录态与下载目录会保留。', okText: '恢复默认', danger: true });
+    if (!ok) return;
     let r = null;
     try { r = await api('reset_settings'); } catch (e) { r = null; }
     if (r && r.ok) {
@@ -2291,24 +2491,6 @@ function positionNavIndicator() {
   ind.style.transform = `translate(${act.offsetLeft}px, ${act.offsetTop}px)`;
 }
 
-function animateStatCounters() {
-  $$('#platStats .num[data-num]').forEach((el) => {
-    const target = Number(el.dataset.num || 0);
-    if (!Number.isFinite(target)) return;
-    if (!target) { el.textContent = '0'; return; }
-    const dur = 760;
-    const t0 = performance.now();
-    const fmt = (v) => Number(v).toLocaleString();
-    const step = (now) => {
-      const k = Math.min(1, (now - t0) / dur);
-      const eased = 1 - Math.pow(1 - k, 3);
-      el.textContent = fmt(Math.round(target * eased));
-      if (k < 1) requestAnimationFrame(step); else el.textContent = fmt(target);
-    };
-    requestAnimationFrame(step);
-  });
-}
-
 function parseSpeedText(s) {
   const m = String(s || '').match(/([\d.]+)\s*([KMGT]?i?B)\/s/i);
   if (!m) return 0;
@@ -2319,7 +2501,7 @@ function parseSpeedText(s) {
 }
 
 function sparkHtml(arr) {
-  if (!arr || !arr.length) return '';
+  if (!arr || arr.length < 2) return '';
   const max = Math.max.apply(null, arr.concat([1]));
   const bars = arr.slice(-22).map((v) => `<i style="height:${Math.max(2, Math.round((v / max) * 14))}px"></i>`).join('');
   return `<span class="spark" title="最近下载速度趋势">${bars}</span>`;
