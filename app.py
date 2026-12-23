@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "2.3.0"
+APP_VERSION = "1.3.1"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
 
