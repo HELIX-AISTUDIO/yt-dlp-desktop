@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release (e.g. 2.3.0), defaults to version.json"
+        description: "Version to release (e.g. 2.3.0), defaults to tag / version.json"
         required: false
 
 permissions:
@@ -23,8 +23,17 @@ jobs:
           python-version: "3.12"
           architecture: "x64"
 
-      - name: Install build dependencies
-        run: python -m pip install --upgrade pip pywebview pythonnet pyinstaller
+      - name: Install build & test dependencies
+        run: python -m pip install --upgrade pip pywebview pythonnet pyinstaller pystray pillow pytest
+
+      - name: Verify version consistency (tag == APP_VERSION == version.json)
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
+        run: python tools/check_release.py
+
+      - name: Run unit tests
+        run: python -m pytest -q
 
       - name: Download yt-dlp / ffmpeg / deno
         shell: pwsh
@@ -46,11 +55,11 @@ jobs:
         run: |
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name "yt-dlp" `
             --icon "assets/app.ico" --add-data "web;web" --add-data "platforms.json;." `
-            --add-data "extractors.json;." --collect-all webview --collect-all pythonnet `
-            --collect-all clr_loader --exclude-module PyQt5 --exclude-module PyQt6 `
+            --add-data "extractors.json;." --add-data "assets;assets" --collect-all webview `
+            --collect-all pythonnet --collect-all clr_loader --collect-all pystray `
+            --collect-submodules PIL --exclude-module PyQt5 --exclude-module PyQt6 `
             --exclude-module PySide2 --exclude-module PySide6 --exclude-module tkinter `
-            --exclude-module PIL --exclude-module numpy --exclude-module matplotlib `
-            --exclude-module pandas app.py
+            --exclude-module numpy --exclude-module matplotlib --exclude-module pandas app.py
           $appDir = "pack/yt-dlp-desktop"
           New-Item -ItemType Directory -Force -Path "$appDir/bin" | Out-Null
           Copy-Item "dist/yt-dlp/*" $appDir -Recurse -Force
