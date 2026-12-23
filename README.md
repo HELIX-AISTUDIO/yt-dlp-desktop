@@ -5,7 +5,7 @@
 > 仓库：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop
 > 最新版本下载（Releases）：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/latest
 
-当前源码版本：**v1.3.8**
+当前源码版本：**v1.3.9**
 
 ## 功能特性
 
@@ -86,7 +86,7 @@ Copy-Item "build_assets/yt-dlp.exe","build_assets/ffmpeg.exe","build_assets/ffpr
 Copy-Item "使用说明.txt","创建桌面快捷方式.vbs" "$appDir/" -Force
 
 # 生成一键安装包 + 更新包 + 全量 zip + SHA256SUMS.txt 与 out_dir/version.json（不发布，默认不改写仓库根 version.json）
-python tools/release.py --app-dir pack/yt-dlp-desktop --version 1.3.8 --build-installer
+python tools/release.py --app-dir pack/yt-dlp-desktop --version 1.3.9 --build-installer
 ```
 
 安装包脚本位于 `installer/yt-dlp-desktop.nsi`（NSIS 3 MUI2，`RequestExecutionLevel user` 当前用户安装、免 UAC，默认装到 `%LOCALAPPDATA%\Programs\yt-dlp-desktop`；启用 `AllowSkipFiles off`，安装/卸载前自动按路径精确检测 `$INSTDIR\` 下运行中进程，覆盖安装时安全替换 `_internal`，卸载时仅清理指向当前安装目录的开机自启项，且不删除用户下载文件与 `%LOCALAPPDATA%\yt-dlp-desktop` 配置）。
@@ -119,15 +119,15 @@ yt-dlp-desktop/
 
 ```json
 {
-  "version": "1.3.8",
-  "published_at": "2026-12-23",
+  "version": "1.3.9",
+  "published_at": "2026-12-24",
   "notes": ["本次更新内容 1"],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-update.zip",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.9/yt-dlp-desktop-update.zip",
   "update_size": 21075116,
   "sha256": "<更新包 64 位十六进制 SHA-256>",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-win64.zip",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.9/yt-dlp-desktop-win64.zip",
   "full_size": 165344736,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-setup-win64.exe",
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.9/yt-dlp-desktop-setup-win64.exe",
   "installer_size": 127239934,
   "installer_sha256": "<安装包 64 位十六进制 SHA-256>",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"

@@ -15,7 +15,7 @@ const { document } = window;
 
 const calls = [];
 const mockApi = {
-  bootstrap: async () => ({ app: { name: 'yt-dlp', version: '1.3.8' }, settings: {}, platforms: { groups: [] }, extractors: { total: 0, broken: 0, working: 0, items: [] }, login: { active: false, platforms: {} }, browser_labels: {}, ui: {}, ytdlp_ok: true, autostart_enabled: false, taskbar_pinned: false, interrupted_jobs: 0 }),
+  bootstrap: async () => ({ app: { name: 'yt-dlp', version: '1.3.9' }, settings: {}, platforms: { groups: [] }, extractors: { total: 0, broken: 0, working: 0, items: [] }, login: { active: false, platforms: {} }, browser_labels: {}, ui: {}, ytdlp_ok: true, autostart_enabled: false, taskbar_pinned: false, interrupted_jobs: 0 }),
   save_settings: async (patch) => ({ ok: true, settings: { ...window.__test.state.settings, ...patch } }),
   save_last_page: async () => ({ ok: true }),
   poll: async () => ({ jobs: [] }),
@@ -30,7 +30,7 @@ window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : a
 window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindCloseModal, bindConfirm, bindWelcome };');
 const T = window.__test;
 T.state.boot = {
-  app: { version: '1.3.8' },
+  app: { version: '1.3.9' },
   settings: { ...T.state.settings },
   platforms: { groups: [] },
   extractors: { total: 0, working: 0, broken: 0, items: [] },
@@ -428,7 +428,7 @@ await test('modalStack dynamic z-index, Esc/Tab top-only, focus trap/restore, an
     assert.ok(wm.contains(document.activeElement), 'opening welcomeModal must move focus inside modal');
 
     // Auto update check while welcomeModal is open must NOT stack updateModal
-    mockApi.check_update = async () => ({ ok: true, has_update: true, current: '1.3.8', latest: '9.9.9', notes: ['n1'] });
+    mockApi.check_update = async () => ({ ok: true, has_update: true, current: '1.3.9', latest: '9.9.9', notes: ['n1'] });
     await T.checkAppUpdate(false);
     assert.equal(el('#updateModal').classList.contains('hidden'), true, 'auto check must not stack updateModal over open modal');
     assert.equal(el('#navUpdateBadge').classList.contains('hidden'), false, 'sidebar update badge should reflect available update');

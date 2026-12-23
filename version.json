@@ -1,21 +1,21 @@
 {
-  "version": "1.3.8",
-  "published_at": "2026-12-23",
+  "version": "1.3.9",
+  "published_at": "2026-12-24",
   "notes": [
-    "一键安装包：新增官方全量安装器 yt-dlp-desktop-setup-win64.exe，下载双击一路「下一步」即可安装，不需要管理员权限，自动创建桌面图标与开始菜单项并在完成后启动软件",
-    "安装与卸载更干净：安装到当前用户目录（%LOCALAPPDATA%\\Programs\\yt-dlp-desktop），Windows 设置→应用里可一键卸载；卸载只删程序文件，绝不删除已下载的视频和账号/设置数据",
-    "下载目录更直观：新用户默认保存到系统「下载\\yt-dlp」文件夹，装在哪都能直接在「下载」里找到视频；老用户已保存的下载目录保持不变",
-    "首屏引导极简：环境组件齐全时只显示「✓ 环境已就绪，直接粘贴链接就能用」，组件参数与高级修复默认折叠，不再给普通用户堆术语；缺组件时仍直接展示对应官方下载按钮",
-    "校验更省心：Release 同时提供一键安装包、绿色全量 zip、更新包与 SHA256SUMS.txt 统一哈希清单，version.json 增加独立的 installer_url / installer_size / installer_sha256 字段",
-    "安装包构建工具 NSIS 3.13 已纳入 build_assets.lock.json 固定版本与 SHA-256 校验；保留原绿色 zip 包供偏好免安装的用户选择"
+    "云端自更新与核心升级更稳：支持非 C 盘与含方括号/中文空格路径的跨盘同卷原子更新与防嵌套回滚，延长新版 12 秒存活守护（正常退出不误回滚），回滚失败会给出一次性明确提示，自更新后自动同步 Windows「设置 → 应用」版本号；yt-dlp 核心更新支持单飞防并发、防降级与原子替换",
+    "一键安装与卸载全面加固：安装/卸载前精确检测当前安装目录中的运行进程（绝不误杀其他目录绿色版），文件被占用时拒绝静默跳过且绝不破坏原有安装；卸载仅清理指向本目录的开机自启项，保留已下载视频与配置；严格校验 /D= 参数与目录边界，杜绝静默回退到默认目录",
+    "Windows 运行与多屏适配：修复单实例防多开与任务栏身份失效问题，支持双击桌面图标唤醒最小化到托盘的主窗口并保留最大化状态；适配 1080P@150% DPI 笔记本工作区与左侧负坐标副屏；缺失 WebView2 运行时弹出原生中文提示并可一键打开微软官方下载页",
+    "下载与隐私细节升级：自动识别 Windows 重定向后的系统「下载」目录（不再在启动导入时建目录），下载前预检目标盘剩余空间；修复含方括号文件名的半成品清理且绝不误删并发兄弟任务；代理测试改用 stdin 传参且拦截控制字符，登录并发加代次锁防注销后状态回写",
+    "交互与视觉全面打磨：统一所有弹窗的层级栈与 Esc/Tab 焦点管理，修复危险确认按钮样式与弹窗期间 Toast 被遮罩挡住的问题；全局 Ctrl+V 与粘贴按钮智能识别链接不再误覆盖草稿或拼接损坏链接；批量仅字幕自动跳过无字幕条目，失败项可展开技术详情，损坏封面自动补兜底图标，浅/深双主题文本对比度全线达到 WCAG AA 标准",
+    "安全与工程基建：前端 CSP 收紧移除 script-src unsafe-inline；更新清单移除易受缓存污染的 jsDelivr @latest 源并在 CI 发布后自动刷新 @main 缓存；前后端自动化测试扩充至 195 项（166 后端 + 29 前端）"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-update.zip",
-  "update_size": 21075116,
-  "sha256": "e2e44f7b674ceb6f22929902770da3dc615d695423d4bfb2d5e8453001951fa2",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-win64.zip",
-  "full_size": 165344736,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 127239934,
-  "installer_sha256": "12ffbd3498b30fbb9abb72c0ca5265eb67c0cd1231cd43648ba405f03210eb67",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.9/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.9/yt-dlp-desktop-win64.zip",
+  "full_size": 0,
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.9/yt-dlp-desktop-setup-win64.exe",
+  "installer_size": 0,
+  "installer_sha256": "",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
