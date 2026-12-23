@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.3.5"
+APP_VERSION = "1.3.6"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -398,8 +398,8 @@ def _restrict_acl(path):
         pass
 
 
-def _cleanup_partial_files(target):
-    """Remove yt-dlp partial/fragment files for a cancelled job (never touches unrelated files)."""
+def _cleanup_partial_files(target, since=0):
+    """Remove only yt-dlp partial files for this run; NEVER delete the target file itself."""
     if not target:
         return 0
     try:
@@ -407,25 +407,23 @@ def _cleanup_partial_files(target):
     except Exception:  # noqa: BLE001
         return 0
     candidates = []
-    if p.is_file():
-        candidates.append(p)
-    for suffix in (".part", ".ytdl"):
-        q = Path(str(p) + suffix)
-        if q.is_file():
-            candidates.append(q)
     try:
         parent = p.parent
         if parent.is_dir():
-            for pat in (p.name + ".part*", p.name + ".ytdl*"):
+            pats = [p.name + ".part*", p.name + ".ytdl*"]
+            if p.suffix:
+                pats += [f"{p.stem}.*{p.suffix}.part*", f"{p.stem}.*{p.suffix}.ytdl*"]
+            for pat in pats:
                 candidates.extend(parent.glob(pat))
     except Exception:  # noqa: BLE001
         pass
     removed = 0
     seen = set()
+    min_mtime = float(since or 0) - 2.0
     for c in candidates:
         try:
             key = str(c).lower()
-            if key in seen:
+            if key in seen or (min_mtime > 2 and c.stat().st_mtime < min_mtime):
                 continue
             seen.add(key)
             if c.is_file():
@@ -1002,7 +1000,7 @@ def load_settings():
 
 def save_settings_file(s):
     """Atomically persist settings. Returns True on success so callers never report false success."""
-    tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
+    tmp = SETTINGS_PATH.with_name(f"{SETTINGS_PATH.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, SETTINGS_PATH)
@@ -1349,6 +1347,7 @@ class DownloadManager:
                 return
             self._cancel_retry_timer(jid)
             if job["status"] == "queued":
+                job["_remove"] = True
                 self.jobs.pop(jid, None)
                 if jid in self.order:
                     self.order.remove(jid)
@@ -1500,7 +1499,8 @@ class DownloadManager:
             _terminate_process(p)
 
     def _run_job(self, jid):
-        job = self.jobs.get(jid)
+        with self.lock:
+            job = self.jobs.get(jid)
         if not job:
             with self.cv:
                 self.running = max(0, self.running - 1)
@@ -1511,7 +1511,7 @@ class DownloadManager:
             cmd = self.api.build_download_cmd(job)
             log("RUN", subprocess.list2cmdline(cmd))
             with self.lock:
-                if job["status"] != "queued" or job.get("_remove"):
+                if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
                     return
                 job["status"] = "running"
                 job["stage"] = "正在连接…"
@@ -1524,9 +1524,18 @@ class DownloadManager:
             _attach_proc_job(proc)
             with self.lock:
                 job["_proc"] = proc
+                need_stop = bool(job.get("_cancel") or job.get("_pause") or job.get("_remove")
+                                 or job.get("status") != "running" or self.jobs.get(jid) is not job)
+            if need_stop:
+                _terminate_process(proc)
             tail = deque(maxlen=40)
             assert proc.stdout is not None
             for raw in iter(proc.stdout.readline, ""):
+                with self.lock:
+                    stop_now = bool(job.get("_cancel") or job.get("_pause") or job.get("_remove"))
+                if stop_now:
+                    _terminate_process(proc)
+                    break
                 line = raw.rstrip("\r\n")
                 if not line:
                     continue
@@ -1552,12 +1561,12 @@ class DownloadManager:
                                 job["stage"] = "正在下载…"
                 elif line.startswith("@TMP|"):
                     parts = line.split("|")
-                    if len(parts) >= 3:
+                    if len(parts) >= 2:
+                        # yt-dlp %(filename)s already includes the file extension.
                         base = parts[1].strip()
-                        ext = parts[2].strip()
-                        if base and ext and ext != "NA":
+                        if base and base != "NA":
                             with self.lock:
-                                job["_tmp_target"] = base + "." + ext
+                                job["_tmp_target"] = base
                 elif line.startswith("@FILE|"):
                     p = line.split("|", 1)[1].strip()
                     with self.lock:
@@ -1574,29 +1583,34 @@ class DownloadManager:
             notify = None
             retry_delay = 0
             with self.lock:
-                if rc == 0:
-                    job["status"] = "done"
-                    job["percent"] = 100.0
+                if job.get("_cancel") or job.get("_remove"):
+                    job["status"] = "canceled"
                     job["stage"] = ""
                     job["speed"] = ""
                     job["eta"] = ""
-                    job["finished"] = time.time()
-                    job.pop("_pause", None)
-                    job.pop("_cancel", None)
-                    notify = ("下载完成", job.get("title") or "")
+                    job["percent"] = 0.0
+                    target = job.get("_tmp_target")
+                    shared = bool(target) and any(
+                        k != jid and isinstance(o, dict) and o.get("_tmp_target") == target
+                        and o.get("status") in ("running", "queued")
+                        for k, o in self.jobs.items()
+                    )
+                    if not shared:
+                        _cleanup_partial_files(target, since=job.get("started") or 0)
                 elif job.get("_pause"):
                     job["status"] = "paused"
                     job["stage"] = "已暂停（可点击继续续传）"
                     job["speed"] = ""
                     job["eta"] = ""
                     job.pop("_pause", None)
-                elif job.get("_cancel"):
-                    job["status"] = "canceled"
+                elif rc == 0:
+                    job["status"] = "done"
+                    job["percent"] = 100.0
                     job["stage"] = ""
                     job["speed"] = ""
                     job["eta"] = ""
-                    job["percent"] = 0.0
-                    _cleanup_partial_files(job.get("_tmp_target"))
+                    job["finished"] = time.time()
+                    notify = ("下载完成", job.get("title") or "")
                 else:
                     cls = classify_error("\n".join(tail))
                     detail = cls["detail"] or "\n".join(list(tail)[-8:])[:700]
@@ -1648,7 +1662,7 @@ class DownloadManager:
             _close_proc_job(proc)
             with self.cv:
                 job.pop("_proc", None)
-                if job.get("_remove"):
+                if job.get("_remove") and self.jobs.get(jid) is job:
                     self.jobs.pop(jid, None)
                     if jid in self.order:
                         self.order.remove(jid)
@@ -2813,7 +2827,7 @@ class Api:
             args += ["-f", selector, "--merge-output-format", "mp4"]
             if sections:
                 args += ["--download-sections", "*" + sections, "--force-keyframes-at-cuts"]
-            if job.get("subtitles") or s.get("subtitles"):
+            if job.get("subtitles", s.get("subtitles")):
                 args += ["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
                 if s.get("embed_subs"):
                     args += ["--embed-subs"]
@@ -3521,10 +3535,13 @@ class Api:
         if len(items) > 200:
             return {"ok": False, "error": "一次最多添加 200 个下载任务，请分批提交。"}
         ids = []
+        default_subs = bool(self._settings.get("subtitles"))
         for it in items:
             if not isinstance(it, dict) or not it.get("url"):
                 continue
-            jid = self._manager.add_job(it, persist=False)
+            spec = dict(it)
+            spec.setdefault("subtitles", default_subs)
+            jid = self._manager.add_job(spec, persist=False)
             if jid:
                 ids.append(jid)
         if ids:
@@ -3859,14 +3876,17 @@ class Api:
 
         ps_template = """$ErrorActionPreference = 'Stop'
 $log = '@LOG@'
+$pendingFile = Join-Path (Split-Path -Parent $log) 'pending_version.txt'
+$appDir = '@APPDIR@'
+$exe = '@EXE@'
 function Log($m) { try { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + $m) -Encoding UTF8 } catch {} }
 try {
   $proc = Get-Process -Id @PID@ -ErrorAction SilentlyContinue
-  if ($proc) { $proc.WaitForExit(20000) | Out-Null }
+  if ($proc) {
+    if (-not $proc.WaitForExit(20000)) { throw "old process still running after 20s" }
+  }
   Start-Sleep -Milliseconds 700
-  $appDir = '@APPDIR@'
   $stage = '@STAGE@'
-  $exe = '@EXE@'
   $oldInt = Join-Path $appDir '_internal'
   $bakInt = Join-Path $appDir '_internal.bak'
   $newInt = Join-Path $stage '_internal'
@@ -3874,51 +3894,53 @@ try {
   $keepBin = Join-Path $appDir '_bin_keep'
   $exeBak = Join-Path $appDir 'yt-dlp.exe.bak'
   $movedOld = $false
-  $keptBin = $false
-  $swapped = $false
   Log "replacing from $stage"
   try {
+    $strayBin = Join-Path $appDir '_bin_keep'
+    $curBin = Join-Path $oldInt 'bin'
+    if (Test-Path -LiteralPath $strayBin) {
+      if (-not (Test-Path -LiteralPath $curBin)) { Move-Item -LiteralPath $strayBin -Destination $curBin -Force }
+      else { Remove-Item -LiteralPath $strayBin -Recurse -Force -ErrorAction SilentlyContinue }
+    }
     if (Test-Path -LiteralPath $bakInt) { Remove-Item -LiteralPath $bakInt -Recurse -Force }
-    if (Test-Path -LiteralPath $keepBin) { Remove-Item -LiteralPath $keepBin -Recurse -Force }
     if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force }
-    $oldBin = Join-Path $oldInt 'bin'
-    if (Test-Path -LiteralPath $oldBin) { Move-Item -LiteralPath $oldBin -Destination $keepBin -Force; $keptBin = $true }
     if (Test-Path -LiteralPath $oldInt) { Move-Item -LiteralPath $oldInt -Destination $bakInt -Force; $movedOld = $true }
     Move-Item -LiteralPath $newInt -Destination $oldInt -Force
-    if ($keptBin -and (Test-Path -LiteralPath $keepBin)) {
+    if ($movedOld -and (Test-Path -LiteralPath (Join-Path $bakInt 'bin'))) {
+      $srcBin = Join-Path $bakInt 'bin'
       $destBin = Join-Path $oldInt 'bin'
       if (Test-Path -LiteralPath $destBin) { Remove-Item -LiteralPath $destBin -Recurse -Force -ErrorAction SilentlyContinue }
-      Move-Item -LiteralPath $keepBin -Destination $destBin -Force
+      Copy-Item -LiteralPath $srcBin -Destination $destBin -Recurse -Force
     }
     Copy-Item -LiteralPath $exe -Destination $exeBak -Force
     Copy-Item -LiteralPath $newExe -Destination $exe -Force
-    $swapped = $true
+    try { Set-Content -LiteralPath $pendingFile -Value '@VER@' -Encoding UTF8 } catch {}
     Log "replaced ok; launching"
     $newProc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru
-    Start-Sleep -Milliseconds 2500
-    if ($newProc -and $newProc.HasExited) { throw "new process exited early" }
+    Start-Sleep -Milliseconds 4000
+    $alive = $false
+    if ($newProc) { try { $newProc.Refresh(); $alive = (-not $newProc.HasExited) } catch {} }
+    if (-not $alive) { throw "new process exited early" }
     Log "launched ok"
-    if (Test-Path -LiteralPath $bakInt) { Remove-Item -LiteralPath $bakInt -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($movedOld -and (Test-Path -LiteralPath $bakInt)) { Remove-Item -LiteralPath $bakInt -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $pendingFile) { Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue }
   } catch {
     Log ("ERR: " + $_.Exception.Message)
     try {
-      if ($swapped -and (Test-Path -LiteralPath $exeBak)) { Copy-Item -LiteralPath $exeBak -Destination $exe -Force }
-      if ($movedOld -and (Test-Path -LiteralPath $bakInt)) {
-        if (Test-Path -LiteralPath $oldInt) { Remove-Item -LiteralPath $oldInt -Recurse -Force -ErrorAction SilentlyContinue }
-        Move-Item -LiteralPath $bakInt -Destination $oldInt -Force
-        Log "rolled back _internal"
-      }
-      if ($keptBin -and (Test-Path -LiteralPath $keepBin)) {
-        $destBin = Join-Path $oldInt 'bin'
-        if (-not (Test-Path -LiteralPath $destBin)) { Move-Item -LiteralPath $keepBin -Destination $destBin -Force }
-      }
-      if (Test-Path -LiteralPath $exeBak) { Copy-Item -LiteralPath $exeBak -Destination $exe -Force; Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue }
+      if (Test-Path -LiteralPath $oldInt) { Remove-Item -LiteralPath $oldInt -Recurse -Force -ErrorAction SilentlyContinue }
+      if ($movedOld -and (Test-Path -LiteralPath $bakInt)) { Move-Item -LiteralPath $bakInt -Destination $oldInt -Force; Log "rolled back _internal (with bin)" }
+      $destBin = Join-Path $oldInt 'bin'
+      $strayBin = Join-Path $appDir '_bin_keep'
+      if ((-not (Test-Path -LiteralPath $destBin)) -and (Test-Path -LiteralPath $strayBin)) { Move-Item -LiteralPath $strayBin -Destination $destBin -Force }
+      if (Test-Path -LiteralPath $exeBak) { Copy-Item -LiteralPath $exeBak -Destination $exe -Force }
+      if (Test-Path -LiteralPath $pendingFile) { Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue }
     } catch { Log ("ROLLBACK ERR: " + $_.Exception.Message) }
     try { Start-Process -FilePath $exe -WorkingDirectory $appDir } catch {}
   }
 } catch {
   Log ("FATAL: " + $_.Exception.Message)
+  try { Start-Process -FilePath '@EXE@' -WorkingDirectory '@APPDIR@' } catch {}
 }
 """
         mapping = {
@@ -3927,10 +3949,12 @@ try {
             "APPDIR": q(app_dir),
             "STAGE": q(stage),
             "EXE": q(exe),
+            "VER": str(st.get("version") or ""),
         }
-        ps_code = re.sub(r"@(LOG|PID|APPDIR|STAGE|EXE)@", lambda m: mapping[m.group(1)], ps_template)
+        ps_code = re.sub(r"@(LOG|PID|APPDIR|STAGE|EXE|VER)@", lambda m: mapping[m.group(1)], ps_template)
+        pending_path = up_dir / "pending_version.txt"
         try:
-            (up_dir / "pending_version.txt").write_text(str(st.get("version") or ""), encoding="utf-8")
+            pending_path.unlink(missing_ok=True)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -4078,11 +4102,12 @@ try {
         return {"ok": True}
 
     def clipboard_clear_ignored(self):
-        self._clip_session_ignored.clear()
-        self._clip_ignored.clear()
-        self._settings["clip_ignored"] = []
-        self._settings["handled_urls"] = []
-        save_settings_file(self._settings)
+        with (getattr(self, "_settings_lock", None) or contextlib.nullcontext()):
+            self._clip_session_ignored.clear()
+            self._clip_ignored.clear()
+            self._settings["clip_ignored"] = []
+            self._settings["handled_urls"] = []
+            save_settings_file(self._settings)
         return {"ok": True}
 
     def open_output_dir(self):

@@ -156,15 +156,131 @@ def test_cleanup_partial_files(tmp_path):
     target.write_bytes(b"final")
     (tmp_path / "video.mp4.part").write_bytes(b"p")
     (tmp_path / "video.mp4.part-Frag1").write_bytes(b"p")
+    (tmp_path / "video.f137.mp4.part").write_bytes(b"stream")
     (tmp_path / "video.mp4.ytdl").write_text("{}", encoding="utf-8")
     other = tmp_path / "other.mp4.part"
     other.write_bytes(b"other")
     assert app._cleanup_partial_files(str(target)) == 4
-    assert not target.exists()
+    assert target.is_file(), "target body must NEVER be deleted"
     assert not (tmp_path / "video.mp4.part").exists()
     assert not (tmp_path / "video.mp4.part-Frag1").exists()
+    assert not (tmp_path / "video.f137.mp4.part").exists()
     assert not (tmp_path / "video.mp4.ytdl").exists()
     assert other.exists()
+
+
+def test_cleanup_partial_files_respects_since(tmp_path):
+    import os
+    target = tmp_path / "v.mp4"
+    old_part = tmp_path / "v.mp4.part"
+    old_part.write_bytes(b"old")
+    old_time = time.time() - 3600
+    os.utime(old_part, (old_time, old_time))
+    new_part = tmp_path / "v.mp4.part-Frag9"
+    new_part.write_bytes(b"new")
+    now = time.time()
+    assert app._cleanup_partial_files(str(target), since=now) == 1
+    assert old_part.exists() and not new_part.exists()
+
+
+def _bare_manager(tmp_path):
+    import threading
+    from collections import deque
+    mgr = object.__new__(app.DownloadManager)
+    mgr.lock = threading.RLock()
+    mgr.cv = threading.Condition(mgr.lock)
+    mgr.jobs = {}
+    mgr.order = []
+    mgr.pending = deque()
+    mgr.running = 0
+    mgr._retry_timers = {}
+    mgr.restored_count = 0
+    mgr._persist_path = tmp_path / "jobs.json"
+    return mgr
+
+
+def test_cancel_during_popen_window_still_stops_process(tmp_path, monkeypatch):
+    import io
+    mgr = _bare_manager(tmp_path)
+    mgr.jobs["j1"] = {"id": "j1", "url": "https://example.test/v", "status": "queued",
+                      "mode": "video", "subtitles": False, "title": "t", "percent": 0}
+    mgr.order.append("j1")
+    killed = []
+
+    class FakeProc:
+        pid = 99123
+        stdout = io.StringIO("")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def kill(self):
+            pass
+
+    fake = FakeProc()
+
+    class FakeApi:
+        _settings = {"auto_retry": False}
+
+        def build_download_cmd(self, job):
+            return ["fake-ytdlp"]
+
+        def _tray_notify(self, *a):
+            pass
+
+    mgr.api = FakeApi()
+    orig_popen = app.subprocess.Popen
+
+    def slow_popen(args, *a, **k):
+        if isinstance(args, list) and args and args[0] == "fake-ytdlp":
+            # Cancel arrives after status='running' but before _proc is stored.
+            mgr.cancel_job("j1")
+            return fake
+        return orig_popen(args, *a, **k)
+
+    monkeypatch.setattr(app.subprocess, "Popen", slow_popen)
+    monkeypatch.setattr(app, "_attach_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_close_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_terminate_process", lambda proc, **k: killed.append(proc))
+    app.DownloadManager._run_job(mgr, "j1")
+    assert killed == [fake], "process started in cancel window must be terminated once _proc is known"
+    assert mgr.jobs["j1"]["status"] == "canceled"
+    assert mgr.jobs["j1"]["status"] != "done"
+
+
+def test_dismiss_queued_during_build_cmd_never_starts_process(tmp_path, monkeypatch):
+    mgr = _bare_manager(tmp_path)
+    mgr.jobs["j1"] = {"id": "j1", "url": "https://example.test/v", "status": "queued",
+                      "mode": "video", "subtitles": False, "title": "t", "percent": 0}
+    mgr.order.append("j1")
+    spawned = []
+
+    class FakeApi:
+        _settings = {}
+
+        def build_download_cmd(self, job):
+            mgr.dismiss_job("j1")  # user removes queued job while command is being built
+            return ["fake"]
+
+        def _tray_notify(self, *a):
+            pass
+
+    orig_popen = app.subprocess.Popen
+
+    def guarded_popen(args, *a, **k):
+        if isinstance(args, list) and args and args[0] == "fake":
+            spawned.append(args)
+            raise AssertionError("must not spawn yt-dlp")
+        return orig_popen(args, *a, **k)
+
+    mgr.api = FakeApi()
+    monkeypatch.setattr(app.subprocess, "Popen", guarded_popen)
+    app.DownloadManager._run_job(mgr, "j1")
+    assert spawned == []
+    assert "j1" not in mgr.jobs
 
 
 def test_job_object_terminates_assigned_process():
@@ -194,3 +310,103 @@ def test_build_download_cmd_includes_tmp_marker(dummy_api, tmp_path, monkeypatch
     prints = [cmd[i + 1] for i in idxs]
     assert "before_dl:@TMP|%(filename)s|%(ext)s" in prints
     assert any(p.startswith("after_move:@FILE|") for p in prints)
+
+
+def test_atmp_real_format_sets_exact_target_and_cancel_cleans(tmp_path, monkeypatch):
+    import io
+    target = tmp_path / "u - video.mp4"
+    target.write_bytes(b"preexisting-or-partial-body")
+    (tmp_path / "u - video.mp4.part").write_bytes(b"partial")
+    (tmp_path / "u - video.mp4.part-Frag1").write_bytes(b"frag")
+
+    class FakeProc:
+        pid = 99881
+        stdout = io.StringIO(f"@TMP|{target}|mp4\n")
+
+        def poll(self):
+            return -9
+
+        def wait(self):
+            return -9
+
+        def kill(self):
+            pass
+
+    mgr = _bare_manager(tmp_path)
+    mgr.jobs["j1"] = {"id": "j1", "url": "https://example.test/v", "status": "queued", "mode": "video",
+                      "subtitles": False, "title": "t", "percent": 0, "_cancel": False}
+
+    class FakeApi:
+        _settings = {"auto_retry": False}
+
+        def build_download_cmd(self, job):
+            return ["fake-ytdlp"]
+
+        def _tray_notify(self, *a):
+            pass
+
+    mgr.api = FakeApi()
+    monkeypatch.setattr(app.subprocess, "Popen", lambda *a, **k: FakeProc())
+    monkeypatch.setattr(app, "_attach_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_close_proc_job", lambda p: None)
+    # Cancel after @TMP has been parsed (just before proc.wait()).
+    orig_wait = FakeProc.wait
+
+    def cancel_on_wait(self):
+        mgr.cancel_job("j1")
+        return -9
+
+    monkeypatch.setattr(FakeProc, "wait", cancel_on_wait)
+    monkeypatch.setattr(app, "_terminate_process", lambda p, **k: None)
+    app.DownloadManager._run_job(mgr, "j1")
+    assert mgr.jobs["j1"].get("_tmp_target") == str(target), "must not double-append extension"
+    assert mgr.jobs["j1"]["status"] == "canceled"
+    assert target.exists(), "target file body itself must be preserved"
+    assert not (tmp_path / "u - video.mp4.part").exists()
+    assert not (tmp_path / "u - video.mp4.part-Frag1").exists()
+
+
+def test_cancel_does_not_delete_partials_shared_by_another_running_job(tmp_path, monkeypatch):
+    import io
+    target = tmp_path / "shared.mp4"
+    part = tmp_path / "shared.mp4.part"
+    part.write_bytes(b"active download partial")
+
+    class FakeProc:
+        pid = 99882
+        stdout = io.StringIO("")
+
+        def poll(self):
+            return -9
+
+        def wait(self):
+            return -9
+
+        def kill(self):
+            pass
+
+    mgr = _bare_manager(tmp_path)
+    mgr.jobs["c1"] = {"id": "c1", "url": "https://example.test/a", "status": "queued", "mode": "video",
+                      "subtitles": False, "title": "t", "percent": 0}
+    mgr.jobs["r2"] = {"id": "r2", "url": "https://example.test/b", "status": "running", "mode": "video",
+                      "title": "t", "percent": 20, "_tmp_target": str(target)}
+
+    class FakeApi:
+        _settings = {"auto_retry": False}
+
+        def build_download_cmd(self, job):
+            # c1 gets same target while r2 is still running with that target.
+            job["_tmp_target"] = str(target)
+            job["_cancel"] = True
+            return ["fake-ytdlp"]
+
+        def _tray_notify(self, *a):
+            pass
+
+    mgr.api = FakeApi()
+    monkeypatch.setattr(app.subprocess, "Popen", lambda *a, **k: FakeProc())
+    monkeypatch.setattr(app, "_attach_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_close_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_terminate_process", lambda p, **k: None)
+    app.DownloadManager._run_job(mgr, "c1")
+    assert part.exists(), "shared partial owned by another running job must not be deleted"

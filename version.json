@@ -1,22 +1,19 @@
 {
-  "version": "1.3.5",
+  "version": "1.3.6",
   "published_at": "2026-12-23",
   "notes": [
-    "安全：自更新强制 HTTPS GitHub 来源、必填 SHA-256、版本号白名单与解压路径/体积校验；更新包内 version.txt 与 _internal 结构必检",
-    "安全：更新 yt-dlp 核心改为先获取官方 SHA2-256SUMS 校验哈希、再执行与精确版本比对，失败保留旧版备份",
-    "安全：应用内登录改为独立 helper 子进程，主窗口不再开放调试端口；本地 API 改为白名单 Facade，页面加入 CSP 并移除内联事件处理器",
-    "隐私：诊断包 info.json 递归脱敏并最小化字段，设置导出不再包含代理账密/Cookie/账号档案；日志脱敏覆盖 Cookie、Authorization、签名参数与本机用户名路径",
-    "登录：浏览器 Cookie 导入按目标平台域过滤并清理临时文件；账号档案使用 Windows DPAPI 加密；清除登录数据彻底清理 WebView2 缓存与外部引用",
-    "登录：设置页与平台卡片区分‘已保存未验证 / 已验证 / 已失效过期’，cookies.txt 选择后先校验格式与平台域；检查登录态区分过期与网络失败",
-    "稳定：解析支持取消、批量支持停止解析与模式/清晰度/片段/字幕选项，单条打开保留批量列表；引入 Windows Job Object 终止进程树、取消清理 .part/.ytdl 半成品，修复排队任务移除僵尸与自动重试无法停止",
-    "稳定：关窗改为‘暂停并退出’并保留续传提示，保存设置改为写盘成功后再提交内存且失败返回错误；清理缓存避开更新现场；设置/Cookie/账号/任务文件加显式当前用户 DACL",
-    "体验：队列重绘保留展开的技术详情与按钮焦点；双击/拖拽支持窗口任意位置，剪贴板多链接去重并新增全局开关，弹窗层叠与焦点陷阱修复，欢迎引导支持 Esc/遮罩关闭",
-    "交付：固定并校验构建资产 SHA-256、发布包排除 downloads 等运行产物、CI 固定依赖并强制包含使用说明与桌面快捷方式脚本；根目录仅保留桌面版、cli 与源码/说明"
+    "更新修复：自更新替换失败回滚时完整恢复含 _internal/bin 的整个运行库，避免回滚后丢失 yt-dlp / ffmpeg / ffprobe / deno 核心组件",
+    "更新修复：旧进程 20 秒内未退出或新版启动失败会明确中止并回滚；pending_version.txt 改为替换完成后写入且启动失败不残留，杜绝误跳过版本",
+    "下载修复：取消任务只清理本次产生的 .part / .ytdl / 分片临时文件，不再误删成品，也不再误删其他正在运行的同名任务临时文件",
+    "下载修复：修复应用内临时下载路径重复拼接扩展名导致清不干净的问题，并消除 Popen 启动窗口期取消丢失、排队任务移除后仍启动孤儿进程的问题",
+    "下载修复：单次任务勾选的字幕设置优先于全局默认（含明确不勾选字幕），历史任务缺少该字段时才回退全局默认",
+    "界面修复：批量面板切换模式不再重建清晰度/片段/字幕控件，保留输入焦点；切换或删除账号档案、刷新登录页、在线检查失败时清除旧‘已验证’徽标；剪贴板异步返回时遇到其他弹窗不再叠弹窗",
+    "升级提示：从 v1.3.5 升级请先暂停所有下载任务再立即重启应用；若旧版更新异常导致核心缺失，下载本版本全量包 yt-dlp-desktop-win64.zip 覆盖原文件夹即可恢复（设置与登录态不受影响）"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.5/yt-dlp-desktop-update.zip",
-  "update_size": 21062095,
-  "sha256": "a46af7b214f08aaab64bf98476db8601d880d4033446ed37c1cfcd58a26197db",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.5/yt-dlp-desktop-win64.zip",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.6/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.6/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop",
-  "full_size": 165330633
+  "full_size": 0
 }

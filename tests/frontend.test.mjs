@@ -14,7 +14,7 @@ const { document } = window;
 
 const calls = [];
 const mockApi = {
-  bootstrap: async () => ({ app: { name: 'yt-dlp', version: '1.3.5' }, settings: {}, platforms: { groups: [] }, extractors: { total: 0, broken: 0, working: 0, items: [] }, login: { active: false, platforms: {} }, browser_labels: {}, ui: {}, ytdlp_ok: true, autostart_enabled: false, taskbar_pinned: false, interrupted_jobs: 0 }),
+  bootstrap: async () => ({ app: { name: 'yt-dlp', version: '1.3.6' }, settings: {}, platforms: { groups: [] }, extractors: { total: 0, broken: 0, working: 0, items: [] }, login: { active: false, platforms: {} }, browser_labels: {}, ui: {}, ytdlp_ok: true, autostart_enabled: false, taskbar_pinned: false, interrupted_jobs: 0 }),
   save_settings: async (patch) => ({ ok: true, settings: { ...window.__test.state.settings, ...patch } }),
   save_last_page: async () => ({ ok: true }),
   poll: async () => ({ jobs: [] }),
@@ -26,10 +26,10 @@ const mockApi = {
   start_downloads: async (items) => { calls.push(['start_downloads', items]); return { ok: true, ids: ['j1'] }; },
 };
 window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) }) };
-window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, doParse, clipTick, openWelcome, closeWelcome, closeClipPrompt, queueBatchDownload, checkLoginHealth, renderUpdateSection };');
+window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, closeClipPrompt, queueBatchDownload, renderUpdateSection };');
 const T = window.__test;
 T.state.boot = {
-  app: { version: '1.3.5' },
+  app: { version: '1.3.6' },
   settings: { ...T.state.settings },
   platforms: { groups: [] },
   extractors: { total: 0, working: 0, broken: 0, items: [] },
@@ -216,6 +216,77 @@ await test('malicious update notes are escaped', () => {
   const notes = el('#appUpdateNotes');
   assert.equal(notes.querySelectorAll('img').length, 0);
   assert.ok(text(notes).includes('<img src=x onerror=alert(1)>'));
+});
+
+await test('batch opt-row nodes/focus survive status redraws', () => {
+  T.state.batchOpts = { quality: 'auto', mode: 'video', subs: false, sections: '' };
+  T.state.batch = {
+    items: [{ url: 'https://example.test/v1', status: 'parsing', data: null, checked: false, error: '', token: 't1' }],
+    busy: true, canceled: false, total: 2, truncated: false, grandTotal: 2,
+  };
+  T.renderBatch(true);
+  const sec = el('#batchSection'), mode = el('#batchMode'), qual = el('#batchQuality');
+  sec.value = '00:30-';
+  sec.oninput();
+  sec.focus();
+  assert.equal(document.activeElement, sec);
+  T.state.batch.items[0].status = 'ok';
+  T.state.batch.items.push({ url: 'https://example.test/v2', status: 'ok', checked: true, data: { title: 'v2' }, error: '', token: '' });
+  T.renderBatch(); // default partial update
+  assert.equal(el('#batchSection'), sec, 'section input node must not be recreated');
+  assert.equal(el('#batchMode'), mode);
+  assert.equal(el('#batchQuality'), qual);
+  assert.equal(document.activeElement, sec, 'focus must stay in section input');
+  assert.equal(sec.value, '00:30-');
+  qual.focus();
+  T.renderBatch();
+  assert.equal(document.activeElement, qual, 'open/select focus must not be lost');
+});
+
+await test('switching profile or overview refresh clears stale verified badge', async () => {
+  T.state.health = { '哔哩哔哩': { checked: true, valid: true, account: 'A' } };
+  T.state.loginInfo = { active: true, platforms: { '哔哩哔哩': 2 } };
+  T.state.settings.cookie_mode = 'file';
+  mockApi.login_profiles = async () => ({ platforms: [{ platform: '哔哩哔哩', profiles: [
+    { id: 'p11111111', label: 'A', active: true, saved_at: '' },
+    { id: 'p22222222', label: 'B', active: false, saved_at: '' },
+  ] }] });
+  mockApi.switch_profile = async () => ({ ok: true, settings: T.state.settings, overview: { active: true, platforms: { '哔哩哔哩': 1 } } });
+  await T.renderLoginProfiles();
+  const sel = el('#loginProfiles .lp-sel');
+  assert.ok(sel);
+  sel.value = 'p22222222';
+  await sel.onchange();
+  assert.equal(Object.keys(T.state.health).length, 0);
+  assert.ok(T.platCardHtml({ name: '哔哩哔哩', domain: 'bilibili.com' }).includes('已保存（未验证）'));
+  // Overview refresh also clears.
+  T.state.health = { '哔哩哔哩': { checked: true, valid: true } };
+  mockApi.login_overview = async () => ({ active: true, platforms: { '哔哩哔哩': 1 }, settings: T.state.settings });
+  await T.refreshLoginOverview();
+  assert.equal(Object.keys(T.state.health).length, 0);
+  delete mockApi.login_profiles;
+  delete mockApi.switch_profile;
+  delete mockApi.login_overview;
+});
+
+await test('clipboard peek resolving after modal opens does not stack prompt', async () => {
+  const oldFocus = document.hasFocus;
+  document.hasFocus = () => true;
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  T.state.settings.clipboard_watch = true;
+  T.state.batch = null;
+  T.state.parsing = false;
+  T.closeWelcome(false);
+  let release;
+  mockApi.clipboard_peek = () => new Promise((res) => { release = res; });
+  const running = T.clipTick();
+  T.openWelcome();
+  release({ ok: true, urls: ['https://example.test/new'], count: 1, sig: 'new' });
+  await running;
+  assert.equal(el('#clipModal').classList.contains('hidden'), true, 'clip modal must not appear over open welcome modal');
+  T.closeWelcome(false);
+  delete mockApi.clipboard_peek;
+  document.hasFocus = oldFocus;
 });
 
 for (const [status, name, extra] of results) {

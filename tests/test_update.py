@@ -188,6 +188,118 @@ def test_apply_update_is_single_flight_and_validates_stage(dummy_api, monkeypatc
     assert len(called) == 1
 
 
+def _generate_apply_ps1(dummy_api, api_env, monkeypatch):
+    """Run real apply_update() to emit its PowerShell script, without launching it yet."""
+    import threading as _threading
+    stage = api_env / "updates" / "stage-9.9.9"
+    (stage / "_internal").mkdir(parents=True, exist_ok=True)
+    (stage / "yt-dlp.exe").write_bytes(b"NEW_EXE")
+    app_dir = api_env / "app"
+    (app_dir / "_internal" / "bin").mkdir(parents=True, exist_ok=True)
+    (app_dir / "yt-dlp.exe").write_bytes(b"OLD_EXE")
+    for name in ("yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe"):
+        (app_dir / "_internal" / "bin" / name).write_bytes(f"OLD_{name}".encode())
+    (app_dir / "_internal" / "python.dll").write_bytes(b"OLD_PY")
+
+    api = _worker_api(dummy_api)
+    api._manager = type("M", (), {
+        "pause_all_for_exit": lambda self: None, "kill_all": lambda self: None,
+        "has_active": lambda self: False, "cv": _threading.Condition(),
+    })()
+    api._update_state = {"phase": "ready", "stage": str(stage), "version": "9.9.9"}
+
+    class _NoThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            pass
+
+    with monkeypatch.context() as m:
+        m.setattr(app, "_app_exe", lambda: str(app_dir / "yt-dlp.exe"))
+        m.setattr(app.subprocess, "Popen", lambda *a, **k: object())
+        m.setattr(app.threading, "Thread", _NoThread)
+        res = app.Api.apply_update(api)
+    assert res["ok"] is True
+    script_path = api_env / "updates" / "apply_update.ps1"
+    txt = script_path.read_text(encoding="utf-8-sig")
+    # Avoid waiting on the Python test process when executing the generated script directly.
+    txt = txt.replace(f"Get-Process -Id {app.os.getpid()}", "Get-Process -Id 99999999")
+    script_path.write_text(txt, encoding="utf-8-sig")
+    return script_path, app_dir, stage
+
+
+@pytest.mark.skipif(app.os.name != "nt", reason="PowerShell update script is Windows-only")
+def test_apply_ps1_real_rollback_preserves_all_core_binaries(dummy_api, api_env, monkeypatch):
+    import subprocess as real_sp
+    script_path, app_dir, _stage = _generate_apply_ps1(dummy_api, api_env, monkeypatch)
+    txt = script_path.read_text(encoding="utf-8-sig")
+    # Inject a failure AFTER replacement and bin copy, so catch rollback must restore bin too.
+    txt = txt.replace('Log "replaced ok; launching"', 'throw "injected post-swap failure"', 1)
+    script_path.write_text(txt, encoding="utf-8-sig")
+    p = real_sp.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+                    capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    bin_dir = app_dir / "_internal" / "bin"
+    assert bin_dir.is_dir(), "rollback must restore _internal/bin"
+    for name in ("yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe"):
+        f = bin_dir / name
+        assert f.is_file(), f"{name} missing after rollback"
+        assert f.read_bytes() == f"OLD_{name}".encode()
+    assert (app_dir / "yt-dlp.exe").read_bytes() == b"OLD_EXE"
+    assert not (api_env / "updates" / "pending_version.txt").exists(), "rollback must clear pending marker"
+    log = (api_env / "updates" / "apply_update.log").read_text(encoding="utf-8-sig", errors="replace")
+    assert "rolled back _internal (with bin)" in log
+
+
+@pytest.mark.skipif(app.os.name != "nt", reason="PowerShell update script is Windows-only")
+def test_apply_ps1_success_keeps_bin_and_removes_backup(dummy_api, api_env, monkeypatch):
+    import subprocess as real_sp
+    script_path, app_dir, _stage = _generate_apply_ps1(dummy_api, api_env, monkeypatch)
+    txt = script_path.read_text(encoding="utf-8-sig")
+    # Replace Start-Process launch with a marker file write + fake running process object for health check.
+    txt = txt.replace(
+        "$newProc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru",
+        "$newProc = $null",
+    )
+    # Force health-check branch to pass deterministically (launcher itself not executed in test).
+    txt = txt.replace("$alive = $false", "$alive = $true")
+    script_path.write_text(txt, encoding="utf-8-sig")
+    p = real_sp.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+                    capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    assert (app_dir / "yt-dlp.exe").read_bytes() == b"NEW_EXE"
+    bin_dir = app_dir / "_internal" / "bin"
+    for name in ("yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe"):
+        f = bin_dir / name
+        assert f.is_file() and f.read_bytes() == f"OLD_{name}".encode()
+    assert not (app_dir / "_internal.bak").exists()
+    assert not (api_env / "updates" / "pending_version.txt").exists()
+
+
+def test_apply_launch_failure_leaves_no_pending_skip_marker(dummy_api, api_env, monkeypatch):
+    api = _worker_api(dummy_api)
+    stage = api_env / "updates" / "stage-9.9.9"
+    (stage / "_internal").mkdir(parents=True, exist_ok=True)
+    (stage / "yt-dlp.exe").write_bytes(b"NEW")
+    monkeypatch.setattr(app, "_app_exe", lambda: str(api_env / "app" / "yt-dlp.exe"))
+    api._update_state = {"phase": "ready", "stage": str(stage), "version": "9.9.9"}
+    with monkeypatch.context() as m:
+        m.setattr(app.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(OSError("powershell missing")))
+        res = app.Api.apply_update(api)
+    assert res["ok"] is False
+    assert not (api_env / "updates" / "pending_version.txt").exists()
+
+    # Even a stale marker from an older run must be cleaned by a failed launch.
+    pf = api_env / "updates" / "pending_version.txt"
+    pf.write_text("9.9.9", encoding="utf-8")
+    api._update_state = {"phase": "ready", "stage": str(stage), "version": "9.9.9"}
+    with monkeypatch.context() as m:
+        m.setattr(app.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(OSError("powershell missing")))
+        app.Api.apply_update(api)
+    assert not pf.exists()
+
+
 def test_release_skips_runtime_artifacts(tmp_path):
     root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(root / "tools"))
@@ -270,6 +382,25 @@ def test_build_download_cmd_hardening(dummy_api, tmp_path, monkeypatch):
 
     cmd2 = app.Api.build_download_cmd(api, {"url": "https://example.test/v", "sections": "00:30-02:10"})
     assert "--download-sections" in cmd2 and cmd2[cmd2.index("--download-sections") + 1] == "*00:30-02:10"
+
+
+@pytest.mark.parametrize("global_subs,job_subs,expected", [
+    (True, False, False),
+    (True, True, True),
+    (False, False, False),
+    (False, True, True),
+])
+def test_per_job_subtitles_override_global_default(dummy_api, tmp_path, monkeypatch, global_subs, job_subs, expected):
+    dummy_api._settings["subtitles"] = global_subs
+    dummy_api._settings["output_dir"] = str(tmp_path)
+    monkeypatch.setattr(app, "YTDLP", Path("yt-dlp.exe"))
+    monkeypatch.setattr(app, "FFMPEG_DIR", tmp_path)
+    job = {"url": "https://example.test/v", "mode": "video", "subtitles": job_subs, "selector": "bv*+ba/b", "sections": ""}
+    cmd = app.Api.build_download_cmd(dummy_api, job)
+    assert ("--write-subs" in cmd) is expected
+    legacy = {k: v for k, v in job.items() if k != "subtitles"}
+    cmd_legacy = app.Api.build_download_cmd(dummy_api, legacy)
+    assert ("--write-subs" in cmd_legacy) is global_subs
 
 
 def test_parse_sections_strict():

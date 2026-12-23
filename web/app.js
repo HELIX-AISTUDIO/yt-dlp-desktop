@@ -287,6 +287,7 @@ async function refreshLoginOverview() {
       if (ov.settings) state.settings = ov.settings;
     }
   } catch (e) { /* ignore */ }
+  state.health = {};
   renderLoginStatus();
   renderPlatforms();
   if (WIZ.open && WIZ.step === 'pick') renderWizard();
@@ -504,9 +505,6 @@ async function doParse() {
 function renderResult() {
   const area = $('#resultArea');
   const res = state.result;
-  const prevPl = $('#plList');
-  const prevScroll = prevPl ? prevPl.scrollTop : 0;
-  const prevWasPlaylist = !!(state.result && state.result.kind === 'playlist');
   if (!res) { area.innerHTML = ''; return; }
   if (res.kind === 'video') {
     area.innerHTML = videoResultHtml(res);
@@ -514,10 +512,6 @@ function renderResult() {
   } else {
     area.innerHTML = playlistResultHtml(res);
     bindPlaylistEvents();
-    if (prevWasPlaylist) {
-      const list = $('#plList');
-      if (list) list.scrollTop = prevScroll;
-    }
   }
 }
 
@@ -1948,7 +1942,7 @@ async function runBatchFromText(text) {
   }
 }
 
-function renderBatch() {
+function renderBatch(rebuildControls = false) {
   const box = $('#batchArea');
   if (!box) return;
   const b = state.batch;
@@ -1957,6 +1951,8 @@ function renderBatch() {
     const bp = $('#btnBatchParse'); if (bp) bp.disabled = false;
     return;
   }
+  const existingCard = $('#batchCard');
+  const partial = !!(existingCard && !rebuildControls && box.contains(existingCard));
   const prevList = $('#batchList');
   const prevScroll = prevList ? prevList.scrollTop : 0;
   const items = b.items;
@@ -2000,7 +1996,7 @@ function renderBatch() {
       </div>
     </label>`;
   }).join('');
-  box.innerHTML = `
+  const nextHtml = `
   <div class="card playlist-card batch-card" id="batchCard">
     <div class="batch-head">
       <div class="batch-head-info">
@@ -2047,10 +2043,26 @@ function renderBatch() {
     </div>
     <div class="pl-list" id="batchList" style="max-height:360px">${rows}</div>
   </div>`;
+  if (partial && existingCard) {
+    // Keep the existing opt-row DOM nodes (and their focus/caret/open dropdowns) untouched.
+    const tmp = document.createElement('div');
+    tmp.innerHTML = nextHtml;
+    const headInfos = existingCard.querySelectorAll('.batch-head > .batch-head-info');
+    const nextInfos = tmp.querySelectorAll('.batch-head > .batch-head-info');
+    headInfos.forEach((node, i) => { if (nextInfos[i]) node.innerHTML = nextInfos[i].innerHTML; });
+    const oldList = existingCard.querySelector('#batchList');
+    const nextList = tmp.querySelector('#batchList');
+    if (oldList && nextList) oldList.innerHTML = nextList.innerHTML;
+    const oldDl = existingCard.querySelector('#btnBatchDownload');
+    const nextDl = tmp.querySelector('#btnBatchDownload');
+    if (oldDl && nextDl) { oldDl.disabled = nextDl.disabled; oldDl.textContent = nextDl.textContent; }
+  } else {
+    box.innerHTML = nextHtml;
+  }
   const list = $('#batchList');
   if (list) {
     list.scrollTop = prevScroll;
-    list.addEventListener('change', (e) => {
+    list.onchange = (e) => {
       const cb = e.target.closest('input[type=checkbox][data-bidx]');
       if (!cb || !state.batch) return;
       const it = state.batch.items[Number(cb.dataset.bidx)];
@@ -2058,12 +2070,12 @@ function renderBatch() {
       const sel = state.batch.items.filter((i) => i.status === 'ok' && i.checked).length;
       const btn = $('#btnBatchDownload');
       if (btn) { btn.textContent = `下载所选 (${sel})`; btn.disabled = !(sel && !state.batch.busy); }
-    });
+    };
   }
   const q = $('#batchQuality');
   if (q) q.onchange = () => { state.batchOpts.quality = q.value || 'auto'; };
   const bm = $('#batchMode');
-  if (bm) bm.onchange = () => { state.batchOpts.mode = bm.value || 'video'; renderBatch(); };
+  if (bm) bm.onchange = () => { state.batchOpts.mode = bm.value || 'video'; renderBatch(true); };
   const bs = $('#batchSubs');
   if (bs) bs.onchange = () => { state.batchOpts.subs = bs.checked; };
   const bsec = $('#batchSection');
@@ -2188,6 +2200,8 @@ async function clipTick() {
   clipBusy = false;
   if (!r || !r.ok || !r.urls || !r.urls.length) return;
   if (!document.hasFocus() || document.visibilityState !== 'visible') return;
+  if (anyModalOpen() || state.parsing || state.settings.clipboard_watch === false) return;
+  if (state.batch && state.batch.busy) return;
   if (r.urls.length === 1) {
     const u = r.urls[0];
     if ((($('#urlInput') || {}).value || '').trim() === u) return;
@@ -2612,6 +2626,7 @@ async function renderLoginProfiles() {
       if (rr && rr.ok) {
         if (rr.settings) state.settings = rr.settings;
         if (rr.overview) state.loginInfo = rr.overview;
+        state.health = {};
         renderLoginStatus();
         renderPlatforms();
         await renderLoginProfiles();
@@ -2642,6 +2657,7 @@ async function renderLoginProfiles() {
       if (rr && rr.ok) {
         if (rr.settings) state.settings = rr.settings;
         if (rr.overview) state.loginInfo = rr.overview;
+        state.health = {};
         renderLoginStatus();
         renderPlatforms();
         await renderLoginProfiles();
@@ -2659,7 +2675,10 @@ async function checkLoginHealth() {
   let r = null;
   try { r = await api('check_login_health'); } catch (e) { r = null; }
   if (!r || !r.ok) {
-    if (out) { out.className = 'hint-inline err'; out.textContent = '检查失败'; }
+    state.health = {};
+    renderLoginStatus();
+    renderPlatforms();
+    if (out) { out.className = 'hint-inline err'; out.textContent = '检查失败（已清除旧的验证标记）'; }
     toast('检查登录态失败', 'err');
     return;
   }
