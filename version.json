@@ -1,0 +1,17 @@
+{
+  "version": "2.2.0",
+  "published_at": "2026-12-23",
+  "notes": [
+    "新增剪贴板链接识别：窗口在前台时复制视频链接会自动询问是否下载（IDM 式体验，后台不打扰）",
+    "新增批量解析下载：粘贴整页网页文本或多个链接，自动提取支持的视频并批量加入下载队列",
+    "支持平台扩充到 49 个：新片场、芒果TV、央视网、梨视频、美拍、喜马拉雅、Kick、Rumble、BitChute、Odysee、PeerTube、BBC iPlayer、Apple Podcasts、TwitCasting、AbemaTV、Viu、VK、Rutube、Streamable、Weverse",
+    "平台卡片压缩为 4 列紧凑布局，严格延续参考视频的发丝边框极简风格",
+    "新增云端更新系统：启动自动检查 GitHub 发布的新版本并弹窗通知，一键下载校验并自动重启更新",
+    "默认纯白主题；已登录平台显示绿色标记；新增开机自启动开关与单实例守护"
+  ],
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v2.2.0/yt-dlp-desktop-update.zip",
+  "update_size": 12512770,
+  "sha256": "e5bc75cbba6f27cfe7e7feacf15f736c1d232549ec0942784e4983a7fc875268",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v2.2.0/yt-dlp-desktop-win64.zip",
+  "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
+}

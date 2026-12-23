@@ -1,0 +1,691 @@
+{
+ "groups": [
+  {
+   "id": "cn",
+   "name": "国内平台",
+   "items": [
+    {
+     "name": "哔哩哔哩",
+     "short": "B站",
+     "color": "#00a1d6",
+     "domain": "bilibili.com",
+     "login": true,
+     "note": "4K 超清 / 1080P+ 高码率、大会员番剧与付费课程需要登录态",
+     "url": "https://www.bilibili.com",
+     "login_url": "https://passport.bilibili.com/login",
+     "match": [
+      "bilibili"
+     ],
+     "logo": "bilibili.svg"
+    },
+    {
+     "name": "抖音",
+     "short": "抖",
+     "color": "#fe2c55",
+     "domain": "douyin.com",
+     "login": true,
+     "note": "网页端反爬较严，登录态能明显提高成功率；图文作品无视频流",
+     "url": "https://www.douyin.com",
+     "login_url": "https://www.douyin.com/",
+     "match": [
+      "douyin"
+     ],
+     "logo": "douyin.png"
+    },
+    {
+     "name": "小红书",
+     "short": "红",
+     "color": "#ff2442",
+     "domain": "xiaohongshu.com",
+     "login": true,
+     "note": "部分笔记视频需要登录 Cookie 才能解析",
+     "url": "https://www.xiaohongshu.com",
+     "login_url": "https://www.xiaohongshu.com/explore",
+     "match": [
+      "xiaohongshu"
+     ],
+     "logo": "xiaohongshu.svg"
+    },
+    {
+     "name": "微博",
+     "short": "微",
+     "color": "#e6162d",
+     "domain": "weibo.com",
+     "login": true,
+     "note": "部分视频需登录后可见；支持单条视频、用户主页与视频列表",
+     "url": "https://weibo.com",
+     "login_url": "https://weibo.com/login.php",
+     "match": [
+      "weibo"
+     ],
+     "logo": "weibo.svg"
+    },
+    {
+     "name": "西瓜视频",
+     "short": "西",
+     "color": "#f04142",
+     "domain": "ixigua.com",
+     "login": false,
+     "note": "公开视频可直接解析下载",
+     "url": "https://www.ixigua.com",
+     "login_url": "",
+     "match": [
+      "ixigua"
+     ],
+     "logo": "ixigua.png"
+    },
+    {
+     "name": "AcFun",
+     "short": "A",
+     "color": "#fd4c5d",
+     "domain": "acfun.cn",
+     "login": false,
+     "note": "支持普通视频与番剧（受版权/付费限制的除外）",
+     "url": "https://www.acfun.cn",
+     "login_url": "",
+     "match": [
+      "acfun"
+     ],
+     "logo": "acfun.png"
+    },
+    {
+     "name": "优酷",
+     "short": "优",
+     "color": "#00a6ff",
+     "domain": "youku.com",
+     "login": false,
+     "note": "免费视频可下；VIP 正片为 DRM 加密，不支持",
+     "url": "https://www.youku.com",
+     "login_url": "",
+     "match": [
+      "youku"
+     ],
+     "logo": "youku.png"
+    },
+    {
+     "name": "爱奇艺",
+     "short": "爱",
+     "color": "#00be06",
+     "domain": "iqiyi.com",
+     "login": false,
+     "note": "免费片段/预告可下；VIP 正片为 DRM 加密，不支持",
+     "url": "https://www.iqiyi.com",
+     "login_url": "",
+     "match": [
+      "iqiyi"
+     ],
+     "logo": "iqiyi.png"
+    },
+    {
+     "name": "腾讯视频",
+     "short": "腾",
+     "color": "#00a4ff",
+     "domain": "v.qq.com",
+     "login": false,
+     "note": "免费短视频/预告可下；VIP 正片为 DRM 加密，不支持",
+     "url": "https://v.qq.com",
+     "login_url": "",
+     "match": [
+      "vqq"
+     ],
+     "logo": "txvideo.png"
+    },
+    {
+     "name": "搜狐视频",
+     "short": "搜",
+     "color": "#d81e06",
+     "domain": "tv.sohu.com",
+     "login": false,
+     "note": "公开视频可解析下载",
+     "url": "https://tv.sohu.com",
+     "login_url": "",
+     "match": [
+      "sohu"
+     ],
+     "logo": "sohu.png"
+    },
+    {
+     "name": "斗鱼直播",
+     "short": "斗",
+     "color": "#ff5d23",
+     "domain": "douyu.com",
+     "login": false,
+     "note": "支持直播间录制与视频回放",
+     "url": "https://www.douyu.com",
+     "login_url": "",
+     "match": [
+      "douyu"
+     ],
+     "logo": "douyu.png"
+    },
+    {
+     "name": "虎牙直播",
+     "short": "虎",
+     "color": "#ffa200",
+     "domain": "huya.com",
+     "login": false,
+     "note": "支持直播与视频回放",
+     "url": "https://www.huya.com",
+     "login_url": "",
+     "match": [
+      "huya"
+     ],
+     "logo": "huya.png"
+    },
+    {
+     "name": "知乎",
+     "short": "知",
+     "color": "#0066ff",
+     "domain": "zhihu.com",
+     "login": false,
+     "note": "支持下视频回答中的视频",
+     "url": "https://www.zhihu.com",
+     "login_url": "",
+     "match": [
+      "zhihu"
+     ],
+     "logo": "zhihu.svg"
+    },
+    {
+     "name": "百度视频",
+     "short": "百",
+     "color": "#2932e1",
+     "domain": "v.baidu.com",
+     "login": false,
+     "note": "公开视频可解析下载",
+     "url": "https://v.baidu.com",
+     "login_url": "",
+     "match": [
+      "baiduvideo"
+     ],
+     "logo": "baidu.svg"
+    },
+    {
+     "name": "新片场",
+     "short": "新",
+     "color": "#fa3e3e",
+     "login": false,
+     "note": "创作者短片社区，公开视频可直接解析下载",
+     "url": "https://www.xinpianchang.com",
+     "match": [
+      "xinpianchang"
+     ],
+     "domain": "xinpianchang.com",
+     "logo": "xinpianchang.png"
+    },
+    {
+     "name": "芒果TV",
+     "short": "芒",
+     "color": "#ff8000",
+     "login": false,
+     "note": "公开片段可解析；VIP 正片为 DRM 加密，不支持",
+     "url": "https://www.mgtv.com",
+     "match": [
+      "mangotv"
+     ],
+     "domain": "mgtv.com",
+     "logo": "mgtv.png"
+    },
+    {
+     "name": "央视网",
+     "short": "央",
+     "color": "#c8161d",
+     "login": false,
+     "note": "央视网公开视频可解析下载",
+     "url": "https://tv.cctv.com",
+     "match": [
+      "cctv"
+     ],
+     "domain": "cctv.com",
+     "logo": "cctv.png"
+    },
+    {
+     "name": "梨视频",
+     "short": "梨",
+     "color": "#ff6a00",
+     "login": false,
+     "note": "资讯短视频，公开内容可直接解析下载",
+     "url": "https://www.pearvideo.com",
+     "match": [
+      "pearvideo"
+     ],
+     "domain": "pearvideo.com",
+     "logo": "pearvideo.png"
+    },
+    {
+     "name": "美拍",
+     "short": "美拍",
+     "color": "#ff2e63",
+     "login": false,
+     "note": "短视频社区，公开视频可直接解析下载",
+     "url": "https://www.meipai.com",
+     "match": [
+      "meipai"
+     ],
+     "domain": "meipai.com",
+     "logo": "meipai.png"
+    },
+    {
+     "name": "网易云音乐",
+     "short": "网",
+     "color": "#c20c0c",
+     "domain": "music.163.com",
+     "login": true,
+     "note": "支持歌曲/MV/歌单/播客；部分歌曲与高音质需登录，版权受限歌曲无法播放",
+     "url": "https://music.163.com",
+     "login_url": "https://music.163.com/#/login",
+     "match": [
+      "netease"
+     ],
+     "logo": "netease.svg"
+    },
+    {
+     "name": "QQ音乐",
+     "short": "Q",
+     "color": "#31c27c",
+     "domain": "y.qq.com",
+     "login": true,
+     "note": "支持歌曲/MV/歌单/榜单；部分歌曲需登录",
+     "url": "https://y.qq.com",
+     "login_url": "https://y.qq.com/",
+     "match": [
+      "qqmusic"
+     ],
+     "logo": "qqmusic.png"
+    },
+    {
+     "name": "喜马拉雅",
+     "short": "喜马",
+     "color": "#f86442",
+     "login": false,
+     "note": "音频 / 播客节目，公开内容可直接下载",
+     "url": "https://www.ximalaya.com",
+     "match": [
+      "ximalaya"
+     ],
+     "domain": "ximalaya.com",
+     "logo": "ximalaya.png"
+    }
+   ]
+  },
+  {
+   "id": "global",
+   "name": "海外平台",
+   "items": [
+    {
+     "name": "YouTube",
+     "short": "YT",
+     "color": "#ff0033",
+     "domain": "youtube.com",
+     "login": true,
+     "note": "4K / 会员 / 年龄限制视频需登录态；已配置 JS 运行时求解签名挑战",
+     "url": "https://www.youtube.com",
+     "login_url": "https://accounts.google.com/ServiceLogin?service=youtube",
+     "match": [
+      "youtube"
+     ],
+     "logo": "youtube.svg"
+    },
+    {
+     "name": "TikTok",
+     "short": "TT",
+     "color": "#25f4ee",
+     "domain": "tiktok.com",
+     "login": true,
+     "note": "公开视频可直下；部分内容需登录或指纹伪装（标签/音乐页已失效）",
+     "url": "https://www.tiktok.com",
+     "login_url": "https://www.tiktok.com/login",
+     "match": [
+      "tiktok",
+      "vm.tiktok"
+     ],
+     "logo": "tiktok.svg"
+    },
+    {
+     "name": "X（Twitter）",
+     "short": "X",
+     "color": "#8b98a5",
+     "domain": "x.com",
+     "login": true,
+     "note": "多数视频需要登录 Cookie 才能获取",
+     "url": "https://x.com",
+     "login_url": "https://x.com/login",
+     "match": [
+      "twitter"
+     ],
+     "logo": "x.svg"
+    },
+    {
+     "name": "Instagram",
+     "short": "IG",
+     "color": "#e1306c",
+     "domain": "instagram.com",
+     "login": true,
+     "note": "需要登录态；用户主页批量下载已失效，单条帖文/Reels 可用",
+     "url": "https://www.instagram.com",
+     "login_url": "https://www.instagram.com/accounts/login/",
+     "match": [
+      "instagram"
+     ],
+     "logo": "instagram.svg"
+    },
+    {
+     "name": "Facebook",
+     "short": "FB",
+     "color": "#1877f2",
+     "domain": "facebook.com",
+     "login": true,
+     "note": "公开视频多可直接解析；私密及部分页面需登录",
+     "url": "https://www.facebook.com",
+     "login_url": "https://www.facebook.com/login",
+     "match": [
+      "facebook"
+     ],
+     "logo": "facebook.svg"
+    },
+    {
+     "name": "Twitch",
+     "short": "Tw",
+     "color": "#9146ff",
+     "domain": "twitch.tv",
+     "login": false,
+     "note": "支持直播、回放（VOD）与剪辑；订阅专属内容不支持",
+     "url": "https://www.twitch.tv",
+     "login_url": "",
+     "match": [
+      "twitch"
+     ],
+     "logo": "twitch.svg"
+    },
+    {
+     "name": "Reddit",
+     "short": "R",
+     "color": "#ff4500",
+     "domain": "reddit.com",
+     "login": false,
+     "note": "支持帖子内嵌视频与图片",
+     "url": "https://www.reddit.com",
+     "login_url": "",
+     "match": [
+      "reddit"
+     ],
+     "logo": "reddit.svg"
+    },
+    {
+     "name": "Vimeo",
+     "short": "V",
+     "color": "#1ab7ea",
+     "domain": "vimeo.com",
+     "login": false,
+     "note": "支持视频、频道、专辑等",
+     "url": "https://vimeo.com",
+     "login_url": "",
+     "match": [
+      "vimeo"
+     ],
+     "logo": "vimeo.svg"
+    },
+    {
+     "name": "Dailymotion",
+     "short": "D",
+     "color": "#0066dc",
+     "domain": "dailymotion.com",
+     "login": false,
+     "note": "公开视频可解析下载",
+     "url": "https://www.dailymotion.com",
+     "login_url": "",
+     "match": [
+      "dailymotion"
+     ],
+     "logo": "dailymotion.svg"
+    },
+    {
+     "name": "Niconico",
+     "short": "N",
+     "color": "#9aa0a6",
+     "domain": "nicovideo.jp",
+     "login": true,
+     "note": "部分视频需要登录态",
+     "url": "https://www.nicovideo.jp",
+     "login_url": "https://account.nicovideo.jp/login",
+     "match": [
+      "nicovideo",
+      "niconico"
+     ],
+     "logo": "niconico.svg"
+    },
+    {
+     "name": "Kick",
+     "short": "Kick",
+     "color": "#53fc18",
+     "login": false,
+     "note": "直播与回放（VOD / Clip），公开内容可直接下载",
+     "url": "https://kick.com",
+     "match": [
+      "kick:",
+      "kick.com"
+     ],
+     "domain": "kick.com",
+     "logo": "kick.png"
+    },
+    {
+     "name": "Rumble",
+     "short": "Rumble",
+     "color": "#85c742",
+     "login": false,
+     "note": "公开视频与直播回放可解析下载",
+     "url": "https://rumble.com",
+     "match": [
+      "rumble"
+     ],
+     "domain": "rumble.com",
+     "logo": "rumble.png"
+    },
+    {
+     "name": "BitChute",
+     "short": "BC",
+     "color": "#d5352f",
+     "login": false,
+     "note": "公开视频与频道内容可解析下载",
+     "url": "https://www.bitchute.com",
+     "match": [
+      "bitchute"
+     ],
+     "domain": "bitchute.com",
+     "logo": "bitchute.png"
+    },
+    {
+     "name": "Odysee",
+     "short": "Ody",
+     "color": "#e2265c",
+     "login": false,
+     "note": "去中心化视频平台，公开内容可解析下载",
+     "url": "https://odysee.com",
+     "match": [
+      "lbry"
+     ],
+     "domain": "odysee.com",
+     "logo": "odysee.png"
+    },
+    {
+     "name": "PeerTube",
+     "short": "PT",
+     "color": "#f1680d",
+     "login": false,
+     "note": "开源去中心化视频平台，支持任意 PeerTube 实例",
+     "url": "https://joinpeertube.org",
+     "match": [
+      "peertube"
+     ],
+     "domain": "joinpeertube.org",
+     "logo": "peertube.png"
+    },
+    {
+     "name": "BBC iPlayer",
+     "short": "BBC",
+     "color": "#bb1919",
+     "login": false,
+     "note": "BBC 公开片段可解析；DRM 加密内容不支持",
+     "url": "https://www.bbc.co.uk/iplayer",
+     "match": [
+      "bbc"
+     ],
+     "domain": "bbc.co.uk",
+     "logo": "bbc.png"
+    },
+    {
+     "name": "Apple Podcasts",
+     "short": "播客",
+     "color": "#872ec4",
+     "login": false,
+     "note": "播客音频，公开单集可直接下载",
+     "url": "https://podcasts.apple.com",
+     "match": [
+      "apple:podcasts"
+     ],
+     "domain": "podcasts.apple.com",
+     "logo": "applepodcasts.png"
+    },
+    {
+     "name": "TwitCasting",
+     "short": "TC",
+     "color": "#2c9fd6",
+     "login": false,
+     "note": "日本直播平台，直播与回放可解析下载",
+     "url": "https://twitcasting.tv",
+     "match": [
+      "twitcasting"
+     ],
+     "domain": "twitcasting.tv",
+     "logo": "twitcasting.png"
+    },
+    {
+     "name": "AbemaTV",
+     "short": "ABEMA",
+     "color": "#555555",
+     "login": false,
+     "note": "日本流媒体，公开 / 免费内容可解析；付费 DRM 不支持",
+     "url": "https://abema.tv",
+     "match": [
+      "abematv"
+     ],
+     "domain": "abema.tv",
+     "logo": "abema.png"
+    },
+    {
+     "name": "Viu",
+     "short": "Viu",
+     "color": "#f2b705",
+     "login": false,
+     "note": "亚洲流媒体，公开片段可解析；付费 DRM 不支持",
+     "url": "https://www.viu.com",
+     "match": [
+      "viu"
+     ],
+     "domain": "viu.com",
+     "logo": "viu.png"
+    },
+    {
+     "name": "VK",
+     "short": "VK",
+     "color": "#0077ff",
+     "login": false,
+     "note": "俄罗斯社交平台，公开视频与直播片段可下载",
+     "url": "https://vk.com",
+     "match": [
+      "vk"
+     ],
+     "domain": "vk.com",
+     "logo": "vk.png"
+    },
+    {
+     "name": "Rutube",
+     "short": "RT",
+     "color": "#d92b3a",
+     "login": false,
+     "note": "俄罗斯视频平台，公开视频可解析下载",
+     "url": "https://rutube.ru",
+     "match": [
+      "rutube"
+     ],
+     "domain": "rutube.ru",
+     "logo": "rutube.png"
+    },
+    {
+     "name": "Streamable",
+     "short": "ST",
+     "color": "#1e88e5",
+     "login": false,
+     "note": "短视频托管平台，公开视频可解析下载",
+     "url": "https://streamable.com",
+     "match": [
+      "streamable"
+     ],
+     "domain": "streamable.com",
+     "logo": "streamable.png"
+    },
+    {
+     "name": "Weverse",
+     "short": "WV",
+     "color": "#4b5563",
+     "login": false,
+     "note": "粉丝社区视频与直播回放，公开内容可下载",
+     "url": "https://weverse.io",
+     "match": [
+      "weverse"
+     ],
+     "domain": "weverse.io",
+     "logo": "weverse.png"
+    },
+    {
+     "name": "SoundCloud",
+     "short": "SC",
+     "color": "#ff5500",
+     "domain": "soundcloud.com",
+     "login": false,
+     "note": "支持单曲、歌单、用户主页与搜索",
+     "url": "https://soundcloud.com",
+     "login_url": "",
+     "match": [
+      "soundcloud"
+     ],
+     "logo": "soundcloud.svg"
+    },
+    {
+     "name": "Bandcamp",
+     "short": "BC",
+     "color": "#629aa9",
+     "domain": "bandcamp.com",
+     "login": false,
+     "note": "支持专辑与单曲",
+     "url": "https://bandcamp.com",
+     "login_url": "",
+     "match": [
+      "bandcamp"
+     ],
+     "logo": "bandcamp.svg"
+    }
+   ]
+  },
+  {
+   "id": "generic",
+   "name": "通用解析",
+   "items": [
+    {
+     "name": "任意网页（generic）",
+     "short": "G",
+     "color": "#2563eb",
+     "domain": "任意包含视频流的网页",
+     "login": false,
+     "note": "只要页面里含 mp4 / webm / m3u8 / mpd 或 HTML5 播放器，即可自动嗅探下载（小型网站、网课、新闻站等）",
+     "url": "",
+     "login_url": "",
+     "match": [
+      "generic"
+     ],
+     "logo": "web.svg"
+    }
+   ]
+  }
+ ]
+}

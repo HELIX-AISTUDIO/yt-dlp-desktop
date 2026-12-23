@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yt-dlp</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-theme="light">
+<div id="app">
+  <aside class="sidebar">
+    <div class="side-top">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 900 900">
+            <defs>
+              <clipPath id="logoClip"><circle cx="450" cy="450" r="335"/></clipPath>
+              <linearGradient id="logoBarTop" gradientUnits="userSpaceOnUse" x1="193" y1="0" x2="707" y2="0">
+                <stop offset="0" stop-color="currentColor" stop-opacity="1"/>
+                <stop offset="0.36" stop-color="currentColor" stop-opacity="1"/>
+                <stop offset="0.62" stop-color="currentColor" stop-opacity="0.74"/>
+                <stop offset="0.77" stop-color="currentColor" stop-opacity="0.55"/>
+                <stop offset="1" stop-color="currentColor" stop-opacity="0.22"/>
+              </linearGradient>
+              <linearGradient id="logoBarBottom" gradientUnits="userSpaceOnUse" x1="193" y1="0" x2="707" y2="0">
+                <stop offset="0" stop-color="currentColor" stop-opacity="0.22"/>
+                <stop offset="0.23" stop-color="currentColor" stop-opacity="0.55"/>
+                <stop offset="0.38" stop-color="currentColor" stop-opacity="0.74"/>
+                <stop offset="0.64" stop-color="currentColor" stop-opacity="1"/>
+                <stop offset="1" stop-color="currentColor" stop-opacity="1"/>
+              </linearGradient>
+            </defs>
+            <g clip-path="url(#logoClip)">
+              <rect x="180" y="328" width="560" height="61" fill="url(#logoBarTop)"/>
+              <rect x="180" y="511" width="560" height="61" fill="url(#logoBarBottom)"/>
+              <g fill="none" stroke="currentColor" stroke-width="62">
+                <circle cx="864.4" cy="450" r="516.3"/>
+                <circle cx="35.6" cy="450" r="516.3"/>
+                <circle cx="450" cy="450" r="304"/>
+              </g>
+            </g>
+          </svg>
+        </div>
+        <div class="brand-name">yt-dlp</div>
+        <button class="icon-ghost brand-toggle" id="btnSideToggle" title="收起侧栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg>
+        </button>
+      </div>
+      <div class="side-search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="sideSearch" type="text" placeholder="搜索平台或站点" spellcheck="false" autocomplete="off">
+        <span class="keys"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+      </div>
+    </div>
+
+    <div class="side-divider"></div>
+
+    <div class="side-group">
+      <div class="group-label">导航</div>
+      <button class="nav-item active" data-page="download">
+        <svg class="ni" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5v10.5m0 0 4.2-4.2M12 15l-4.2-4.2"/><path d="M5 19.5h14"/></svg>
+        <span>下载</span>
+        <span class="nav-side" id="navJobs"></span>
+      </button>
+      <button class="nav-item" data-page="platforms">
+        <svg class="ni" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg>
+        <span>支持平台</span>
+        <span class="nav-side" id="navSites"></span>
+      </button>
+      <button class="nav-item" data-page="settings">
+        <svg class="ni" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9.5m4.7 0H20M4 17h2.8m4.7 0H20"/><circle cx="16" cy="7" r="2.3"/><circle cx="8.2" cy="17" r="2.3"/></svg>
+        <span>设置</span>
+      </button>
+    </div>
+
+    <div class="side-divider"></div>
+
+    <div class="side-status" id="sideStatus"></div>
+
+    <div class="side-foot" id="sideFoot">yt-dlp <span id="footVer">v2.0.0</span><br>本地运行 · 数据不上传</div>
+  </aside>
+
+  <main class="main" id="main">
+    <div class="topbar">
+      <div class="crumbs">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg>
+        <span id="crumbText">下载</span>
+      </div>
+      <div class="topbar-right">
+        <button class="icon-ghost" id="btnTheme" title="切换到纯黑主题">
+          <svg class="ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5.2 5.2l1.7 1.7M17.1 17.1l1.7 1.7M5.2 18.8l1.7-1.7M17.1 6.9l1.7-1.7"/></svg>
+          <svg class="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg>
+        </button>
+        <button class="icon-ghost" id="btnOpenOut" title="打开下载文件夹">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- ==================== 下载 ==================== -->
+    <section class="page active" id="page-download">
+      <div class="page-head">
+        <h1 class="display-title">下载<span class="dim">视频</span></h1>
+        <p class="page-sub">粘贴链接，选择画质，一键保存到本地</p>
+      </div>
+
+      <div class="card url-card">
+        <div class="url-head">
+          <span class="url-label" id="urlLabel">视频链接</span>
+          <div class="url-head-right">
+            <span class="url-tip" id="urlTip"><kbd class="kbd">Enter</kbd> 快速解析</span>
+            <div class="seg seg-sm" id="urlModeSeg">
+              <button type="button" data-umode="single" class="active">单条</button>
+              <button type="button" data-umode="batch">批量</button>
+            </div>
+          </div>
+        </div>
+        <div class="url-row" id="singleRow">
+          <div class="url-input-wrap">
+            <svg class="url-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <input id="urlInput" type="text" placeholder="粘贴视频链接，或直接输入 B 站 BV 号…" spellcheck="false" autocomplete="off">
+            <button class="key-btn" id="btnPaste" title="从剪贴板粘贴">粘贴</button>
+          </div>
+          <button class="btn primary big" id="btnParse">解析</button>
+        </div>
+        <div class="url-row hidden" id="batchRow">
+          <div class="url-input-wrap batch-wrap">
+            <textarea id="urlBatch" rows="4" placeholder="粘贴整页文本或多个链接（每行一个，或直接粘贴网页里复制的内容），自动提取其中所有支持的视频链接，最多 30 条…" spellcheck="false"></textarea>
+          </div>
+          <button class="btn primary big" id="btnBatchParse">批量解析</button>
+        </div>
+        <div class="url-hint">
+          <span class="hint-label">支持</span>
+          <span class="chips" id="quickPlatforms"></span>
+          <span class="hint-more">等 1600+ 站点 · 切回本窗口时自动识别剪贴板链接</span>
+        </div>
+      </div>
+
+      <div id="parseError" class="alert hidden"></div>
+      <div id="parseLoading" class="card loading-card hidden">
+        <div class="skel thumb"></div>
+        <div class="skel-lines">
+          <div class="skel-line w25"></div>
+          <div class="skel-line w70"></div>
+          <div class="skel-line w45"></div>
+          <div class="skel-tip"><span class="spinner sm"></span>正在解析链接，请稍候…</div>
+        </div>
+      </div>
+
+      <div id="resultArea"></div>
+      <div id="batchArea"></div>
+
+      <div class="section-head">
+        <h2>下载任务<span class="count" id="jobCount">0</span></h2>
+        <button class="btn ghost sm" id="btnClearDone">清除已完成</button>
+      </div>
+      <div id="jobList"></div>
+    </section>
+
+    <!-- ==================== 支持平台 ==================== -->
+    <section class="page" id="page-platforms">
+      <div class="page-head">
+        <h1 class="display-title">支持<span class="dim">平台</span></h1>
+        <p class="page-sub">已适配的站点目录、全部提取器，以及它不能下载什么</p>
+      </div>
+
+      <div class="card hero-card">
+        <div class="hero-top">
+          <div class="stats" id="platStats"></div>
+        </div>
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="platSearch" type="text" placeholder="搜索平台、域名或说明，例如：B站、youtube、音乐…" spellcheck="false">
+        </div>
+        <div class="hero-note">填入链接后，程序会自动匹配对应的站点提取器；没有专门适配的网站会尝试通用嗅探（generic），只要能拿到 mp4 / m3u8 / mpd 流就能下载。</div>
+      </div>
+
+      <div id="platformGroups"></div>
+
+      <div class="card" id="extCard">
+        <div class="card-head-row">
+          <div>
+            <div class="card-title" id="extTitle">全部提取器</div>
+            <p class="card-desc">数据来自 <code class="inline">yt-dlp --list-extractors</code>，包含站点提取器与子分类，可用搜索框查找任意站点。</p>
+          </div>
+          <div class="ext-controls">
+            <input id="extSearch" class="input" type="text" placeholder="搜索提取器，如 bilibili、tiktok…" spellcheck="false">
+            <label class="check"><input type="checkbox" id="extShowBroken"><span>显示已失效</span></label>
+          </div>
+        </div>
+        <div class="ext-grid" id="extGrid"></div>
+        <div class="ext-more"><button class="btn ghost sm" id="btnExtMore">显示更多</button><span id="extCountNote"></span></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">它不能下载什么</div>
+        <ul class="limit-list">
+          <li><b>DRM 加密流媒体</b>：Netflix、Disney+、HBO Max、Prime Video、Hulu、Apple TV+、Spotify 等订阅平台，以及国内平台（爱奇艺 / 腾讯视频 / 优酷等）的 VIP 加密正片。yt-dlp 不破解 Widevine / PlayReady / FairPlay。</li>
+          <li><b>加密的 HLS</b>：SAMPLE-AES / FairPlay 加密流无法解密（普通 AES-128 可由 ffmpeg 处理）。</li>
+          <li><b>微信生态</b>：视频号、朋友圈、公众号内嵌视频、小程序、群文件（私有协议加密，无提取器）。</li>
+          <li><b>磁力、BT、迅雷链接、网盘分享页</b>：百度网盘 / 阿里云盘 / 夸克等需要客户端协议与签名，不支持。</li>
+          <li><b>未登录的私密 / 会员内容</b>：点击页面上的「一键登录」自动读取浏览器登录态即可解锁。</li>
+          <li><b>已失效的提取器</b>：完整列表中被划掉、标注「已失效」的条目，需要等待 yt-dlp 版本更新修复。</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ==================== 设置 ==================== -->
+    <section class="page" id="page-settings">
+      <div class="page-head">
+        <h1 class="display-title">偏好<span class="dim">设置</span></h1>
+        <p class="page-sub">所有修改自动保存</p>
+      </div>
+
+      <div class="settings-grid">
+        <div class="card">
+          <div class="card-title">保存位置</div>
+          <div class="path-row">
+            <input id="setOutputDir" class="input" readonly>
+            <button class="btn ghost" id="btnChooseDir">更改文件夹</button>
+            <button class="btn ghost" id="btnOpenDir2">打开</button>
+          </div>
+        </div>
+
+        <div class="card" id="cardLogin">
+          <div class="card-title">账号登录 <span class="tag ok hidden" id="loginTag">已登录</span></div>
+          <p class="card-desc">只有「需要登录才能解锁最高清画质」的平台才需要登录：如 B 站 4K / 1080P+、YouTube 2K / 4K、抖音 / TikTok 高清、X / Instagram / 微博 / 网易云等。其余平台无需登录即可下载最高画质。</p>
+          <div class="login-row" id="loginStatusRow"></div>
+          <div class="login-actions">
+            <button class="btn primary" id="btnOpenLogin">登录平台账号</button>
+            <button class="btn ghost hidden" id="btnLogout">退出登录</button>
+            <span class="hint-inline">登录态只保存在本机，不会上传</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">下载偏好</div>
+          <div class="form-grid">
+            <label class="field"><span>同时下载任务数</span>
+              <select id="setMaxConcurrent" class="input">
+                <option value="1">1 个（最省带宽）</option>
+                <option value="2">2 个（推荐）</option>
+                <option value="3">3 个</option>
+                <option value="4">4 个</option>
+              </select>
+            </label>
+            <label class="field"><span>分片并发数（HLS / DASH 提速）</span>
+              <select id="setFragments" class="input">
+                <option value="4">4</option>
+                <option value="8">8（推荐）</option>
+                <option value="16">16</option>
+                <option value="32">32（网络好时最快）</option>
+              </select>
+            </label>
+            <label class="field"><span>仅音频模式格式</span>
+              <select id="setAudioFormat" class="input">
+                <option value="mp3">MP3（兼容性最好）</option>
+                <option value="m4a">M4A（原始音质）</option>
+              </select>
+            </label>
+            <label class="field"><span>界面主题</span>
+              <select id="setTheme" class="input">
+                <option value="light">纯白（默认）</option>
+                <option value="dark">纯黑（深色）</option>
+              </select>
+            </label>
+            <label class="field wide"><span>代理地址（可选）</span>
+              <input id="setProxy" class="input" placeholder="http://127.0.0.1:7890" spellcheck="false" autocomplete="off">
+            </label>
+            <label class="check"><input type="checkbox" id="setSubtitles"><span>默认同时下载字幕（中 / 英 .srt）</span></label>
+            <label class="check"><input type="checkbox" id="setEmbedThumb"><span>仅音频模式内嵌封面</span></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">系统集成</div>
+          <p class="card-desc">开启开机自启动后，登录 Windows 会自动打开 yt-dlp。</p>
+          <div class="form-grid">
+            <label class="check"><input type="checkbox" id="setAutostart"><span>开机自动启动 yt-dlp</span></label>
+          </div>
+        </div>
+
+        <div class="card" id="updateCard">
+          <div class="card-title">组件与更新</div>
+          <div class="upd-block">
+            <div class="upd-row">
+              <div class="upd-info">
+                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v2.2.0</span></div>
+                <div class="upd-sub" id="appUpdateStatus">启动时自动检查 GitHub 最新版本，有新版本会弹窗通知</div>
+              </div>
+              <div class="upd-actions">
+                <button class="btn ghost sm" id="btnCheckUpdate">检查更新</button>
+                <button class="btn primary sm hidden" id="btnDoUpdate">立即更新</button>
+              </div>
+            </div>
+            <div class="upd-notes hidden" id="appUpdateNotes"></div>
+            <div class="upd-progress hidden" id="appUpdateProgress">
+              <div class="bar"><div class="bar-fill" id="appUpdateBar" style="width:0%"></div></div>
+              <div class="upd-sub" id="appUpdateMsg"></div>
+            </div>
+            <label class="check" style="margin-top:10px"><input type="checkbox" id="setAutoUpdate"><span>启动时自动检查更新，有新版本时弹窗提醒</span></label>
+          </div>
+          <div class="upd-sep"></div>
+          <div class="upd-block">
+            <div class="upd-row">
+              <div class="upd-info">
+                <div class="upd-name">yt-dlp 下载核心 <span class="tag mute" id="coreVerTag">2026.12.12</span></div>
+                <div class="upd-sub" id="coreUpdateStatus">来自 yt-dlp 官方发布，用于适配各视频站点变化</div>
+              </div>
+              <div class="upd-actions">
+                <button class="btn ghost sm" id="btnUpdateYtdlp">检查并更新</button>
+              </div>
+            </div>
+            <div class="upd-sub" id="updateResult" style="margin-top:6px"></div>
+          </div>
+          <div class="kv" id="aboutList" style="margin-top:16px;margin-bottom:0"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ==================== 登录向导 ==================== -->
+<div id="loginModal" class="modal hidden" aria-hidden="true">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="登录平台账号">
+    <div class="modal-head">
+      <div class="wizard-steps" id="wizardSteps"></div>
+      <button class="icon-ghost" id="btnWizardClose" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div id="wizardBody"></div>
+    <div id="wizardFoot"></div>
+  </div>
+</div>
+
+<!-- ==================== 剪贴板链接提示 ==================== -->
+<div id="clipModal" class="modal clip-modal hidden" aria-hidden="true">
+  <div class="clip-card" role="dialog" aria-modal="true" aria-label="检测到剪贴板链接">
+    <div class="clip-head">
+      <div class="clip-title" id="clipTitle">检测到剪贴板中的视频链接</div>
+      <button class="icon-ghost" id="btnClipClose" title="忽略 (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="clip-body">
+      <div class="clip-ico" id="clipIco"></div>
+      <div class="clip-txt">
+        <div class="clip-link" id="clipLink"></div>
+        <div class="clip-sub" id="clipSub">是否立即解析并下载？</div>
+      </div>
+    </div>
+    <div class="clip-actions">
+      <button type="button" class="btn ghost" id="btnClipIgnore">忽略</button>
+      <button type="button" class="btn primary" id="btnClipGo">解析并下载</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 新版本通知弹窗 ==================== -->
+<div id="updateModal" class="modal clip-modal hidden" aria-hidden="true">
+  <div class="clip-card upd-modal-card" role="dialog" aria-modal="true" aria-label="发现新版本">
+    <div class="clip-head">
+      <div class="clip-title" id="updModalTitle">发现新版本</div>
+      <button class="icon-ghost" id="btnUpdClose" title="稍后提醒 (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="upd-modal-body">
+      <div class="upd-ver">
+        <span class="upd-ver-new" id="updNewVer">v2.2.0</span>
+        <span class="upd-ver-old" id="updOldVer">当前 v2.0.0</span>
+      </div>
+      <div class="upd-pub" id="updPub"></div>
+      <ul class="upd-list" id="updNotes"></ul>
+      <div class="upd-progress hidden" id="updModalProgress">
+        <div class="bar"><div class="bar-fill" id="updModalBar" style="width:0%"></div></div>
+        <div class="upd-sub" id="updModalMsg"></div>
+      </div>
+    </div>
+    <div class="clip-actions">
+      <button type="button" class="btn ghost" id="btnUpdLater">稍后提醒</button>
+      <button type="button" class="btn primary" id="btnUpdNow">立即更新</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>
