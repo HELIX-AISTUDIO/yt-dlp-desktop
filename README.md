@@ -97,7 +97,7 @@ python tools/release.py --app-dir pack/yt-dlp-desktop --version 1.3.8 --build-in
 yt-dlp-desktop-setup-win64.exe /S /D=D:\Tools\yt-dlp-desktop
 ```
 
-> 注意：按 NSIS 规则，`/D=<路径>` **必须放在命令最后，且路径两端不要加引号**（即使路径中包含空格，例如 `/S /D=D:\My Tools\yt-dlp-desktop`）；安装器会主动拒绝非法 `/D=` 格式、超长路径（>240 字符）、磁盘根目录或被普通文件占用的父路径，不会静默回退到默认目录。
+> 注意：按 NSIS 规则，`/D=<路径>` **必须放在命令最后，且路径两端不要加引号**（即使路径中包含空格，例如 `/S /D=D:\My Tools\yt-dlp-desktop`）；安装器会主动拒绝非法 `/D=` 格式、相对路径段（`..`）、超长路径（>240 字符）、磁盘根目录或被普通文件占用的父路径，不会静默回退到默认目录。自动化脚本若需同步等待静默卸载并获取真实退出码，请传 `_?=<安装目录>`：`"<安装目录>\Uninstall.exe" /S _?=<安装目录>`。
 
 独立分发目录结构：
 

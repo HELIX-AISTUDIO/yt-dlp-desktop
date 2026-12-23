@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -484,13 +485,20 @@ def test_nsis_script_safety_invariants():
     assert 'DeleteRegValue HKCU "${RUNREG}" "${RUNVAL}"' in nsi
     assert "StrCmp $0 $1" in nsi
 
-    # P-07: Directory validation & /D= boundary enforcement
+    # P-07: Directory validation & /D= boundary enforcement via Win32 GetCommandLineW (unstripped by NSIS exehead)
     assert "Function .onInit" in nsi
     assert "Function .onVerifyInstDir" in nsi
     assert "!define MAX_INSTDIR_LEN 240" in nsi
     assert "CheckCmdlineDArg" in nsi
+    assert "kernel32::GetCommandLineW" in nsi
     assert "ValidateInstDirPath" in nsi
     assert "GetFileAttributesW" in nsi
+    assert '安装路径不能包含相对路径段（..）' in nsi
+
+    # R2-P1-01 & R2-P2-04: Atomic _internal rename probe before deleting yt-dlp.exe & fail-closed process check
+    assert 'Rename "$INSTDIR\\_internal" "$INSTDIR\\_internal.uninst_probe"' in uninst_sec
+    assert uninst_sec.index('_internal.uninst_probe') < uninst_sec.index('Delete "$INSTDIR\\yt-dlp.exe"')
+    assert '严格 fail-closed' in nsi
 
     # P-08: Clean old _internal via backup/replace with rollback, protecting downloads
     assert 'Rename "$INSTDIR\\_internal" "$INSTDIR\\_internal.old_bak"' in nsi
@@ -505,6 +513,7 @@ def test_workflow_gitignore_and_docs_invariants():
     assert "RELEASE_STRICT_NSIS" in wf
     assert "purge.jsdelivr.net/gh/HELIX-AISTUDIO/yt-dlp-desktop@main/version.json" in wf
     assert "continue-on-error: true" in wf
+    assert "$releaseArgs" in wf and "$args =" not in wf
 
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert "installer/*.exe" in [ln.strip() for ln in gitignore]
@@ -515,3 +524,130 @@ def test_workflow_gitignore_and_docs_invariants():
         assert "/S /D=D:\\Tools\\yt-dlp-desktop" in doc
         assert "不要加引号" in doc
         assert "SHA256SUMS.txt" in doc
+        assert "_?=" in doc
+
+
+def test_r2_zip_compresslevel_and_case_insensitive_bin_exclusion(tmp_path):
+    rel_mod = _load_tool("release")
+    app_dir = tmp_path / "app"
+    (app_dir / "_internal" / "BIN").mkdir(parents=True)
+    (app_dir / "_internal" / "lib").mkdir(parents=True)
+    (app_dir / "yt-dlp.exe").write_bytes(b"MZ" + b"A" * 4096)
+    (app_dir / "_internal" / "BIN" / "ffmpeg.exe").write_bytes(b"FFMPEG")
+    # Realistic semi-compressible text payload where level 9 beats level 6
+    src_text = (ROOT / "app.py").read_bytes()
+    (app_dir / "_internal" / "lib" / "payload.py").write_bytes(src_text)
+
+    upd = tmp_path / "upd.zip"
+    rel_mod.make_update_zip(app_dir, upd, "1.3.9")
+    with zipfile.ZipFile(upd, "r") as z:
+        names = set(z.namelist())
+        assert not any(n.lower().startswith("_internal/bin/") for n in names), "uppercase _internal/BIN must be skipped"
+        info = z.getinfo("_internal/lib/payload.py")
+        csize_lv9 = info.compress_size
+
+    # Compare against explicit level 6 zip of the same payload
+    cmp6 = tmp_path / "cmp6.zip"
+    with zipfile.ZipFile(cmp6, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z6:
+        z6.write(app_dir / "_internal" / "lib" / "payload.py", "_internal/lib/payload.py")
+    with zipfile.ZipFile(cmp6, "r") as z6:
+        csize_lv6 = z6.getinfo("_internal/lib/payload.py").compress_size
+    assert csize_lv9 < csize_lv6, f"level 9 ({csize_lv9}) must compress smaller than level 6 ({csize_lv6})"
+
+
+def test_r2_push_manifest_single_branch_tag_and_no_dirty_root_on_push_reject(tmp_path, monkeypatch):
+    rel_mod = _load_tool("release")
+    def run_git(cwd, *args):
+        p = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True)
+        return p.stdout.strip()
+
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    run_git(bare, "init", "--bare", "-b", "main")
+
+    seed = tmp_path / "seed"
+    run_git(tmp_path, "clone", str(bare), str(seed))
+    run_git(seed, "config", "user.name", "Tester")
+    run_git(seed, "config", "user.email", "tester@example.com")
+    (seed / "version.json").write_text('{"version": "1.3.8", "sha256": ""}\n', encoding="utf-8")
+    run_git(seed, "add", "version.json")
+    run_git(seed, "commit", "-m", "initial v1.3.8")
+    run_git(seed, "tag", "v1.3.8")
+    run_git(seed, "push", "origin", "main", "v1.3.8")
+
+    # Advance remote main ahead of tag v1.3.8
+    (seed / "README.md").write_text("ahead commit\n", encoding="utf-8")
+    run_git(seed, "add", "README.md")
+    run_git(seed, "commit", "-m", "advance main")
+    run_git(seed, "push", "origin", "main")
+
+    # Simulate GitHub Actions tag checkout: --single-branch --branch v1.3.8 --depth=1
+    ci_clone = tmp_path / "ci-tag"
+    run_git(tmp_path, "clone", "--single-branch", "--branch", "v1.3.8", "--depth=1", str(bare), str(ci_clone))
+    run_git(ci_clone, "config", "user.name", "CI Bot")
+    run_git(ci_clone, "config", "user.email", "ci@example.com")
+    monkeypatch.setattr(rel_mod, "ROOT", ci_clone)
+
+    out_m = tmp_path / "out" / "version.json"
+    out_m.parent.mkdir(parents=True)
+    new_manifest = '{"version": "1.3.8", "sha256": "' + ("a" * 64) + '"}\n'
+    out_m.write_text(new_manifest, encoding="utf-8")
+
+    rc = rel_mod.push_manifest_to_main(new_manifest, "v1.3.8", out_m)
+    assert rc == 0, "explicit refspec fetch must allow single-branch tag checkout to push manifest cleanly"
+    assert json.loads((ci_clone / "version.json").read_text(encoding="utf-8"))["sha256"] == "a" * 64
+
+    # Now simulate rejected push (read-only/broken push URL) and confirm ROOT/version.json is NOT dirtied
+    before_text = (ci_clone / "version.json").read_text(encoding="utf-8")
+    orig_run_git = rel_mod._run_git
+
+    def fail_on_push(args, cwd):
+        if args and args[0] == "push":
+            return subprocess.CompletedProcess(["git", *args], 1, "", "remote rejected")
+        return orig_run_git(args, cwd)
+
+    monkeypatch.setattr(rel_mod, "_run_git", fail_on_push)
+    bad_manifest = '{"version": "1.3.8", "sha256": "' + ("b" * 64) + '"}\n'
+    rc_fail = rel_mod.push_manifest_to_main(bad_manifest, "v1.3.8", out_m)
+    assert rc_fail != 0
+    assert (ci_clone / "version.json").read_text(encoding="utf-8") == before_text, "failed push must not dirty ROOT/version.json"
+
+
+def test_r2_prepare_build_assets_accepts_bin_makensis_layout(tmp_path, monkeypatch):
+    pba_mod = _load_tool("prepare_build_assets")
+    def make_zip(path: Path, files: dict[str, bytes]):
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    yt_p = src_dir / "yt-dlp.exe"
+    yt_p.write_bytes(b"YT")
+    deno_z = src_dir / "deno.zip"
+    ff_z = src_dir / "ffmpeg.zip"
+    nsis_z = src_dir / "nsis.zip"
+    lock = {
+        "yt-dlp.exe": {"url": "https://example.invalid/yt-dlp.exe", "sha256": hashlib.sha256(b"YT").hexdigest()},
+        "deno.zip": {"url": "https://example.invalid/deno.zip", "sha256": make_zip(deno_z, {"deno.exe": b"DENO"})},
+        "ffmpeg.zip": {"url": "https://example.invalid/ffmpeg.zip", "sha256": make_zip(ff_z, {"bin/ffmpeg.exe": b"FF", "bin/ffprobe.exe": b"FP"})},
+        "nsis.zip": {
+            "url": "https://example.invalid/nsis.zip",
+            "sha256": make_zip(nsis_z, {
+                "nsis-3.13/Bin/makensis.exe": b"MK",
+                "nsis-3.13/Stubs/lzma": b"ST",
+                "nsis-3.13/Contrib/Language files/SimpChinese.nlf": b"ZH",
+            }),
+        },
+    }
+    lock_p = tmp_path / "lock.json"
+    lock_p.write_text(json.dumps(lock), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    for name, src in (("yt-dlp.exe", yt_p), ("deno.zip", deno_z), ("ffmpeg.zip", ff_z), ("nsis.zip", nsis_z)):
+        shutil.copy2(src, out_dir / name)
+
+    res = pba_mod.prepare(out_dir=out_dir, lock_path=lock_p)
+    assert res == out_dir
+    assert (out_dir / "deno.exe").is_file() and (out_dir / "ffmpeg.exe").is_file()

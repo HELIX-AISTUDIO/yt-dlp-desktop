@@ -55,22 +55,24 @@ def _skip_rel(rel: str) -> bool:
     return False
 
 
-def _zip_info(arcname: str, compress_type: int = zipfile.ZIP_DEFLATED) -> zipfile.ZipInfo:
+def _zip_info(arcname: str, compress_type: int = zipfile.ZIP_DEFLATED, compresslevel: int | None = None) -> zipfile.ZipInfo:
     zi = zipfile.ZipInfo(filename=arcname, date_time=FIXED_ZIP_TIME)
     zi.compress_type = compress_type
     zi.external_attr = 0o644 << 16
+    if compresslevel is not None:
+        zi._compresslevel = compresslevel
     return zi
 
 
 def _zip_write_file(z: zipfile.ZipFile, src: Path, arcname: str) -> None:
-    zi = _zip_info(arcname, zipfile.ZIP_DEFLATED)
+    zi = _zip_info(arcname, zipfile.ZIP_DEFLATED, z.compresslevel)
     with z.open(zi, "w") as dst_f, open(src, "rb") as src_f:
         shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
 
 
 def _zip_write_bytes(z: zipfile.ZipFile, arcname: str, data: bytes) -> None:
-    zi = _zip_info(arcname, zipfile.ZIP_DEFLATED)
-    z.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED)
+    zi = _zip_info(arcname, zipfile.ZIP_DEFLATED, z.compresslevel)
+    z.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=z.compresslevel)
 
 
 def make_update_zip(app_dir: Path, dst: Path, version: str) -> None:
@@ -85,7 +87,7 @@ def make_update_zip(app_dir: Path, dst: Path, version: str) -> None:
         )
         for p in entries:
             rel = str(p.relative_to(app_dir)).replace("\\", "/")
-            if rel.startswith("_internal/bin/"):
+            if rel.lower().startswith("_internal/bin/"):
                 continue  # core binaries stay in place; updates only replace the app itself
             if _skip_rel(rel):
                 continue
@@ -258,7 +260,8 @@ def _git_err_summary(proc: subprocess.CompletedProcess) -> str:
 def push_manifest_to_main(manifest_text: str, tag: str, out_manifest_path: Path) -> int:
     """Safely commit & fast-forward push version.json onto latest origin/main (never force push)."""
     log("[5/5] syncing and pushing version.json to origin/main ...")
-    fetch = _run_git(["fetch", "origin", "main"], ROOT)
+    # 显式 refspec 确保 CI 单分支/浅克隆（如 --single-branch --branch v*）也能可靠创建 refs/remotes/origin/main
+    fetch = _run_git(["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"], ROOT)
     if fetch.returncode != 0:
         log(
             f"[error] Release {tag} 已发布成功，但 git fetch origin main 失败：{_git_err_summary(fetch)}。"
@@ -271,7 +274,7 @@ def push_manifest_to_main(manifest_text: str, tag: str, out_manifest_path: Path)
 
     if SHA1_RE.fullmatch(origin_sha):
         # 真实 git 仓库：通过独立临时 worktree 基于最新 origin/main 提交并快进推送，
-        # 避免 tag detached HEAD 直接 push HEAD:main 因 main 领先而失败，且不改当前工作区分支。
+        # 仅在远端 push 成功后才同步写回 ROOT/version.json，推送失败绝不脏写主工作区。
         tmp_base = Path(tempfile.mkdtemp(prefix="ytdlp-manifest-wt-"))
         wt_dir = tmp_base / "main"
         wt_added = False
@@ -286,7 +289,6 @@ def push_manifest_to_main(manifest_text: str, tag: str, out_manifest_path: Path)
             wt_added = True
 
             (wt_dir / "version.json").write_text(manifest_text, encoding="utf-8")
-            (ROOT / "version.json").write_text(manifest_text, encoding="utf-8")
 
             add_p = _run_git(["add", "version.json"], wt_dir)
             if add_p.returncode != 0:
@@ -296,6 +298,7 @@ def push_manifest_to_main(manifest_text: str, tag: str, out_manifest_path: Path)
             st = _run_git(["status", "--porcelain", "--", "version.json"], wt_dir)
             if st.returncode == 0 and not (st.stdout or "").strip():
                 log("      origin/main version.json already up to date; skipped commit & push")
+                (ROOT / "version.json").write_text(manifest_text, encoding="utf-8")
                 return 0
 
             commit_p = _run_git(["commit", "-m", f"release: update manifest for {tag}"], wt_dir)
@@ -313,26 +316,35 @@ def push_manifest_to_main(manifest_text: str, tag: str, out_manifest_path: Path)
                     f"{_git_err_summary(push_p)}。请勿重复执行 --publish，请手动拉取 origin/main 后提交 {out_manifest_path}。"
                 )
                 return push_p.returncode or 1
+            (ROOT / "version.json").write_text(manifest_text, encoding="utf-8")
             return 0
         finally:
             if wt_added:
                 _run_git(["worktree", "remove", "--force", str(wt_dir)], ROOT)
             shutil.rmtree(tmp_base, ignore_errors=True)
 
-    # 非真实 remote 跟踪环境（如离线/mock 单测）：直接更新 ROOT/version.json 并走标准快进提交推送
-    (ROOT / "version.json").write_text(manifest_text, encoding="utf-8")
+    # 非真实 remote 跟踪环境（如离线/mock 单测）：走标准快进提交推送；若失败则回滚 ROOT/version.json 不留脏写
+    root_manifest = ROOT / "version.json"
+    prev_root_text = root_manifest.read_text(encoding="utf-8") if root_manifest.is_file() else None
+    root_manifest.write_text(manifest_text, encoding="utf-8")
     add_p = _run_git(["add", "version.json"], ROOT)
     if add_p.returncode != 0:
+        if prev_root_text is not None:
+            root_manifest.write_text(prev_root_text, encoding="utf-8")
         log(f"[error] git add version.json 失败：{_git_err_summary(add_p)}")
         return add_p.returncode or 1
     commit_p = _run_git(["commit", "-m", f"release: update manifest for {tag}"], ROOT)
     if commit_p.returncode != 0:
         combined = ((commit_p.stdout or "") + "\n" + (commit_p.stderr or "")).lower()
         if "nothing to commit" not in combined:
+            if prev_root_text is not None:
+                root_manifest.write_text(prev_root_text, encoding="utf-8")
             log(f"[error] git commit version.json 失败：{_git_err_summary(commit_p)}")
             return commit_p.returncode or 1
     push_p = _run_git(["push", "origin", "HEAD:main"], ROOT)
     if push_p.returncode != 0:
+        if prev_root_text is not None:
+            root_manifest.write_text(prev_root_text, encoding="utf-8")
         log(
             f"[error] Release {tag} 已发布成功，但 git push origin HEAD:main 失败（严禁 force push）："
             f"{_git_err_summary(push_p)}。请勿重复执行 --publish。"

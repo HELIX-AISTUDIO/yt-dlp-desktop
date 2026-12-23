@@ -177,7 +177,12 @@ def prepare(out_dir: Path = OUT_DIR, lock_path: Path = LOCK_PATH):
     if not deno_exe or not ff or not fp:
         raise RuntimeError("archive contents incomplete (need deno.exe / ffmpeg.exe / ffprobe.exe)")
     makensis = find_makensis(out_dir / "nsis")
-    if not makensis or not (makensis.parent / "Contrib" / "Language files" / "SimpChinese.nlf").is_file():
+    nsis_root = (
+        makensis.parent.parent
+        if makensis and makensis.parent.name.lower() == "bin" and (makensis.parent.parent / "Contrib").is_dir()
+        else (makensis.parent if makensis else None)
+    )
+    if not makensis or not nsis_root or not (nsis_root / "Contrib" / "Language files" / "SimpChinese.nlf").is_file():
         raise RuntimeError("NSIS archive incomplete (need makensis.exe and SimpChinese.nlf)")
     shutil.copy2(deno_exe, out_dir / "deno.exe")
     shutil.copy2(ff, out_dir / "ffmpeg.exe")

@@ -79,9 +79,9 @@ jobs:
           if (-not $ver) {
             $ver = (Get-Content "version.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
           }
-          $args = @("--app-dir", "pack/yt-dlp-desktop", "--version", $ver, "--publish", "--build-installer")
-          if ($env:RELEASE_REF_TYPE -eq "tag") { $args += "--push-manifest" }
-          python tools/release.py @args
+          $releaseArgs = @("--app-dir", "pack/yt-dlp-desktop", "--version", $ver, "--publish", "--build-installer")
+          if ($env:RELEASE_REF_TYPE -eq "tag") { $releaseArgs += "--push-manifest" }
+          python tools/release.py @releaseArgs
 
       - name: Purge jsDelivr cache for @main version.json
         if: success()

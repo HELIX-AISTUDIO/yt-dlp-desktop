@@ -188,15 +188,18 @@ _etnr_retry:
     Goto _etnr_done
   ${EndIf}
 
-  ${If} $4 == "2"
-    ${If} ${Silent}
-      SetErrorLevel 3
-      Abort
-    ${Else}
+  ; 严格 fail-closed：除返回 0（确认无运行进程）外，包括 2（仍占用）及其他异常退出码/"error" 均拦截，绝不静默放行覆盖
+  ${If} ${Silent}
+    SetErrorLevel 3
+    Abort
+  ${Else}
+    ${If} $4 == "2"
       MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到目标目录中的 ${APPNAME} 正在运行：$\r$\n$1$\r$\n$\r$\n请先退出运行中的程序（包括系统托盘图标），然后点击「重试」继续，或点击「取消」中止操作。" IDRETRY _etnr_retry
-      SetErrorLevel 3
-      Abort
+    ${Else}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法确认目标目录中是否有运行中的 ${APPNAME}（检测码：$4）：$\r$\n$1$\r$\n$\r$\n请先退出相关程序后点击「重试」，或点击「取消」中止操作。" IDRETRY _etnr_retry
     ${EndIf}
+    SetErrorLevel 3
+    Abort
   ${EndIf}
 
 _etnr_done:
@@ -281,7 +284,7 @@ Function ValidateInstDirPath
     Goto _vid_done
   ${EndIf}
 
-  ; 扫描索引 2 起是否包含非法路径字符
+  ; 扫描索引 2 起是否包含非法路径字符，并拦截 "." / ".." 相对路径段
   StrCpy $4 2
   ${DoWhile} $4 < $1
     StrCpy $5 $0 1 $4
@@ -295,6 +298,36 @@ Function ValidateInstDirPath
     ${OrIf} $5 == ":"
       StrCpy $0 "安装路径包含非法字符（$5）。"
       Goto _vid_done
+    ${EndIf}
+    ${If} $5 == "\"
+      IntOp $6 $4 + 1
+      StrCpy $2 $0 2 $6
+      ${If} $2 == ".."
+        IntOp $6 $4 + 3
+        ${If} $6 >= $1
+          StrCpy $0 "安装路径不能包含相对路径段（..）。"
+          Goto _vid_done
+        ${EndIf}
+        StrCpy $3 $0 1 $6
+        ${If} $3 == "\"
+          StrCpy $0 "安装路径不能包含相对路径段（..）。"
+          Goto _vid_done
+        ${EndIf}
+      ${EndIf}
+      IntOp $6 $4 + 1
+      StrCpy $2 $0 1 $6
+      ${If} $2 == "."
+        IntOp $6 $4 + 2
+        ${If} $6 >= $1
+          StrCpy $0 "安装路径不能包含相对路径段（.）。"
+          Goto _vid_done
+        ${EndIf}
+        StrCpy $3 $0 1 $6
+        ${If} $3 == "\"
+          StrCpy $0 "安装路径不能包含相对路径段（.）。"
+          Goto _vid_done
+        ${EndIf}
+      ${EndIf}
     ${EndIf}
     IntOp $4 $4 + 1
   ${Loop}
@@ -358,8 +391,8 @@ _vid_done:
   Exch $0
 FunctionEnd
 
-; 解析原始 $CMDLINE 中的 /D= 参数：
-; 拦截给 /D= 加引号、把 /S 等参数放在 /D= 后面、或 NSIS 引擎静默回退到默认目录的情况
+; 通过 Win32 GetCommandLineW 读取未经 NSIS exehead 剥除 /D= 的真实原始命令行：
+; 拦截给 /D= 加引号、把 /S 或 /NCRC 放在 /D= 后面、/D= 为空或非法、或 NSIS 引擎静默回退到默认目录的情况
 Function CheckCmdlineDArg
   Push $0
   Push $1
@@ -369,8 +402,14 @@ Function CheckCmdlineDArg
   Push $5
   Push $6
   Push $7
+  Push $R7
 
-  StrCpy $0 "$CMDLINE"
+  StrCpy $R7 "0" ; raw /S intent flag (even if /S was placed after /D= so ${Silent} is false)
+  ; NSIS 3.x 引擎在进入 .onInit 前会截断剥除 $CMDLINE 中的 /D=...，必须调 GetCommandLineW 获取真实命令行
+  System::Call 'kernel32::GetCommandLineW() t .r0'
+  ${If} $0 == ""
+    StrCpy $0 "$CMDLINE"
+  ${EndIf}
   Push $0
   Call TrimWhitespace
   Pop $0
@@ -408,11 +447,47 @@ Function CheckCmdlineDArg
   Call TrimWhitespace
   Pop $1
   StrLen $2 $1
+  ${If} $2 < 2
+    Goto _ccd_done
+  ${EndIf}
+
+  ; 预先检测参数中任意位置是否包含独立 /S（防止参数错序时触发弹窗挂死自动化脚本）
+  StrCpy $3 0
+  ${DoWhile} $3 < $2
+    StrCpy $6 "0"
+    ${If} $3 == 0
+      StrCpy $6 "1"
+    ${Else}
+      IntOp $7 $3 - 1
+      StrCpy $7 $1 1 $7
+      ${If} $7 == " "
+      ${OrIf} $7 == "$\t"
+        StrCpy $6 "1"
+      ${EndIf}
+    ${EndIf}
+    ${If} $6 == "1"
+      StrCpy $7 $1 2 $3
+      ${If} $7 == "/S"
+        IntOp $7 $3 + 2
+        ${If} $7 >= $2
+          StrCpy $R7 "1"
+        ${Else}
+          StrCpy $7 $1 1 $7
+          ${If} $7 == " "
+          ${OrIf} $7 == "$\t"
+            StrCpy $R7 "1"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    IntOp $3 $3 + 1
+  ${Loop}
+
   ${If} $2 < 3
     Goto _ccd_done
   ${EndIf}
 
-  ; 查找独立的 /D= 参数（不区分大小写；前缀必须是参数开头或空白）
+  ; 查找独立的 /D= 参数（NSIS StrCmp 默认不区分大小写；前缀必须是参数开头或空白）
   StrCpy $3 0
   StrCpy $4 ""
   StrCpy $5 "0" ; found flag
@@ -456,7 +531,6 @@ Function CheckCmdlineDArg
       ${If} $6 == "/S"
         IntOp $7 $3 + 3
         ${If} $7 >= $2
-          ; /D=... /S：调用方意图静默但参数顺序错误，绝不弹阻塞框，直接非零中止
           SetErrorLevel 2
           Abort
         ${EndIf}
@@ -492,6 +566,7 @@ Function CheckCmdlineDArg
     StrCpy $6 $4 1 $3
     ${If} $6 == '"'
       ${IfNot} ${Silent}
+      ${AndIf} $R7 != "1"
         MessageBox MB_OK|MB_ICONSTOP "命令行参数 /D= 格式错误：路径两端不能加引号，且 /D= 必须放在命令最后。$\r$\n$\r$\n正确示例：$\r$\nyt-dlp-desktop-setup-win64.exe /S /D=D:\Tools\yt-dlp-desktop"
       ${EndIf}
       SetErrorLevel 2
@@ -500,12 +575,13 @@ Function CheckCmdlineDArg
     IntOp $3 $3 + 1
   ${Loop}
 
-  ; 去除尾部空白与尾部反斜杠后校验是否被 NSIS 引擎静默回退到默认目录
+  ; 去除尾部空白后校验是否为空或非法路径
   Push $4
   Call TrimWhitespace
   Pop $4
   ${If} $4 == ""
     ${IfNot} ${Silent}
+    ${AndIf} $R7 != "1"
       MessageBox MB_OK|MB_ICONSTOP "命令行参数 /D= 不能为空。"
     ${EndIf}
     SetErrorLevel 2
@@ -517,6 +593,7 @@ Function CheckCmdlineDArg
   Pop $6
   ${If} $6 != "OK"
     ${IfNot} ${Silent}
+    ${AndIf} $R7 != "1"
       MessageBox MB_OK|MB_ICONSTOP "命令行指定的安装目录无效：$4$\r$\n$6"
     ${EndIf}
     SetErrorLevel 2
@@ -531,12 +608,14 @@ Function CheckCmdlineDArg
   Pop $7
   StrCmp $6 $7 _ccd_done
   ${IfNot} ${Silent}
+  ${AndIf} $R7 != "1"
     MessageBox MB_OK|MB_ICONSTOP "命令行参数 /D= 未能生效（安装器拒绝静默回退到默认目录）。$\r$\n请确认 /D= 放在命令最后、不加引号并使用合法反斜杠路径。"
   ${EndIf}
   SetErrorLevel 2
   Abort
 
 _ccd_done:
+  Pop $R7
   Pop $7
   Pop $6
   Pop $5
@@ -795,20 +874,39 @@ Section "Uninstall"
   ; 1. 卸载最开始先检测目标目录中运行中进程（尚未删除任何快捷方式、注册表或 Uninstall.exe）
   Call un.EnsureTargetNotRunning
 
-  ; 2. 先删除程序文件与 _internal（绝不触碰 $INSTDIR\downloads 与用户自建文件，也不动 %LOCALAPPDATA%\yt-dlp-desktop）
+  ; 1.5 在删除 yt-dlp.exe 前先原子重命名 _internal 做占用探针：
+  ; 若外部进程锁住 _internal 内任意文件，立刻中止且保留完整旧版 yt-dlp.exe 与卸载入口，绝不造半残安装
+  Push "$INSTDIR\_internal"
+  Call un.GetPathAttrs
+  Pop $0
+  ${If} $0 != -1
+    RMDir /r "$INSTDIR\_internal.uninst_probe"
+    ClearErrors
+    Rename "$INSTDIR\_internal" "$INSTDIR\_internal.uninst_probe"
+    IfErrors _uninst_leftover
+  ${EndIf}
+
+  ; 2. 删除程序文件与已隔离的 _internal.uninst_probe（绝不触碰 $INSTDIR\downloads 与用户自建文件，也不动 %LOCALAPPDATA%\yt-dlp-desktop）
   Delete "$INSTDIR\yt-dlp.exe"
   Delete "$INSTDIR\使用说明.txt"
   Delete "$INSTDIR\创建桌面快捷方式.vbs"
   Delete "$INSTDIR\version.txt"
   Delete "$INSTDIR\yt-dlp.exe.old_bak"
+  RMDir /r "$INSTDIR\_internal.uninst_probe"
   RMDir /r "$INSTDIR\_internal"
   RMDir /r "$INSTDIR\_internal.old_bak"
 
-  ; 3. 校验主程序与 _internal 是否已彻底删净；若仍有残留，保留卸载注册表项与 Uninstall.exe 并中止返回非零
+  ; 3. 校验主程序与 _internal（含探针目录）均已彻底删净；若仍有残留，保留卸载注册表项与 Uninstall.exe 并中止返回非零
   ${If} ${FileExists} "$INSTDIR\yt-dlp.exe"
     Goto _uninst_leftover
   ${EndIf}
   Push "$INSTDIR\_internal"
+  Call un.GetPathAttrs
+  Pop $0
+  ${If} $0 != -1
+    Goto _uninst_leftover
+  ${EndIf}
+  Push "$INSTDIR\_internal.uninst_probe"
   Call un.GetPathAttrs
   Pop $0
   ${If} $0 != -1
