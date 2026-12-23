@@ -580,13 +580,16 @@ def test_default_output_dir_prefers_user_downloads_with_fallback(tmp_path, monke
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setattr(app.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(app, "_windows_downloads_dir", lambda: fake_home / "Downloads")
     d1 = app._default_output_dir()
-    assert d1 == fake_home / "Downloads" / "yt-dlp" and d1.is_dir()
+    assert d1 == fake_home / "Downloads" / "yt-dlp"
+    assert not d1.exists(), "_default_output_dir must be pure and not create directories at import/resolve time"
 
-    # If Downloads path cannot be created (a regular file blocks it), falls back cleanly.
+    # If Downloads path is blocked by a regular file, falls back cleanly without creating dirs.
     bad_home = tmp_path / "blocked_home"
     bad_home.mkdir()
     (bad_home / "Downloads").write_text("file blocks directory", encoding="utf-8")
     monkeypatch.setattr(app.Path, "home", classmethod(lambda cls: bad_home))
+    monkeypatch.setattr(app, "_windows_downloads_dir", lambda: bad_home / "Downloads")
     d2 = app._default_output_dir()
-    assert d2.is_dir() and d2 != bad_home / "Downloads" / "yt-dlp"
+    assert d2 != bad_home / "Downloads" / "yt-dlp" and d2.name == "downloads"

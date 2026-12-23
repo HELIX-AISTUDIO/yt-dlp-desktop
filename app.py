@@ -5,6 +5,10 @@ from __future__ import annotations
 import base64
 import contextlib
 import ctypes
+try:
+    import ctypes.wintypes as _wintypes
+except Exception:  # noqa: BLE001
+    _wintypes = None
 import hashlib
 import hmac
 import json
@@ -133,22 +137,56 @@ ROOT = _find_root() or _app_dir()
 YTDLP = _resolve_bin("yt-dlp.exe")
 FFMPEG = _resolve_bin("ffmpeg.exe")
 FFMPEG_DIR = (FFMPEG.parent if FFMPEG else (YTDLP.parent if YTDLP else ROOT))
-def _default_output_dir():
-    """Default download folder for new users: system Downloads\\yt-dlp (fallback to app-local downloads)."""
-    candidates = [
-        Path.home() / "Downloads" / "yt-dlp",
-        (_app_dir() / "downloads") if _BUNDLED else ((_find_root() or _app_dir()) / "downloads"),
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
     ]
-    for base in candidates:
+
+
+def _windows_downloads_dir() -> Path:
+    """Resolve the user's real Downloads folder via SHGetKnownFolderPath(FOLDERID_Downloads)."""
+    if os.name == "nt":
         try:
-            base.mkdir(parents=True, exist_ok=True)
-            probe = base / ".write_test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink(missing_ok=True)
-            return base
+            shell32 = ctypes.windll.shell32
+            ole32 = ctypes.windll.ole32
+            # FOLDERID_Downloads = {374DE290-123F-4565-9164-39C4925E467B}
+            folder_id = _GUID(
+                0x374DE290, 0x123F, 0x4565,
+                (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B),
+            )
+            ptr = ctypes.c_void_p()
+            fn = shell32.SHGetKnownFolderPath
+            fn.argtypes = [ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            fn.restype = ctypes.c_long
+            ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            ole32.CoTaskMemFree.restype = None
+            hr = fn(ctypes.byref(folder_id), 0, None, ctypes.byref(ptr))
+            try:
+                if hr == 0 and ptr.value:
+                    val = ctypes.wstring_at(ptr.value).strip()
+                    if val:
+                        return Path(val)
+            finally:
+                if ptr.value:
+                    ole32.CoTaskMemFree(ptr)
         except Exception:  # noqa: BLE001
-            continue
-    return Path.home() / "Downloads" / "yt-dlp"
+            pass
+    return Path.home() / "Downloads"
+
+
+def _default_output_dir() -> Path:
+    """Pure path resolver for new users' default download folder (no disk writes at import time)."""
+    dl_dir = _windows_downloads_dir()
+    primary = dl_dir / "yt-dlp"
+    try:
+        if (dl_dir.exists() and not dl_dir.is_dir()) or (primary.exists() and not primary.is_dir()):
+            return (_app_dir() / "downloads") if _BUNDLED else ((_find_root() or _app_dir()) / "downloads")
+    except OSError:
+        pass
+    return primary
 
 
 DEFAULT_OUTPUT_DIR = _default_output_dir()
@@ -1094,7 +1132,16 @@ ERROR_HINTS = [
     ("could not copy chrome cookie database",
      "浏览器正在运行，Cookie 文件被占用：请关闭浏览器后重试，或改用 cookies.txt 方式。"),
     ("failed to decrypt", "浏览器对 Cookie 做了加密保护，无法直接读取：请改用 cookies.txt 方式。"),
-    ("could not find", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("could not find chrome cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("could not find chromium cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("could not find edge cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("could not find brave cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("could not find opera cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("could not find vivaldi cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("could not find firefox cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("could not find firefox", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
+    ("cookie database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
     ("no cookies found", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
     ("failed to get cookies", "读取浏览器 Cookie 失败：请关闭浏览器后重试，或改用 cookies.txt。"),
     ("unsupported url", "该链接不受支持：yt-dlp 没有对应站点的解析器，页面中也没有可抓取的视频流。"),
@@ -1113,6 +1160,8 @@ ERROR_HINTS = [
     ("requested format is not available", "所选清晰度不可用，请换一个清晰度或选择「最佳画质（自动）」。"),
     ("http error 403", "服务器拒绝访问（403）：可能需要登录 Cookie，或该链接已失效。"),
     ("http error 429", "请求过于频繁（429），请稍后再试。"),
+    ("http error 412", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
+    ("precondition failed", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
     ("http error 404", "资源不存在（404）：链接可能已失效。"),
     ("http error 407", "代理认证失败（407）：请检查代理账号、密码与类型。"),
     ("proxy authentication", "代理认证失败：请检查代理账号、密码与类型。"),
@@ -1137,6 +1186,18 @@ ERROR_HINTS = [
 ]
 
 
+LOGIN_ERROR_KEYS = (
+    "sign in to confirm", "please sign in", "login required", "sign in if you", "you need to log in",
+    "not a bot", "private video", "this video is private", "members-only", "members only",
+    "could not copy chrome cookie database", "failed to decrypt",
+    "could not find chrome cookies database", "could not find chromium cookies database",
+    "could not find edge cookies database", "could not find brave cookies database",
+    "could not find opera cookies database", "could not find vivaldi cookies database",
+    "could not find firefox cookies database", "could not find firefox",
+    "no cookies found", "failed to get cookies", "cookie database", "cookies database",
+)
+
+
 def classify_error(text):
     raw = strip_ansi(text or "")
     low = raw.lower()
@@ -1148,10 +1209,6 @@ def classify_error(text):
     if not friendly:
         friendly = "解析/下载失败，请查看下方详情。"
     kind, action = "other", ""
-    login_keys = ("sign in to confirm", "please sign in", "login required", "sign in if you",
-                  "you need to log in", "not a bot", "private video", "this video is private",
-                  "members-only", "members only", "no cookies found", "failed to decrypt",
-                  "could not copy chrome cookie database", "failed to get cookies", "cookie database")
     if any(k in low for k in ("drm", "protected by drm")):
         kind, action = "drm", ""
     elif any(k in low for k in ("not available in your country", "blocked it in your country",
@@ -1162,19 +1219,21 @@ def classify_error(text):
         kind, action = "proxy", "proxy"
     elif any(k in low for k in ("http error 429", "too many requests", "rate limit", "rate-limit")):
         kind, action = "rate", "retry"
+    elif any(k in low for k in ("http error 412", "precondition failed")):
+        kind, action = "network", "retry"
     elif "unsupported url" in low:
         kind, action = "unsupported", ""
     elif any(k in low for k in ("no space left", "disk full", "not enough space", "errno 28")):
         kind, action = "disk", "output"
     elif any(k in low for k in ("this live event will begin", "premieres in", "is not yet available")):
-        kind, action = "live", ""
-    elif any(k in low for k in login_keys):
+        kind, action = "live", "retry"
+    elif any(k in low for k in LOGIN_ERROR_KEYS):
         kind, action = "login", "login"
     elif any(k in low for k in ("http error 403", "http error 401")):
         kind, action = "forbidden", "retry"
     elif any(k in low for k in ("http error 404", "video unavailable", "removed by the uploader",
                                  "has been removed", "does not exist")):
-        kind, action = "notfound", ""
+        kind, action = "notfound", "retry"
     elif any(k in low for k in ("requested format is not available", "no video formats found")):
         kind, action = "format", "retry"
     elif any(k in low for k in ("timed out", "timeout", "unable to download webpage", "failed to resolve",
@@ -1187,13 +1246,6 @@ def classify_error(text):
 def friendly_error(text):
     info = classify_error(text)
     return info["friendly"], info["detail"]
-
-
-LOGIN_ERROR_KEYS = (
-    "sign in to confirm", "please sign in", "login required", "sign in if you", "you need to log in",
-    "not a bot", "private video", "this video is private", "could not copy chrome cookie database",
-    "failed to decrypt", "could not find", "no cookies found", "failed to get cookies", "cookie database",
-)
 
 
 def is_login_error(text):
@@ -1220,6 +1272,43 @@ STAGE_NAMES = {
     "ModifyChapters": "正在处理章节…",
     "SplitChapters": "正在切分章节…",
 }
+
+
+DISK_MIN_FREE_BYTES = 100 * 1024 * 1024
+
+
+def _existing_ancestor(path):
+    try:
+        p = Path(str(path))
+        if p.exists():
+            return p if p.is_dir() else p.parent
+        for parent in p.parents:
+            if parent.exists():
+                return parent
+    except OSError:
+        pass
+    return None
+
+
+def _check_disk_space(out_dir, expected_bytes=0):
+    """Pre-check free space on target drive before launching yt-dlp.
+    Returns (ok, free_bytes, required_bytes). If disk_usage fails unexpectedly, fails open (ok=True).
+    """
+    try:
+        exp = max(0, int(float(expected_bytes or 0)))
+    except Exception:  # noqa: BLE001
+        exp = 0
+    required = (int(exp * 1.1) + DISK_MIN_FREE_BYTES) if exp > 0 else DISK_MIN_FREE_BYTES
+    probe = _existing_ancestor(out_dir) if out_dir else None
+    if probe is None:
+        return True, 0, required
+    try:
+        usage = shutil.disk_usage(probe)
+        free = int(usage.free)
+        return (free >= required), free, required
+    except Exception as e:  # noqa: BLE001
+        log("disk space check failed:", str(e)[:120])
+        return True, 0, required
 
 
 class DownloadManager:
@@ -1329,6 +1418,17 @@ class DownloadManager:
         jid = uuid.uuid4().hex[:10]
         mode = spec.get("mode") if spec.get("mode") in ("video", "audio", "subs", "thumb") else "video"
         default_label = {"audio": "音频", "subs": "仅字幕", "thumb": "仅封面"}.get(mode, "最佳画质")
+        est_size = 0
+        for size_key in ("expected_bytes", "filesize", "size", "filesize_approx"):
+            raw_sz = spec.get(size_key)
+            if raw_sz:
+                try:
+                    iv = int(float(raw_sz))
+                    if iv > 0:
+                        est_size = iv
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
         job = {
             "id": jid,
             "url": url,
@@ -1341,6 +1441,7 @@ class DownloadManager:
             "subtitles": bool(spec.get("subtitles")),
             "sections": str(spec.get("sections") or "").strip()[:40],
             "extractor": str(spec.get("extractor") or "")[:100],
+            "expected_bytes": est_size,
             "status": "queued",
             "stage": "",
             "percent": 0.0,
@@ -1381,7 +1482,7 @@ class DownloadManager:
             if j.get("status") in ("paused", "error", "canceled"):
                 return jid if self.resume_job(jid) else None
             spec = {k: j.get(k) for k in ("url", "title", "uploader", "thumbnail", "mode",
-                                          "selector", "quality_label", "subtitles", "sections", "extractor")}
+                                          "selector", "quality_label", "subtitles", "sections", "extractor", "expected_bytes")}
         return self.add_job(spec)
 
     def cancel_job(self, jid):
@@ -1573,6 +1674,19 @@ class DownloadManager:
         for p in procs:
             _terminate_process(p)
 
+    def _cleanup_job_partials_locked(self, jid, job):
+        target = job.get("_tmp_target")
+        if not target:
+            return 0
+        shared = any(
+            k != jid and isinstance(o, dict) and o.get("_tmp_target") == target
+            and o.get("status") in ("running", "queued")
+            for k, o in self.jobs.items()
+        )
+        if shared:
+            return 0
+        return _cleanup_partial_files(target, since=job.get("started") or 0)
+
     def _run_job(self, jid):
         with self.lock:
             job = self.jobs.get(jid)
@@ -1584,6 +1698,32 @@ class DownloadManager:
         proc = None
         try:
             cmd = self.api.build_download_cmd(job)
+            with self.lock:
+                if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
+                    return
+                expected_bytes = 0 if job.get("mode") in ("subs", "thumb") else int(job.get("expected_bytes") or 0)
+            out_dir = (getattr(self.api, "_settings", None) or {}).get("output_dir") or DEFAULT_OUTPUT_DIR
+            ok_space, free_b, need_b = _check_disk_space(out_dir, expected_bytes=expected_bytes)
+            if not ok_space:
+                msg = (
+                    f"磁盘空间不足：目标盘剩余约 {human_size(free_b)}，预计至少需要 {human_size(need_b)}。"
+                    "请清理磁盘或到设置中更改保存位置。"
+                )
+                with self.lock:
+                    job["status"] = "error"
+                    job["error"] = msg
+                    job["detail"] = f"output_dir={_redact_text(str(out_dir))}\nfree={free_b}\nrequired={need_b}"
+                    job["error_kind"] = "disk"
+                    job["error_action"] = "settings"
+                    job["stage"] = ""
+                    job["speed"] = ""
+                    job["eta"] = ""
+                    self._persist_locked()
+                try:
+                    self.api._tray_notify("下载失败", msg)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
             log("RUN", subprocess.list2cmdline(cmd))
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
@@ -1664,14 +1804,7 @@ class DownloadManager:
                     job["speed"] = ""
                     job["eta"] = ""
                     job["percent"] = 0.0
-                    target = job.get("_tmp_target")
-                    shared = bool(target) and any(
-                        k != jid and isinstance(o, dict) and o.get("_tmp_target") == target
-                        and o.get("status") in ("running", "queued")
-                        for k, o in self.jobs.items()
-                    )
-                    if not shared:
-                        _cleanup_partial_files(target, since=job.get("started") or 0)
+                    self._cleanup_job_partials_locked(jid, job)
                 elif job.get("_pause"):
                     job["status"] = "paused"
                     job["stage"] = "已暂停（可点击继续续传）"
@@ -1708,6 +1841,7 @@ class DownloadManager:
                         job["status"] = "error"
                         job["error"] = cls["friendly"]
                         job["stage"] = ""
+                        self._cleanup_job_partials_locked(jid, job)
                         notify = ("下载失败", job["error"])
                 self._persist_locked()
             if notify:
@@ -1731,6 +1865,8 @@ class DownloadManager:
                 job["error_kind"] = "other"
                 job["error_action"] = ""
                 job["stage"] = ""
+                if not job.get("_pause") and not job.get("_cancel"):
+                    self._cleanup_job_partials_locked(jid, job)
         finally:
             if proc is not None and proc.poll() is None:
                 _terminate_process(proc)
@@ -2322,7 +2458,6 @@ def _read_clipboard_text():
     if os.name != "nt":
         return ""
     try:
-        import ctypes
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         user32.OpenClipboard.argtypes = [ctypes.c_void_p]
@@ -2472,17 +2607,76 @@ def _ver_key(v):
     return tuple(nums)
 
 
+_UNINSTALL_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\yt-dlp-desktop"
+
+
 def _update_manifest_urls():
     urls = [
         f"https://github.com/{UPDATE_REPO}/releases/latest/download/version.json",
         f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/version.json",
-        f"https://cdn.jsdelivr.net/gh/{UPDATE_REPO}@latest/version.json",
         f"https://cdn.jsdelivr.net/gh/{UPDATE_REPO}@main/version.json",
     ]
     override = (os.environ.get("YTDLP_UPDATE_MANIFEST_URL") or "").strip()
     if override.startswith("https://"):
         urls.insert(0, override)
     return urls
+
+
+def _is_primary_manifest_url(url):
+    return str(url or "").strip() == f"https://github.com/{UPDATE_REPO}/releases/latest/download/version.json"
+
+
+def _probe_update_url_reachable(url, timeout=5):
+    """Lightweight HEAD reachability check for update_url without following external redirects.
+    Returns True (2xx/3xx confirmed), False (explicit 404/410 missing asset), or None (network inconclusive)."""
+    if not _valid_update_url(url):
+        return False
+    curl = _curl_exe()
+    if curl:
+        try:
+            p = subprocess.run(
+                [curl, "-sS", "-I", "--proto", "=https",
+                 "--connect-timeout", "3", "--max-time", str(max(3, min(timeout, 6))),
+                 "-o", os.devnull, "-w", "%{http_code}",
+                 "-A", f"yt-dlp-desktop/{APP_VERSION}", url],
+                capture_output=True, timeout=timeout + 4, creationflags=CREATE_NO_WINDOW,
+            )
+            code_txt = (p.stdout or b"").decode("ascii", "ignore").strip()
+            if code_txt.isdigit():
+                code = int(code_txt)
+                if code in (200, 206, 301, 302, 303, 307, 308):
+                    return True
+                if code in (404, 410):
+                    return False
+        except Exception as e:  # noqa: BLE001
+            log("curl probe update_url failed:", str(e)[:80])
+    try:
+        import urllib.error
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        req = urllib.request.Request(url, method="HEAD", headers={
+            "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
+            "Cache-Control": "no-cache",
+        })
+        try:
+            with opener.open(req, timeout=max(3, min(timeout, 5))) as r:
+                status = int(getattr(r, "status", 0) or r.getcode() or 0)
+                if status in (200, 206, 301, 302, 303, 307, 308):
+                    return True
+                if status in (404, 410):
+                    return False
+        except urllib.error.HTTPError as he:
+            if he.code in (301, 302, 303, 307, 308):
+                return True
+            if he.code in (404, 410):
+                return False
+    except Exception as e:  # noqa: BLE001
+        log("urllib probe update_url failed:", str(e)[:90])
+    return None
 
 
 def _curl_exe():
@@ -2553,14 +2747,19 @@ def _validate_manifest_fields(info):
 
 def _fetch_update_manifest():
     """Fetch the newest manifest: curl.exe first (fast schannel TLS), urllib as fallback.
-    Only HTTPS sources with complete, valid fields are accepted."""
+    Only HTTPS sources with complete, valid fields are accepted.
+    Non-primary sources advertising a newer version are probed against update_url to reject stale 404 ghost tags."""
     last_err = "network unavailable"
     urls = _update_manifest_urls()
+    rejected_urls = set()
+    unverified_fallback = None
     t0 = time.time()
     for _pass in range(2):
         for url in urls:
+            if url in rejected_urls:
+                continue
             if time.time() - t0 > 14:
-                return None, last_err
+                return unverified_fallback if unverified_fallback else (None, last_err)
             raw = _curl_bytes(url, timeout=7) or _urllib_bytes(url, timeout=4)
             if not raw:
                 continue
@@ -2573,7 +2772,21 @@ def _fetch_update_manifest():
             if err:
                 last_err = err
                 continue
+            latest = str(data.get("version") or "").strip()
+            if not _is_primary_manifest_url(url) and _ver_key(latest) > _ver_key(APP_VERSION):
+                reachable = _probe_update_url_reachable(data.get("update_url"), timeout=5)
+                if reachable is False:
+                    log("rejecting manifest with missing update_url (404/410):", url, latest)
+                    last_err = "manifest asset unreachable (404)"
+                    rejected_urls.add(url)
+                    continue
+                if reachable is None:
+                    if unverified_fallback is None:
+                        unverified_fallback = (data, url)
+                    continue
             return data, url
+    if unverified_fallback is not None:
+        return unverified_fallback
     return None, last_err
 
 
@@ -2656,35 +2869,331 @@ def _http_download(url, progress=None, timeout=600, max_bytes=160 * 1024 * 1024,
         return data
 
 
+def _sync_uninstall_display_version(version=None, exe_path=None):
+    """Update HKCU Uninstall DisplayVersion ONLY if the uninstall key already exists
+    and its InstallLocation matches the current executable's directory (never creates keys)."""
+    if os.name != "nt":
+        return False
+    ver = str(APP_VERSION if version is None else version).strip().lstrip("vV")
+    exe = str(_app_exe() if exe_path is None else exe_path).strip()
+    if not ver or not _valid_version(ver) or not exe:
+        return False
+    try:
+        cur_dir = os.path.normcase(os.path.normpath(os.path.abspath(str(Path(exe).parent))))
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            _UNINSTALL_REG_KEY,
+            0,
+            winreg.KEY_READ | winreg.KEY_SET_VALUE,
+        ) as k:
+            try:
+                loc, _t = winreg.QueryValueEx(k, "InstallLocation")
+            except FileNotFoundError:
+                return False
+            loc_str = str(loc or "").strip().strip('"')
+            if not loc_str:
+                return False
+            reg_dir = os.path.normcase(os.path.normpath(os.path.abspath(loc_str)))
+            if reg_dir != cur_dir:
+                return False
+            try:
+                cur_disp, _dt = winreg.QueryValueEx(k, "DisplayVersion")
+                if str(cur_disp or "").strip() == ver:
+                    return True
+            except FileNotFoundError:
+                pass
+            winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, ver)
+            log("synced HKCU Uninstall DisplayVersion ->", ver)
+            return True
+    except FileNotFoundError:
+        return False
+    except Exception as e:  # noqa: BLE001
+        log("sync uninstall DisplayVersion failed:", str(e)[:100])
+        return False
+
+
 def _pending_update_guard(api):
-    """If an update was applied but the app version did not change, stop re-prompting that version."""
+    """Startup update guard:
+    1) Sync HKCU Uninstall DisplayVersion for packaged installs whose InstallLocation matches;
+    2) Surface and consume one-shot last_update_error.txt produced by apply_update.ps1 rollbacks;
+    3) Detect pending_version.txt when an update did not advance APP_VERSION and pause re-prompting."""
+    try:
+        exe = _app_exe()
+        if exe:
+            _sync_uninstall_display_version(APP_VERSION, exe)
+    except Exception as e:  # noqa: BLE001
+        log("uninstall DisplayVersion sync error:", str(e)[:100])
+
+    consumed_err = False
+    try:
+        ef = DATA_DIR / "updates" / "last_update_error.txt"
+        if ef.is_file():
+            raw_err = ""
+            try:
+                raw_err = ef.read_text(encoding="utf-8-sig", errors="replace")
+            finally:
+                try:
+                    ef.unlink(missing_ok=True)
+                except Exception as ue:  # noqa: BLE001
+                    log("remove last_update_error.txt failed:", str(ue)[:80])
+            clean_err = re.sub(r"\s+", " ", raw_err).strip()
+            safe_err = _redact_text(clean_err)[:160].strip()
+            if safe_err.startswith("ROLLBACK_FAILED:"):
+                detail = safe_err[len("ROLLBACK_FAILED:"):].strip()
+                msg = (
+                    f"上次自动更新失败且回滚未完成，如程序异常请重新安装：{detail}"
+                    if detail else "上次自动更新失败且回滚未完成，如程序异常请重新安装。"
+                )
+            else:
+                msg = (
+                    f"上次自动更新失败并已自动回滚到原版本：{safe_err}"
+                    if safe_err else "上次自动更新失败并已自动回滚到原版本，请稍后重试。"
+                )
+            log("consumed last_update_error:", safe_err or "(empty)")
+            api._set_update(phase="error", message=msg)
+            consumed_err = True
+    except Exception as e:  # noqa: BLE001
+        log("last update error guard failed:", str(e)[:100])
+
     try:
         pf = DATA_DIR / "updates" / "pending_version.txt"
         if not pf.is_file():
             return
-        pending = pf.read_text(encoding="utf-8", errors="replace").strip()
-        try:
-            pf.unlink()
-        except Exception:  # noqa: BLE001
-            pass
+        pending = pf.read_text(encoding="utf-8-sig", errors="replace").strip().lstrip("vV")
         if pending and _ver_key(pending) > _ver_key(APP_VERSION):
+            try:
+                pf.unlink(missing_ok=True)
+            except Exception as ue:  # noqa: BLE001
+                log("remove pending_version.txt failed:", str(ue)[:80])
             log("pending update did not change app version:", pending)
             s = dict(api._settings)
             s["update_skipped_version"] = pending
             api._settings = s
             if save_settings_file(s):
                 _restrict_acl(SETTINGS_PATH)
-            api._set_update(phase="error", message=f"更新后版本未变化（仍为 v{APP_VERSION}），已暂停对该版本的更新提示。")
+            if not consumed_err:
+                api._set_update(phase="error", message=f"更新后版本未变化（仍为 v{APP_VERSION}），已暂停对该版本的更新提示。")
+        else:
+            # Current app is already at or newer than pending_version.
+            # Keep very fresh markers briefly while the updater's liveness window finishes; clean stale markers.
+            try:
+                age = time.time() - pf.stat().st_mtime
+                if age >= 60:
+                    pf.unlink(missing_ok=True)
+            except Exception as ue:  # noqa: BLE001
+                log("cleanup stale pending_version.txt failed:", str(ue)[:80])
     except Exception as e:  # noqa: BLE001
         log("pending update guard failed:", str(e)[:100])
 
 
-def _window_process_path(hwnd):
+MIN_WINDOW_WIDTH = 1000
+MIN_WINDOW_HEIGHT = 640
+DEFAULT_WINDOW_WIDTH = 1260
+DEFAULT_WINDOW_HEIGHT = 860
+WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/"
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+def _get_monitor_work_areas():
+    """Collect rcWork rectangles of all active monitors on Windows (primary first)."""
     if os.name != "nt":
+        return []
+    monitors = []
+    try:
+        user32 = ctypes.windll.user32
+        MonitorEnumProc = ctypes.WINFUNCTYPE(
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_RECT), ctypes.c_void_p
+        )
+
+        def _cb(hmon, _hdc, _lprc, _lparam):
+            try:
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    rc = mi.rcWork
+                    if rc.right > rc.left and rc.bottom > rc.top:
+                        monitors.append({
+                            "left": int(rc.left),
+                            "top": int(rc.top),
+                            "right": int(rc.right),
+                            "bottom": int(rc.bottom),
+                            "primary": bool(mi.dwFlags & 1),
+                        })
+            except Exception:  # noqa: BLE001
+                pass
+            return 1
+
+        user32.EnumDisplayMonitors(None, None, MonitorEnumProc(_cb), 0)
+    except Exception as e:  # noqa: BLE001
+        log("EnumDisplayMonitors failed:", repr(e))
+    if not monitors:
+        try:
+            user32 = ctypes.windll.user32
+            rc = _RECT()
+            if user32.SystemParametersInfoW(48, 0, ctypes.byref(rc), 0) and rc.right > rc.left and rc.bottom > rc.top:
+                monitors.append({
+                    "left": int(rc.left), "top": int(rc.top),
+                    "right": int(rc.right), "bottom": int(rc.bottom), "primary": True,
+                })
+        except Exception:  # noqa: BLE001
+            pass
+    if not monitors:
+        try:
+            user32 = ctypes.windll.user32
+            sw, sh = int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+            if sw > 0 and sh > 0:
+                monitors.append({"left": 0, "top": 0, "right": sw, "bottom": sh, "primary": True})
+        except Exception:  # noqa: BLE001
+            pass
+    monitors.sort(key=lambda m: 0 if m.get("primary") else 1)
+    return monitors
+
+
+def _clamp_window_geom(geom, monitors, default_w=DEFAULT_WINDOW_WIDTH, default_h=DEFAULT_WINDOW_HEIGHT,
+                       min_w=MIN_WINDOW_WIDTH, min_h=MIN_WINDOW_HEIGHT):
+    """Validate & clamp saved/default window geometry against monitor rcWork rectangles.
+
+    Supports negative coordinates on secondary monitors (e.g. left monitor), requires visible
+    intersection >= 240x160 and title bar top inside [rcWork.top, rcWork.bottom - 60], and falls
+    back to centered on the primary monitor's rcWork when invalid or absent.
+    """
+    norm = []
+    for idx, m in enumerate(monitors or []):
+        try:
+            if isinstance(m, dict):
+                left, top = int(m["left"]), int(m["top"])
+                right, bottom = int(m["right"]), int(m["bottom"])
+                pri = bool(m.get("primary", idx == 0))
+            elif isinstance(m, (tuple, list)) and len(m) >= 4:
+                left, top, right, bottom = int(m[0]), int(m[1]), int(m[2]), int(m[3])
+                pri = (idx == 0)
+            else:
+                continue
+            if right > left and bottom > top:
+                norm.append({"left": left, "top": top, "right": right, "bottom": bottom, "primary": pri})
+        except Exception:  # noqa: BLE001
+            continue
+
+    g = geom if isinstance(geom, dict) else {}
+    try:
+        gw = int(g.get("width") or 0)
+        gh = int(g.get("height") or 0)
+    except Exception:  # noqa: BLE001
+        gw, gh = 0, 0
+    if gw >= min_w and gh >= min_h:
+        cand_w, cand_h = min(gw, 5000), min(gh, 3500)
+    else:
+        cand_w, cand_h = int(default_w), int(default_h)
+
+    if not norm:
+        return {"width": cand_w, "height": cand_h, "x": None, "y": None}
+
+    primary = next((m for m in norm if m["primary"]), norm[0])
+
+    gx_raw, gy_raw = g.get("x"), g.get("y")
+    has_pos = gx_raw is not None and gy_raw is not None
+    gx = gy = None
+    if has_pos:
+        try:
+            gx, gy = int(gx_raw), int(gy_raw)
+        except Exception:  # noqa: BLE001
+            has_pos = False
+
+    if has_pos:
+        best = None
+        best_area = 0
+        for m in norm:
+            work_w = m["right"] - m["left"]
+            work_h = m["bottom"] - m["top"]
+            fit_w = min(cand_w, work_w)
+            fit_h = min(cand_h, work_h)
+            if not (m["top"] <= gy <= m["bottom"] - 60):
+                continue
+            inter_w = min(gx + fit_w, m["right"]) - max(gx, m["left"])
+            inter_h = min(gy + fit_h, m["bottom"]) - max(gy, m["top"])
+            if inter_w >= 240 and inter_h >= 160:
+                area = inter_w * inter_h
+                if area > best_area:
+                    best_area = area
+                    best = (fit_w, fit_h, gx, gy)
+        if best is not None:
+            return {"width": int(best[0]), "height": int(best[1]), "x": int(best[2]), "y": int(best[3])}
+
+    p_w = primary["right"] - primary["left"]
+    p_h = primary["bottom"] - primary["top"]
+    win_w = min(cand_w, p_w)
+    win_h = min(cand_h, p_h)
+    win_x = primary["left"] + max(0, (p_w - win_w) // 2)
+    win_y = primary["top"] + max(0, (p_h - win_h) // 2)
+    return {"width": int(win_w), "height": int(win_h), "x": int(win_x), "y": int(win_y)}
+
+
+def _show_webview2_dialog(title, message, offer_download=True):
+    """Show a native Windows MessageBoxW dialog (safe when sys.stderr is None)."""
+    res = 0
+    if os.name == "nt":
+        try:
+            # MB_OKCANCEL(0x1) | MB_ICONWARNING(0x30) | MB_SETFOREGROUND(0x10000)
+            flags = (0x00000001 if offer_download else 0x00000000) | 0x00000030 | 0x00010000
+            res = int(ctypes.windll.user32.MessageBoxW(None, str(message), str(title), flags) or 0)
+        except Exception as e:  # noqa: BLE001
+            log("MessageBoxW failed:", repr(e))
+            res = 0
+    if offer_download and res == 1:  # IDOK == 1
+        try:
+            webbrowser.open(WEBVIEW2_DOWNLOAD_URL)
+        except Exception as e:  # noqa: BLE001
+            log("open WebView2 download URL failed:", repr(e))
+    return res
+
+
+def _show_single_instance_notice():
+    """Inform the user when another instance holds the mutex but could not be brought to foreground."""
+    if os.name != "nt":
+        return 0
+    try:
+        # MB_OK(0x0) | MB_ICONINFORMATION(0x40) | MB_SETFOREGROUND(0x10000)
+        return int(ctypes.windll.user32.MessageBoxW(
+            None,
+            f"{APP_NAME} 已在运行中，但未能自动唤醒主窗口。\n请查看系统托盘图标并右键点击「显示主窗口」。",
+            f"{APP_NAME} 已在运行",
+            0x00010040,
+        ) or 0)
+    except Exception as e:  # noqa: BLE001
+        log("single instance notice dialog failed:", repr(e))
+        return 0
+
+
+def _main_hwnd_file() -> Path:
+    return DATA_DIR / "main_window.hwnd"
+
+
+def _window_process_path(hwnd):
+    if os.name != "nt" or _wintypes is None:
         return ""
     try:
-        import ctypes
-        import ctypes.wintypes as wt
+        wt = _wintypes
         user32 = ctypes.windll.user32
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
@@ -2711,35 +3220,145 @@ def _window_process_path(hwnd):
     return ""
 
 
+def _record_main_hwnd(hwnd=None):
+    """Best-effort record the main window HWND to DATA_DIR for fast tray-hidden reactivation."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        target_hwnd = int(hwnd or 0)
+        if not target_hwnd and _wintypes is not None:
+            my_pid = os.getpid()
+            found = []
+            EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _cb(h, _lp):
+                try:
+                    pid = _wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                    if pid.value == my_pid:
+                        n = user32.GetWindowTextLengthW(h)
+                        if n:
+                            buf = ctypes.create_unicode_buffer(n + 1)
+                            user32.GetWindowTextW(h, buf, n + 1)
+                            title = (buf.value or "").strip()
+                            if title == APP_NAME and not title.startswith("登录 · "):
+                                found.append(int(h))
+                except Exception:  # noqa: BLE001
+                    pass
+                return True
+
+            user32.EnumWindows(EnumProc(_cb), 0)
+            if found:
+                target_hwnd = found[0]
+        if target_hwnd > 0:
+            me = os.path.normcase(os.path.abspath(_app_exe() or sys.executable))
+            payload = {"hwnd": target_hwnd, "pid": os.getpid(), "exe": me}
+            _main_hwnd_file().write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            return True
+    except Exception as e:  # noqa: BLE001
+        log("record main hwnd failed:", repr(e))
+    return False
+
+
+def _clear_main_hwnd():
+    try:
+        p = _main_hwnd_file()
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("pid") not in (None, os.getpid()):
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            p.unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001
+        log("clear main hwnd failed:", repr(e))
+
+
+def _is_matching_main_window(user32, hwnd, me):
+    """Verify hwnd is a main window of the same executable (allows hidden tray windows, excludes login helpers)."""
+    try:
+        if not hwnd:
+            return False
+        is_win = getattr(user32, "IsWindow", None)
+        if callable(is_win) and not is_win(hwnd):
+            return False
+        n = user32.GetWindowTextLengthW(hwnd)
+        if not n:
+            return False
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        title = (buf.value or "").strip()
+        if title.startswith("登录 · ") or title != APP_NAME:
+            return False
+        exe = _window_process_path(hwnd)
+        return bool(exe) and os.path.normcase(os.path.abspath(exe)) == me
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _restore_and_focus_hwnd(user32, hwnd):
+    """Restore a hidden (tray) or minimized window and bring it to foreground."""
+    SW_SHOW = 5
+    SW_RESTORE = 9
+    vis_fn = getattr(user32, "IsWindowVisible", None)
+    is_visible = bool(vis_fn(hwnd)) if callable(vis_fn) else True
+    if not is_visible:
+        user32.ShowWindow(hwnd, SW_SHOW)
+    user32.ShowWindow(hwnd, SW_RESTORE)
+    user32.SetForegroundWindow(hwnd)
+
+
 def _activate_existing_instance():
     try:
-        import ctypes
         user32 = ctypes.windll.user32
-        found = []
         me = os.path.normcase(os.path.abspath(_app_exe() or sys.executable))
+
+        # Fast path: check recorded main window HWND in DATA_DIR (still strictly validated).
+        try:
+            hp = _main_hwnd_file()
+            if hp.is_file():
+                data = json.loads(hp.read_text(encoding="utf-8"))
+                rec_hwnd = int((data or {}).get("hwnd") or 0) if isinstance(data, dict) else 0
+                if rec_hwnd > 0 and _is_matching_main_window(user32, rec_hwnd, me):
+                    _restore_and_focus_hwnd(user32, rec_hwnd)
+                    return True
+        except Exception as e:  # noqa: BLE001
+            log("activate via recorded hwnd failed:", repr(e))
+
+        # Fallback: EnumWindows across ALL top-level windows (including hidden tray windows),
+        # strictly matching APP_NAME & same executable and excluding "登录 · " windows.
+        found = []
         EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
         def _cb(hwnd, lparam):
-            if user32.IsWindowVisible(hwnd):
-                n = user32.GetWindowTextLengthW(hwnd)
-                if n:
-                    buf = ctypes.create_unicode_buffer(n + 1)
-                    user32.GetWindowTextW(hwnd, buf, n + 1)
-                    title = (buf.value or "").strip()
-                    if title == APP_NAME or title.startswith("登录 · "):
-                        exe = _window_process_path(hwnd)
-                        if exe and os.path.normcase(os.path.abspath(exe)) == me:
-                            found.append(hwnd)
+            if _is_matching_main_window(user32, hwnd, me):
+                found.append(hwnd)
             return True
 
         user32.EnumWindows(EnumProc(_cb), 0)
         for hwnd in found:
-            user32.ShowWindow(hwnd, 9)
-            user32.SetForegroundWindow(hwnd)
+            _restore_and_focus_hwnd(user32, hwnd)
             return True
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        log("activate existing instance failed:", repr(e))
     return False
+
+
+def _cleanup_on_exit(api):
+    """Run each shutdown cleanup step independently so one failure never skips the rest."""
+    for step_name, fn in (
+        ("pause_all_for_exit", lambda: api._manager.pause_all_for_exit()),
+        ("kill_all", lambda: api._manager.kill_all()),
+        ("embedded_login_cancel", lambda: api.embedded_login_cancel()),
+        ("tray_stop", lambda: api._tray_stop()),
+        ("clear_main_hwnd", _clear_main_hwnd),
+    ):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            log(f"exit cleanup {step_name} failed:", repr(e))
 
 
 class Api:
@@ -2748,6 +3367,7 @@ class Api:
         self._cdp_port = 0
         self._login_state = None
         self._login_lock = threading.RLock()
+        self._login_epoch = 0
         self._clip_ignored = set()
         self._clip_session_ignored = set()
         self._update_lock = threading.RLock()
@@ -2787,21 +3407,52 @@ class Api:
         try:
             time.sleep(25)
             upd = DATA_DIR / "updates"
-            if not upd.exists():
-                return
-            now = time.time()
-            for pth in list(upd.iterdir()):
-                try:
-                    if pth.name == "pending_version.txt":
-                        continue
-                    if now - pth.stat().st_mtime < 3600:
-                        continue
-                    if pth.is_dir():
-                        shutil.rmtree(pth, ignore_errors=True)
-                    else:
-                        pth.unlink(missing_ok=True)
-                except Exception:  # noqa: BLE001
-                    pass
+            if upd.exists():
+                now = time.time()
+                pf = upd / "pending_version.txt"
+                if pf.is_file():
+                    try:
+                        pending = pf.read_text(encoding="utf-8-sig", errors="replace").strip().lstrip("vV")
+                        if not pending or _ver_key(pending) <= _ver_key(APP_VERSION):
+                            pf.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                for pth in list(upd.iterdir()):
+                    try:
+                        if pth.name in ("pending_version.txt", "last_update_error.txt"):
+                            continue
+                        if now - pth.stat().st_mtime < 3600:
+                            continue
+                        if pth.is_dir():
+                            shutil.rmtree(pth, ignore_errors=True)
+                        else:
+                            pth.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+            # After 25s of stable runtime on a packaged build, clean up any stale updater leftovers if idle.
+            with self._update_lock:
+                upd_active = self._update_state.get("phase") in (
+                    "checking", "downloading", "verifying", "extracting", "ready", "applying"
+                )
+            exe = _app_exe()
+            if exe and not upd_active:
+                app_dir = Path(exe).parent
+                for name in ("_internal.bak", ".upd-stage-tmp"):
+                    p = app_dir / name
+                    if p.is_dir():
+                        try:
+                            if time.time() - p.stat().st_mtime >= 20:
+                                shutil.rmtree(p, ignore_errors=True)
+                        except Exception:  # noqa: BLE001
+                            pass
+                for name in ("yt-dlp.exe.bak", "version.txt.bak"):
+                    p = app_dir / name
+                    if p.is_file():
+                        try:
+                            if time.time() - p.stat().st_mtime >= 20:
+                                p.unlink(missing_ok=True)
+                        except Exception:  # noqa: BLE001
+                            pass
         except Exception:  # noqa: BLE001
             pass
 
@@ -2939,22 +3590,27 @@ class Api:
 
     # ---------- network / settings utilities ----------
     def test_proxy(self, proxy=None):
-        proxy = str(proxy if proxy is not None else (self._settings.get("proxy") or "")).strip()
+        raw_proxy = str(proxy if proxy is not None else (self._settings.get("proxy") or ""))
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_proxy):
+            return {"ok": False, "message": "代理地址包含非法字符"}
+        proxy = raw_proxy.strip()
         if not proxy:
             return {"ok": False, "message": "未设置代理"}
-        if any(ch in proxy for ch in ("\r", "\n", "\x00")):
-            return {"ok": False, "message": "代理地址包含非法字符"}
+        if not re.match(r"^(https?|socks5h?)://[^\s]+$", proxy, re.I):
+            return {"ok": False, "message": "代理格式不正确，示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"}
         curl = _curl_exe()
         if not curl:
             return {"ok": False, "message": "测试需要系统 curl，当前不可用"}
+        escaped_proxy = proxy.replace("\\", "\\\\").replace('"', '\\"')
+        cfg_bytes = f'proxy = "{escaped_proxy}"\n'.encode("utf-8")
         endpoints = ("https://api.bilibili.com/x/web-interface/nav", "https://www.gstatic.com/generate_204")
         last_err = ""
         for endpoint in endpoints:
             try:
                 t0 = time.time()
-                p = subprocess.run([curl, "-sS", "-o", os.devnull, "-w", "%{http_code}", "-x", proxy,
+                p = subprocess.run([curl, "-sS", "-o", os.devnull, "-w", "%{http_code}", "--config", "-",
                                     "--connect-timeout", "6", "--max-time", "8", endpoint],
-                                   capture_output=True, timeout=12, creationflags=CREATE_NO_WINDOW)
+                                   input=cfg_bytes, capture_output=True, timeout=12, creationflags=CREATE_NO_WINDOW)
                 code = (p.stdout or b"").decode("utf-8", "replace").strip()
                 cost = time.time() - t0
                 if p.returncode == 0 and code in ("200", "204", "301", "302"):
@@ -2990,7 +3646,7 @@ class Api:
         freed = 0
         removed = 0
         now = time.time()
-        protected = {"pending_version.txt", "apply_update.ps1", "apply_update.log"}
+        protected = {"pending_version.txt", "last_update_error.txt", "apply_update.ps1", "apply_update.log"}
         upd = DATA_DIR / "updates"
         try:
             if upd.exists():
@@ -3240,36 +3896,40 @@ class Api:
     def switch_profile(self, platform_name, profile_id):
         if platform_name not in EMBED_LOGIN or not _valid_profile_id(profile_id):
             return {"ok": False, "message": "账号不存在"}
-        profiles = self._settings.get("profiles") or {}
-        if not any(p.get("id") == profile_id for p in (profiles.get(platform_name) or [])):
-            return {"ok": False, "message": "账号不存在"}
-        if _profile_file(platform_name, profile_id) is None or not _profile_file(platform_name, profile_id).is_file():
-            return {"ok": False, "message": "账号档案文件不存在"}
-        active = dict(self._settings.get("active_profiles") or {})
-        active[platform_name] = profile_id
-        self.save_settings({"active_profiles": active})
-        saved = self._rebuild_snapshot_from_profiles()
+        with self._login_lock:
+            profiles = self._settings.get("profiles") or {}
+            if not any(p.get("id") == profile_id for p in (profiles.get(platform_name) or [])):
+                return {"ok": False, "message": "账号不存在"}
+            if _profile_file(platform_name, profile_id) is None or not _profile_file(platform_name, profile_id).is_file():
+                return {"ok": False, "message": "账号档案文件不存在"}
+            self._bump_login_epoch()
+            active = dict(self._settings.get("active_profiles") or {})
+            active[platform_name] = profile_id
+            self.save_settings({"active_profiles": active})
+            saved = self._rebuild_snapshot_from_profiles()
         return {"ok": True, "settings": saved, "overview": self.login_overview()}
 
     def delete_profile(self, platform_name, profile_id):
         if platform_name not in EMBED_LOGIN or not _valid_profile_id(profile_id):
             return {"ok": False, "message": "账号不存在"}
-        profiles = {k: list(v) for k, v in (self._settings.get("profiles") or {}).items()}
-        plist = profiles.get(platform_name) or []
-        if not any(p.get("id") == profile_id for p in plist):
-            return {"ok": False, "message": "账号不存在"}
-        profiles[platform_name] = [p for p in plist if p.get("id") != profile_id]
-        active = dict(self._settings.get("active_profiles") or {})
-        if active.get(platform_name) == profile_id:
-            active[platform_name] = (profiles[platform_name][-1]["id"] if profiles[platform_name] else "")
-        f = _profile_file(platform_name, profile_id)
-        if f is not None:
-            try:
-                f.unlink(missing_ok=True)
-            except Exception:  # noqa: BLE001
-                pass
-        self.save_settings({"profiles": profiles, "active_profiles": active})
-        saved = self._rebuild_snapshot_from_profiles()
+        with self._login_lock:
+            profiles = {k: list(v) for k, v in (self._settings.get("profiles") or {}).items()}
+            plist = profiles.get(platform_name) or []
+            if not any(p.get("id") == profile_id for p in plist):
+                return {"ok": False, "message": "账号不存在"}
+            self._bump_login_epoch()
+            profiles[platform_name] = [p for p in plist if p.get("id") != profile_id]
+            active = dict(self._settings.get("active_profiles") or {})
+            if active.get(platform_name) == profile_id:
+                active[platform_name] = (profiles[platform_name][-1]["id"] if profiles[platform_name] else "")
+            f = _profile_file(platform_name, profile_id)
+            if f is not None:
+                try:
+                    f.unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            self.save_settings({"profiles": profiles, "active_profiles": active})
+            saved = self._rebuild_snapshot_from_profiles()
         return {"ok": True, "settings": saved, "overview": self.login_overview()}
 
     def _migrate_login_profiles(self):
@@ -3378,7 +4038,7 @@ class Api:
         if isinstance(geom, dict):
             try:
                 clean = {k: int(geom.get(k)) for k in ("x", "y", "width", "height") if geom.get(k) is not None}
-                if clean.get("width", 0) >= 900 and clean.get("height", 0) >= 600:
+                if clean.get("width", 0) >= MIN_WINDOW_WIDTH and clean.get("height", 0) >= MIN_WINDOW_HEIGHT:
                     self.save_settings({"window_geom": clean})
             except Exception:  # noqa: BLE001
                 pass
@@ -3390,37 +4050,53 @@ class Api:
     def _close_action(self, action):
         action = str(action or "").strip().lower()
         if action == "tray":
+            win = getattr(self, "_window", None)
+            if win is None:
+                log("close_action(tray) failed: window unavailable")
+                return {"ok": False, "message": "最小化到托盘失败"}
             try:
-                self._window.hide()
-            except Exception:  # noqa: BLE001
-                pass
+                hidden = win.hide()
+                if hidden is False:
+                    log("close_action(tray) failed: window.hide returned False")
+                    return {"ok": False, "message": "最小化到托盘失败"}
+            except Exception as e:  # noqa: BLE001
+                log("close_action(tray) hide failed:", repr(e))
+                return {"ok": False, "message": "最小化到托盘失败"}
             self._tray_notify("yt-dlp 仍在后台运行", "下载将在后台继续，点击托盘图标恢复窗口")
             return {"ok": True}
         if action == "quit":
             self._quitting = True
             try:
                 self._manager.pause_all_for_exit()
+            except Exception as e:  # noqa: BLE001
+                log("close_action(quit) pause_all_for_exit failed:", repr(e))
+            try:
                 self._manager.persist_now()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log("close_action(quit) persist_now failed:", repr(e))
             try:
                 self._tray_stop()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log("close_action(quit) tray_stop failed:", repr(e))
 
             def _do():
                 time.sleep(0.15)
                 try:
                     self.embedded_login_cancel()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e:  # noqa: BLE001
+                    log("close_action(quit) embedded_login_cancel failed:", repr(e))
                 try:
                     self._manager.kill_all()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e:  # noqa: BLE001
+                    log("close_action(quit) kill_all failed:", repr(e))
+                try:
+                    _clear_main_hwnd()
+                except Exception as e:  # noqa: BLE001
+                    log("close_action(quit) clear_main_hwnd failed:", repr(e))
                 try:
                     self._window.destroy()
-                except Exception:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001
+                    log("close_action(quit) destroy failed:", repr(e))
                     os._exit(0)
 
             threading.Thread(target=_do, daemon=True).start()
@@ -3542,7 +4218,7 @@ class Api:
         if not isinstance(info, dict):
             cls = classify_error(text)
             friendly, detail, kind, action = cls["friendly"], cls["detail"], cls["kind"], cls["action"]
-            login = is_login_error(text) or kind == "login"
+            login = (kind == "login")
             if code == -9:
                 friendly = "解析超时：请检查网络或代理设置后重试。"
                 login = False
@@ -3639,11 +4315,16 @@ class Api:
         if len(items) > 200:
             return {"ok": False, "error": "一次最多添加 200 个下载任务，请分批提交。"}
         ids = []
+        skipped_no_subs = 0
         default_subs = bool(self._settings.get("subtitles"))
         for it in items:
             if not isinstance(it, dict) or not it.get("url"):
                 continue
             spec = dict(it)
+            mode = spec.get("mode") if spec.get("mode") in ("video", "audio", "subs", "thumb") else "video"
+            if mode == "subs" and spec.get("has_subtitles") is False:
+                skipped_no_subs += 1
+                continue
             spec.setdefault("subtitles", default_subs)
             jid = self._manager.add_job(spec, persist=False)
             if jid:
@@ -3651,8 +4332,20 @@ class Api:
         if ids:
             self._manager.persist_now()
         if not ids:
+            if skipped_no_subs:
+                msg = "所选条目均无可用字幕，未创建下载任务"
+                return {
+                    "ok": False,
+                    "ids": [],
+                    "skipped_no_subs": skipped_no_subs,
+                    "message": msg,
+                    "error": msg,
+                }
             return {"ok": False, "error": "没有可下载的任务。"}
-        return {"ok": True, "ids": ids}
+        res = {"ok": True, "ids": ids}
+        if skipped_no_subs:
+            res["skipped_no_subs"] = skipped_no_subs
+        return res
 
     def cancel_job(self, job_id):
         self._manager.cancel_job(job_id)
@@ -3981,71 +4674,335 @@ class Api:
 
         ps_template = """$ErrorActionPreference = 'Stop'
 $log = '@LOG@'
-$pendingFile = Join-Path (Split-Path -Parent $log) 'pending_version.txt'
+$updDir = Split-Path -Parent $log
+$pendingFile = Join-Path $updDir 'pending_version.txt'
+$errFile = Join-Path $updDir 'last_update_error.txt'
 $appDir = '@APPDIR@'
 $exe = '@EXE@'
+$stage = '@STAGE@'
 function Log($m) { try { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + $m) -Encoding UTF8 } catch {} }
+function Write-ErrFile($m) {
+  try {
+    $clean = ([string]$m) -replace "[\\r\\n]+", " "
+    if ($clean.Length -gt 240) { $clean = $clean.Substring(0, 240) }
+    Set-Content -LiteralPath $errFile -Value $clean.Trim() -Encoding UTF8
+  } catch {}
+}
+function Get-SameAppProcs($targetExe) {
+  $res = @()
+  try {
+    $norm = [IO.Path]::GetFullPath($targetExe)
+    foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
+      if ($p.Id -eq $PID) { continue }
+      try {
+        if ($p.Path -and ([IO.Path]::GetFullPath($p.Path) -ieq $norm)) { $res += $p }
+      } catch {}
+    }
+  } catch {}
+  return $res
+}
+function Remove-PathWithRetry($path, [switch]$Recurse) {
+  for ($i = 0; $i -lt 3; $i++) {
+    if (-not (Test-Path -LiteralPath $path)) { return $true }
+    try {
+      if ($Recurse) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop }
+      else { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+    } catch {
+      if ($i -eq 2) { Log ("WARN: remove failed for " + (Split-Path -Leaf $path) + ": " + $_.Exception.Message) }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  return (-not (Test-Path -LiteralPath $path))
+}
+
+# Phase 1: wait for old process to exit. On timeout, NEVER launch a second instance.
 try {
   $proc = Get-Process -Id @PID@ -ErrorAction SilentlyContinue
   if ($proc) {
-    if (-not $proc.WaitForExit(20000)) { throw "old process still running after 20s" }
+    if (-not $proc.WaitForExit(@WAIT_EXIT_MS@)) {
+      $tmsg = "old process still running after 20s"
+      Log ("TIMEOUT: " + $tmsg)
+      Write-ErrFile $tmsg
+      exit 2
+    }
   }
-  Start-Sleep -Milliseconds 700
-  $stage = '@STAGE@'
-  $oldInt = Join-Path $appDir '_internal'
-  $bakInt = Join-Path $appDir '_internal.bak'
-  $newInt = Join-Path $stage '_internal'
-  $newExe = Join-Path $stage 'yt-dlp.exe'
-  $keepBin = Join-Path $appDir '_bin_keep'
-  $exeBak = Join-Path $appDir 'yt-dlp.exe.bak'
-  $movedOld = $false
+  $others = Get-SameAppProcs $exe
+  if ($others.Count -gt 0) {
+    $deadline = (Get-Date).AddMilliseconds(3000)
+    while ((Get-Date) -lt $deadline) {
+      $still = @()
+      foreach ($op in $others) {
+        try { $op.Refresh(); if (-not $op.HasExited) { $still += $op } } catch {}
+      }
+      if ($still.Count -eq 0) { break }
+      Start-Sleep -Milliseconds 250
+      $others = $still
+    }
+    $remain = Get-SameAppProcs $exe
+    if ($remain.Count -gt 0) {
+      $tmsg = "another instance in app directory is still running"
+      Log ("TIMEOUT: " + $tmsg)
+      Write-ErrFile $tmsg
+      exit 2
+    }
+  }
+} catch {
+  $wmsg = "wait old process failed: " + $_.Exception.Message
+  Log ("FATAL: " + $wmsg)
+  Write-ErrFile $wmsg
+  exit 2
+}
+
+Start-Sleep -Milliseconds 700
+$oldInt = Join-Path $appDir '_internal'
+$bakInt = Join-Path $appDir '_internal.bak'
+$newInt = Join-Path $stage '_internal'
+$newExe = Join-Path $stage 'yt-dlp.exe'
+$newVerFile = Join-Path $stage 'version.txt'
+$curVerFile = Join-Path $appDir 'version.txt'
+$verBak = Join-Path $appDir 'version.txt.bak'
+$keepBin = Join-Path $appDir '_bin_keep'
+$exeBak = Join-Path $appDir 'yt-dlp.exe.bak'
+$localStage = Join-Path $appDir '.upd-stage-tmp'
+$localInt = Join-Path $localStage '_internal'
+$localExe = Join-Path $localStage 'yt-dlp.exe'
+$localVer = Join-Path $localStage 'version.txt'
+$movedOld = $false
+$movedExe = $false
+$swappedExe = $false
+$movedVer = $false
+$swappedVer = $false
+$hadOldBin = $false
+$expectedBinFiles = @()
+$newProc = $null
+
+try {
   Log "replacing from $stage"
   try {
-    $strayBin = Join-Path $appDir '_bin_keep'
+    # Normalize any legacy _bin_keep before preparing same-volume staging.
     $curBin = Join-Path $oldInt 'bin'
-    if (Test-Path -LiteralPath $strayBin) {
-      if (-not (Test-Path -LiteralPath $curBin)) { Move-Item -LiteralPath $strayBin -Destination $curBin -Force }
-      else { Remove-Item -LiteralPath $strayBin -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $keepBin) {
+      if ((Test-Path -LiteralPath $oldInt) -and (-not (Test-Path -LiteralPath $curBin))) {
+        Move-Item -LiteralPath $keepBin -Destination $curBin -Force
+      } elseif (Test-Path -LiteralPath $curBin) {
+        Remove-Item -LiteralPath $keepBin -Recurse -Force -ErrorAction SilentlyContinue
+      }
     }
-    if (Test-Path -LiteralPath $bakInt) { Remove-Item -LiteralPath $bakInt -Recurse -Force }
-    if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force }
-    if (Test-Path -LiteralPath $oldInt) { Move-Item -LiteralPath $oldInt -Destination $bakInt -Force; $movedOld = $true }
-    Move-Item -LiteralPath $newInt -Destination $oldInt -Force
-    if ($movedOld -and (Test-Path -LiteralPath (Join-Path $bakInt 'bin'))) {
-      $srcBin = Join-Path $bakInt 'bin'
-      $destBin = Join-Path $oldInt 'bin'
-      if (Test-Path -LiteralPath $destBin) { Remove-Item -LiteralPath $destBin -Recurse -Force -ErrorAction SilentlyContinue }
-      Copy-Item -LiteralPath $srcBin -Destination $destBin -Recurse -Force
+
+    # Prepare same-volume staging inside $appDir\\.upd-stage-tmp so swaps never cross volumes.
+    if (Test-Path -LiteralPath $localStage) {
+      Remove-Item -LiteralPath $localStage -Recurse -Force
+      if (Test-Path -LiteralPath $localStage) { throw "cannot clear stale same-volume staging directory" }
     }
-    Copy-Item -LiteralPath $exe -Destination $exeBak -Force
-    Copy-Item -LiteralPath $newExe -Destination $exe -Force
+    New-Item -ItemType Directory -Path $localStage -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $newInt)) { throw "staged _internal missing" }
+    if (-not (Test-Path -LiteralPath $newExe)) { throw "staged yt-dlp.exe missing" }
+    Copy-Item -LiteralPath $newInt -Destination $localInt -Recurse -Force
+    Copy-Item -LiteralPath $newExe -Destination $localExe -Force
+    if (Test-Path -LiteralPath $newVerFile) {
+      Copy-Item -LiteralPath $newVerFile -Destination $localVer -Force
+    }
+
+    # Copy preserved core binaries from old _internal\\bin (or _bin_keep) into same-volume staged _internal\\bin.
+    $srcBin = $null
+    if (Test-Path -LiteralPath $curBin) { $srcBin = $curBin; $hadOldBin = $true }
+    elseif (Test-Path -LiteralPath $keepBin) { $srcBin = $keepBin; $hadOldBin = $true }
+    if ($srcBin) {
+      $stagedBin = Join-Path $localInt 'bin'
+      if (Test-Path -LiteralPath $stagedBin) {
+        Remove-Item -LiteralPath $stagedBin -Recurse -Force
+        if (Test-Path -LiteralPath $stagedBin) { throw "cannot clear staged bin directory" }
+      }
+      Copy-Item -LiteralPath $srcBin -Destination $stagedBin -Recurse -Force
+      if (Test-Path -LiteralPath (Join-Path $stagedBin 'bin')) { throw "nested bin directory detected in staged _internal" }
+      $srcFiles = @(Get-ChildItem -LiteralPath $srcBin -File -ErrorAction Stop)
+      foreach ($sf in $srcFiles) {
+        $expectedBinFiles += $sf.Name
+        $df = Join-Path $stagedBin $sf.Name
+        if (-not (Test-Path -LiteralPath $df)) { throw ("staged core binary missing: " + $sf.Name) }
+        if ((Get-Item -LiteralPath $df).Length -ne $sf.Length) { throw ("staged core binary size mismatch: " + $sf.Name) }
+      }
+    }
+    if (-not (Test-Path -LiteralPath $localExe) -or ((Get-Item -LiteralPath $localExe).Length -le 0)) {
+      throw "staged yt-dlp.exe invalid"
+    }
+    if (-not (Test-Path -LiteralPath $localInt)) { throw "same-volume staged _internal invalid" }
+
+    # Clear stale backup paths strictly before atomic same-volume swap.
+    if (Test-Path -LiteralPath $bakInt) {
+      Remove-Item -LiteralPath $bakInt -Recurse -Force
+      if (Test-Path -LiteralPath $bakInt) { throw "cannot clear stale _internal.bak" }
+    }
+    if (Test-Path -LiteralPath $exeBak) {
+      Remove-Item -LiteralPath $exeBak -Force
+      if (Test-Path -LiteralPath $exeBak) { throw "cannot clear stale yt-dlp.exe.bak" }
+    }
+    if (Test-Path -LiteralPath $verBak) {
+      Remove-Item -LiteralPath $verBak -Force
+      if (Test-Path -LiteralPath $verBak) { throw "cannot clear stale version.txt.bak" }
+    }
+
+    # Same-volume atomic swaps.
+    if (Test-Path -LiteralPath $oldInt) {
+      Move-Item -LiteralPath $oldInt -Destination $bakInt -Force
+      if (Test-Path -LiteralPath $oldInt) { throw "failed to move old _internal aside" }
+      $movedOld = $true
+    }
+    Move-Item -LiteralPath $localInt -Destination $oldInt -Force
+    if (Test-Path -LiteralPath $exe) {
+      Move-Item -LiteralPath $exe -Destination $exeBak -Force
+      $movedExe = $true
+    }
+    Move-Item -LiteralPath $localExe -Destination $exe -Force
+    $swappedExe = $true
+    if (Test-Path -LiteralPath $curVerFile) {
+      Move-Item -LiteralPath $curVerFile -Destination $verBak -Force
+      $movedVer = $true
+    }
+    if (Test-Path -LiteralPath $localVer) {
+      Move-Item -LiteralPath $localVer -Destination $curVerFile -Force
+      $swappedVer = $true
+    }
     try { Set-Content -LiteralPath $pendingFile -Value '@VER@' -Encoding UTF8 } catch {}
     Log "replaced ok; launching"
     $newProc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru
-    Start-Sleep -Milliseconds 4000
+    $watchMs = @WATCH_MS@
+    $watchStepMs = 500
     $alive = $false
-    if ($newProc) { try { $newProc.Refresh(); $alive = (-not $newProc.HasExited) } catch {} }
+    if ($newProc) {
+      $stillUp = $true
+      $waited = 0
+      while ($waited -lt $watchMs) {
+        Start-Sleep -Milliseconds $watchStepMs
+        $waited += $watchStepMs
+        try {
+          $newProc.Refresh()
+          if ($newProc.HasExited) { $stillUp = $false; break }
+        } catch {
+          $stillUp = $false
+          break
+        }
+      }
+      $alive = $stillUp
+    }
     if (-not $alive) { throw "new process exited early" }
     Log "launched ok"
     if ($movedOld -and (Test-Path -LiteralPath $bakInt)) { Remove-Item -LiteralPath $bakInt -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $verBak) { Remove-Item -LiteralPath $verBak -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $localStage) { Remove-Item -LiteralPath $localStage -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $keepBin) { Remove-Item -LiteralPath $keepBin -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $pendingFile) { Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $errFile) { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
   } catch {
-    Log ("ERR: " + $_.Exception.Message)
+    $errMsg = $_.Exception.Message
+    Log ("ERR: " + $errMsg)
+    if ($newProc) { Start-Sleep -Milliseconds 300 }
+    $rollbackOk = $true
+    $rollbackDetail = ""
     try {
-      if (Test-Path -LiteralPath $oldInt) { Remove-Item -LiteralPath $oldInt -Recurse -Force -ErrorAction SilentlyContinue }
-      if ($movedOld -and (Test-Path -LiteralPath $bakInt)) { Move-Item -LiteralPath $bakInt -Destination $oldInt -Force; Log "rolled back _internal (with bin)" }
-      $destBin = Join-Path $oldInt 'bin'
-      $strayBin = Join-Path $appDir '_bin_keep'
-      if ((-not (Test-Path -LiteralPath $destBin)) -and (Test-Path -LiteralPath $strayBin)) { Move-Item -LiteralPath $strayBin -Destination $destBin -Force }
-      if (Test-Path -LiteralPath $exeBak) { Copy-Item -LiteralPath $exeBak -Destination $exe -Force }
-      if (Test-Path -LiteralPath $pendingFile) { Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue }
-    } catch { Log ("ROLLBACK ERR: " + $_.Exception.Message) }
-    try { Start-Process -FilePath $exe -WorkingDirectory $appDir } catch {}
+      if ($movedOld) {
+        if (Test-Path -LiteralPath $oldInt) {
+          [void](Remove-PathWithRetry $oldInt -Recurse)
+        }
+        if (Test-Path -LiteralPath $oldInt) {
+          $failedInt = Join-Path $appDir ('_internal.failed-' + (Get-Date -Format 'yyyyMMddHHmmssfff'))
+          try {
+            Move-Item -LiteralPath $oldInt -Destination $failedInt -Force -ErrorAction Stop
+            Log ("moved locked partial _internal aside to " + (Split-Path -Leaf $failedInt))
+          } catch {
+            Log ("ROLLBACK ERR: cannot remove or move locked _internal: " + $_.Exception.Message)
+          }
+        }
+        if (Test-Path -LiteralPath $oldInt) {
+          $rollbackOk = $false
+          $rollbackDetail = "target _internal still exists and is locked; refusing nested rollback"
+          Log ("ROLLBACK ERR: " + $rollbackDetail)
+        } elseif (Test-Path -LiteralPath $bakInt) {
+          Move-Item -LiteralPath $bakInt -Destination $oldInt -Force -ErrorAction Stop
+          $destBin = Join-Path $oldInt 'bin'
+          if ((-not (Test-Path -LiteralPath $destBin)) -and (Test-Path -LiteralPath $keepBin)) {
+            Move-Item -LiteralPath $keepBin -Destination $destBin -Force -ErrorAction Stop
+          }
+          $intValid = (Test-Path -LiteralPath $oldInt) -and (-not (Test-Path -LiteralPath $bakInt)) -and (-not (Test-Path -LiteralPath (Join-Path $oldInt '_internal.bak')))
+          if ($intValid -and $hadOldBin) {
+            $intValid = (Test-Path -LiteralPath $destBin) -and (-not (Test-Path -LiteralPath (Join-Path $destBin 'bin')))
+            if ($intValid) {
+              foreach ($bf in $expectedBinFiles) {
+                if (-not (Test-Path -LiteralPath (Join-Path $destBin $bf))) { $intValid = $false; break }
+              }
+            }
+          }
+          if ($intValid) {
+            Log "rolled back _internal (with bin)"
+          } else {
+            $rollbackOk = $false
+            $rollbackDetail = "restored _internal verification failed"
+            Log ("ROLLBACK ERR: " + $rollbackDetail)
+          }
+        } else {
+          $rollbackOk = $false
+          $rollbackDetail = "_internal.bak missing during rollback"
+          Log ("ROLLBACK ERR: " + $rollbackDetail)
+        }
+      }
+      if ($movedExe -or $swappedExe) {
+        if (Test-Path -LiteralPath $exeBak) {
+          if (Test-Path -LiteralPath $exe) {
+            if (-not (Remove-PathWithRetry $exe)) {
+              $failedExe = Join-Path $appDir ('yt-dlp.exe.failed-' + (Get-Date -Format 'yyyyMMddHHmmssfff'))
+              try { Move-Item -LiteralPath $exe -Destination $failedExe -Force -ErrorAction Stop } catch {}
+            }
+          }
+          if (Test-Path -LiteralPath $exe) {
+            $rollbackOk = $false
+            $exeMsg = "cannot remove or move locked yt-dlp.exe during rollback"
+            $rollbackDetail = if ($rollbackDetail) { $rollbackDetail + "; " + $exeMsg } else { $exeMsg }
+            Log ("ROLLBACK ERR: " + $exeMsg)
+          } else {
+            Move-Item -LiteralPath $exeBak -Destination $exe -Force -ErrorAction Stop
+            if ((-not (Test-Path -LiteralPath $exe)) -or (Test-Path -LiteralPath $exeBak)) {
+              $rollbackOk = $false
+              $exeMsg = "yt-dlp.exe rollback verification failed"
+              $rollbackDetail = if ($rollbackDetail) { $rollbackDetail + "; " + $exeMsg } else { $exeMsg }
+              Log ("ROLLBACK ERR: " + $exeMsg)
+            }
+          }
+        } elseif ($swappedExe) {
+          $rollbackOk = $false
+          $exeMsg = "yt-dlp.exe.bak missing during rollback"
+          $rollbackDetail = if ($rollbackDetail) { $rollbackDetail + "; " + $exeMsg } else { $exeMsg }
+          Log ("ROLLBACK ERR: " + $exeMsg)
+        }
+      }
+      if ($movedVer -and (Test-Path -LiteralPath $verBak)) {
+        if (Test-Path -LiteralPath $curVerFile) { Remove-Item -LiteralPath $curVerFile -Force -ErrorAction SilentlyContinue }
+        if (-not (Test-Path -LiteralPath $curVerFile)) { Move-Item -LiteralPath $verBak -Destination $curVerFile -Force -ErrorAction SilentlyContinue }
+      } elseif ($swappedVer -and (Test-Path -LiteralPath $curVerFile)) {
+        Remove-Item -LiteralPath $curVerFile -Force -ErrorAction SilentlyContinue
+      }
+    } catch {
+      $rollbackOk = $false
+      $rollbackDetail = $_.Exception.Message
+      Log ("ROLLBACK ERR: " + $rollbackDetail)
+    }
+    if (Test-Path -LiteralPath $localStage) { Remove-Item -LiteralPath $localStage -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $pendingFile) { Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue }
+    if (-not $rollbackOk) {
+      Write-ErrFile ("ROLLBACK_FAILED: " + $(if ($rollbackDetail) { $rollbackDetail } else { $errMsg }))
+      exit 1
+    }
+    Write-ErrFile $errMsg
+    try { Start-Process -FilePath $exe -WorkingDirectory $appDir } catch { Log ("RESTART ERR: " + $_.Exception.Message) }
   }
 } catch {
-  Log ("FATAL: " + $_.Exception.Message)
-  try { Start-Process -FilePath '@EXE@' -WorkingDirectory '@APPDIR@' } catch {}
+  $fmsg = $_.Exception.Message
+  Log ("FATAL: " + $fmsg)
+  Write-ErrFile $fmsg
+  if ((Get-SameAppProcs $exe).Count -eq 0 -and (Test-Path -LiteralPath $exe)) {
+    try { Start-Process -FilePath $exe -WorkingDirectory $appDir } catch {}
+  }
+  exit 1
 }
 """
         mapping = {
@@ -4054,14 +5011,22 @@ try {
             "APPDIR": q(app_dir),
             "STAGE": q(stage),
             "EXE": q(exe),
-            "VER": str(st.get("version") or ""),
+            "VER": q(st.get("version") or ""),
+            "WAIT_EXIT_MS": "20000",
+            "WATCH_MS": "12000",
         }
-        ps_code = re.sub(r"@(LOG|PID|APPDIR|STAGE|EXE|VER)@", lambda m: mapping[m.group(1)], ps_template)
+        ps_code = re.sub(
+            r"@(LOG|PID|APPDIR|STAGE|EXE|VER|WAIT_EXIT_MS|WATCH_MS)@",
+            lambda m: mapping[m.group(1)],
+            ps_template,
+        )
         pending_path = up_dir / "pending_version.txt"
-        try:
-            pending_path.unlink(missing_ok=True)
-        except Exception:  # noqa: BLE001
-            pass
+        err_path = up_dir / "last_update_error.txt"
+        for marker in (pending_path, err_path):
+            try:
+                marker.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             script.write_text(ps_code, encoding="utf-8-sig")
         except Exception as e:  # noqa: BLE001
@@ -4083,27 +5048,27 @@ try {
             time.sleep(0.6)
             try:
                 self._manager.pause_all_for_exit()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log("apply_update pause_all_for_exit failed:", str(e)[:100])
             try:
                 self.embedded_login_cancel()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log("apply_update embedded_login_cancel failed:", str(e)[:100])
             try:
                 self._manager.kill_all()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log("apply_update kill_all failed:", str(e)[:100])
             try:
                 if self._tray is not None:
                     self._tray_stop()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log("apply_update tray_stop failed:", str(e)[:100])
             try:
                 if self._window is not None:
                     self._window.destroy()
-                    return
-            except Exception:  # noqa: BLE001
-                pass
+                    time.sleep(4.0)
+            except Exception as e:  # noqa: BLE001
+                log("apply_update window destroy failed:", str(e)[:100])
             os._exit(0)
 
         threading.Thread(target=_quit, daemon=True).start()
@@ -4243,7 +5208,16 @@ try {
                     return True
         except Exception as e:  # noqa: BLE001
             log("reveal_file failed:", e)
-        return self.open_output_dir()
+        opened = bool(self.open_output_dir())
+        return {
+            "ok": False,
+            "opened_dir": opened,
+            "message": (
+                "原文件已不存在或已被移动，已为你打开下载目录"
+                if opened
+                else "原文件已不存在或已被移动，且无法打开下载目录"
+            ),
+        }
 
     def _probe_browser_cookies(self, browser_id):
         """Use yt-dlp itself to verify cookies can be read from a browser, exporting to a random temp file."""
@@ -4415,7 +5389,6 @@ try {
 
     # ---------- embedded (in-app) login ----------
     def _cdp_simple(self, method, params=None, timeout=6, port=None):
-        import urllib.request
         port = int(port or self._cdp_port or 0)
         if not port:
             return None
@@ -4550,13 +5523,25 @@ try {
         }.get(origin, "")
         return {"active": active, "origin": origin, "label": label, "platforms": platforms, "settings": s}
 
-    def _close_login_window(self):
-        s = self._login_state
-        if not s:
-            return
-        proc = s.get("proc")
-        s["proc"] = None
-        s["window"] = None
+    def _current_login_epoch(self):
+        with self._login_lock:
+            return int(getattr(self, "_login_epoch", 0))
+
+    def _bump_login_epoch(self):
+        with self._login_lock:
+            nxt = int(getattr(self, "_login_epoch", 0)) + 1
+            self._login_epoch = nxt
+            return nxt
+
+    def _close_login_window(self, proc=None):
+        if proc is None:
+            with self._login_lock:
+                s = self._login_state
+                if not s:
+                    return
+                proc = s.get("proc")
+                s["proc"] = None
+                s["window"] = None
         if proc is not None:
             try:
                 _terminate_process(proc)
@@ -4580,9 +5565,12 @@ try {
             return {"ok": False, "message": "无法分配本机调试端口，请重试。"}
         storage = DATA_DIR / "webview_login"
         storage.mkdir(parents=True, exist_ok=True)
-        s = {"platform": platform_name, "result": None, "closed": False, "stop": False,
-             "started": time.time(), "window": None, "proc": None, "port": port, "domain_cookies": 0}
-        self._login_state = s
+        with self._login_lock:
+            epoch = self._bump_login_epoch()
+            s = {"platform": platform_name, "result": None, "closed": False, "stop": False,
+                 "started": time.time(), "window": None, "proc": None, "port": port,
+                 "domain_cookies": 0, "epoch": epoch}
+            self._login_state = s
         try:
             proc = subprocess.Popen(
                 _login_helper_cmd(plat["login_url"], port, platform_name, storage),
@@ -4591,18 +5579,33 @@ try {
             )
         except Exception as e:  # noqa: BLE001
             log("embedded login helper failed:", _redact_text(str(e))[:120])
-            s["result"] = {"ok": False, "code": "window_failed", "message": "打开登录窗口失败：" + str(e)[:120]}
-            s["closed"] = True
+            with self._login_lock:
+                s["result"] = {"ok": False, "code": "window_failed", "message": "打开登录窗口失败：" + str(e)[:120]}
+                s["closed"] = True
             return {"ok": False, "message": s["result"]["message"]}
-        s["proc"] = proc
+        with self._login_lock:
+            if self._login_state is not s or s.get("stop") or self._current_login_epoch() != epoch:
+                stale_proc = proc
+            else:
+                s["proc"] = proc
+                stale_proc = None
+        if stale_proc is not None:
+            self._close_login_window(stale_proc)
+            return {"ok": False, "code": "canceled", "message": "已取消登录。"}
         threading.Thread(target=self._login_monitor, args=(s,), daemon=True).start()
         return {"ok": True}
 
     def _login_monitor(self, s):
         platform = s["platform"]
         port = s.get("port")
-        while not s["stop"] and self._login_state is s:
-            proc = s.get("proc")
+        epoch = s.get("epoch")
+        if epoch is None:
+            epoch = self._current_login_epoch()
+        while True:
+            with self._login_lock:
+                if s.get("stop") or self._login_state is not s or int(getattr(self, "_login_epoch", 0)) != epoch:
+                    return
+                proc = s.get("proc")
             alive = proc is not None and proc.poll() is None
             if not alive:
                 s["closed"] = True
@@ -4611,127 +5614,177 @@ try {
                 ok, n = self._embedded_check(cookies, platform)
                 s["domain_cookies"] = max(s.get("domain_cookies", 0), n)
                 if ok:
-                    with self._login_lock:
-                        if s.get("result") is not None:
-                            return
-                        self._embedded_success(s, cookies, platform)
+                    self._embedded_success(s, cookies, platform, epoch=epoch)
                     return
             if s.get("closed"):
                 with self._login_lock:
-                    if s.get("result") is None:
+                    if (
+                        not s.get("stop")
+                        and self._login_state is s
+                        and int(getattr(self, "_login_epoch", 0)) == epoch
+                        and s.get("result") is None
+                    ):
                         early = (time.time() - float(s.get("started") or 0)) < 10 and s.get("domain_cookies", 0) == 0
                         msg = ("登录窗口启动失败或立即关闭：请确认系统已安装 Microsoft Edge WebView2 Runtime，然后点「重新打开登录窗口」。"
                                if early else
                                f"登录窗口已关闭，但还没有检测到 {platform} 的登录状态（没有找到登录 Cookie）。点「重新打开登录窗口」再试一次即可。")
                         s["result"] = {"ok": False, "code": "closed", "message": msg}
-                s["stop"] = True
+                    s["stop"] = True
                 return
             time.sleep(0.5)
 
-    def _embedded_success(self, s, cookies, platform):
-        snap = DATA_DIR / "cookies.txt"
+    def _embedded_success(self, s, cookies, platform, epoch=None):
+        with self._login_lock:
+            if epoch is None:
+                epoch = s.get("epoch")
+                if epoch is None:
+                    epoch = int(getattr(self, "_login_epoch", 0))
+            cur_epoch = int(getattr(self, "_login_epoch", 0))
+            if (
+                s.get("stop")
+                or s.get("result") is not None
+                or self._login_state is not s
+                or cur_epoch != epoch
+            ):
+                return s.get("result") or {"ok": False, "code": "canceled", "message": "已取消登录。"}
+
+        # Run slow network account probe OUTSIDE _login_lock so logout/cancel never blocks.
+        label = "账号"
         try:
             probe = self._platform_account(platform, cookies)
             label = (probe.get("account") or "").strip() or "账号"
-            pid = self._save_platform_profile(platform, cookies, label)
-            if pid:
-                saved = self._rebuild_snapshot_from_profiles()
-            else:
-                _write_cookies_file(cookies, str(snap))
-                saved = self.save_settings({"cookie_mode": "file", "cookies_file": str(snap), "login_origin": "embedded"})["settings"]
         except Exception as e:  # noqa: BLE001
-            s["result"] = {"ok": False, "code": "write_failed", "message": "保存登录态失败：" + str(e)[:120]}
+            log("platform account probe failed during login:", _redact_text(str(e))[:120])
+
+        proc_to_close = None
+        snap = DATA_DIR / "cookies.txt"
+        with self._login_lock:
+            cur_epoch = int(getattr(self, "_login_epoch", 0))
+            if (
+                s.get("stop")
+                or s.get("result") is not None
+                or self._login_state is not s
+                or cur_epoch != epoch
+            ):
+                log("discarding stale login probe result:", f"epoch={epoch}", f"cur={cur_epoch}")
+                return s.get("result") or {"ok": False, "code": "canceled", "message": "已取消登录。"}
+            try:
+                pid = self._save_platform_profile(platform, cookies, label)
+                if pid:
+                    saved = self._rebuild_snapshot_from_profiles()
+                else:
+                    _write_cookies_file(cookies, str(snap))
+                    saved = self.save_settings({"cookie_mode": "file", "cookies_file": str(snap), "login_origin": "embedded"})["settings"]
+            except Exception as e:  # noqa: BLE001
+                s["result"] = {"ok": False, "code": "write_failed", "message": "保存登录态失败：" + str(e)[:120]}
+                s["stop"] = True
+                return s["result"]
+            ok, n = self._embedded_check(cookies, platform)
+            s["result"] = {
+                "ok": True, "code": "ok", "cookies": n, "browser_name": f"{platform} · 应用内登录",
+                "message": f"已登录 {platform}（{n} 条 Cookie）",
+                "settings": saved,
+            }
             s["stop"] = True
-            return s["result"]
-        ok, n = self._embedded_check(cookies, platform)
-        s["result"] = {
-            "ok": True, "code": "ok", "cookies": n, "browser_name": f"{platform} · 应用内登录",
-            "message": f"已登录 {platform}（{n} 条 Cookie）",
-            "settings": saved,
-        }
-        s["stop"] = True
-        self._close_login_window()
-        return s["result"]
+            proc_to_close = s.get("proc")
+            s["proc"] = None
+            s["window"] = None
+            res = s["result"]
+        if proc_to_close is not None:
+            self._close_login_window(proc_to_close)
+        return res
 
     def embedded_login_poll(self):
-        s = self._login_state
-        if not s:
-            return {"open": False, "result": None, "domain_cookies": 0, "waiting": False, "settings": self._settings}
-        res = s.get("result")
-        return {
-            "open": bool(not s.get("closed") and res is None),
-            "result": res,
-            "domain_cookies": s.get("domain_cookies", 0),
-            "waiting": bool(res is None),
-            "settings": self._settings,
-        }
+        with self._login_lock:
+            s = self._login_state
+            if not s:
+                return {"open": False, "result": None, "domain_cookies": 0, "waiting": False, "settings": self._settings}
+            res = s.get("result")
+            return {
+                "open": bool(not s.get("closed") and res is None),
+                "result": res,
+                "domain_cookies": s.get("domain_cookies", 0),
+                "waiting": bool(res is None),
+                "settings": self._settings,
+            }
 
     def embedded_login_finish(self):
-        s = self._login_state
-        if not s or s.get("result") is not None:
-            res = (s or {}).get("result")
-            if res and res.get("ok"):
-                return res
-            return {"ok": False, "code": "not_open", "message": "登录窗口已关闭，请点「重新打开登录窗口」再试一次。"}
-        cookies = self._embedded_cookies(s.get("port"))
+        with self._login_lock:
+            s = self._login_state
+            if not s or s.get("result") is not None or s.get("stop"):
+                res = (s or {}).get("result")
+                if res and res.get("ok"):
+                    return res
+                return {"ok": False, "code": "not_open", "message": "登录窗口已关闭，请点「重新打开登录窗口」再试一次。"}
+            epoch = s.get("epoch")
+            if epoch is None:
+                epoch = int(getattr(self, "_login_epoch", 0))
+            port = s.get("port")
+            platform = s["platform"]
+        cookies = self._embedded_cookies(port)
         if cookies is None:
             return {"ok": False, "code": "read_failed", "keep_open": True,
                     "message": "暂时读取不到登录窗口的数据，请稍等两秒再点一次；仍然不行可以点下方「用系统浏览器登录（备选）」。"}
-        platform = s["platform"]
         ok, n = self._embedded_check(cookies, platform)
         s["domain_cookies"] = n
         if ok:
-            with self._login_lock:
-                if s.get("result") is None:
-                    self._embedded_success(s, cookies, platform)
-            return s.get("result") or {"ok": False, "code": "error", "message": "登录状态保存失败，请重试。"}
+            return self._embedded_success(s, cookies, platform, epoch=epoch)
         return {
             "ok": False, "code": "not_logged_in", "keep_open": not s.get("closed"),
             "message": f"还没有检测到 {platform} 的登录状态：请确认已在登录窗口中完成登录（例如扫码后等待页面跳转），然后再点一次。",
         }
 
     def embedded_login_cancel(self):
-        s = self._login_state
-        if s:
-            s["stop"] = True
-            self._close_login_window()
-            if s.get("result") is None:
-                s["result"] = {"ok": False, "code": "canceled", "message": "已取消登录。"}
-        self._login_state = None
+        proc_to_close = None
+        with self._login_lock:
+            self._bump_login_epoch()
+            s = self._login_state
+            if s:
+                s["stop"] = True
+                if s.get("result") is None:
+                    s["result"] = {"ok": False, "code": "canceled", "message": "已取消登录。"}
+                proc_to_close = s.get("proc")
+                s["proc"] = None
+                s["window"] = None
+            self._login_state = None
+        if proc_to_close is not None:
+            self._close_login_window(proc_to_close)
         return {"ok": True}
 
     def logout(self):
         try:
             self.embedded_login_cancel()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            snap = self._settings.get("cookie_snapshot") or ""
-            if snap and Path(snap).parent == DATA_DIR:
-                Path(snap).unlink(missing_ok=True)
-            cf = self._settings.get("cookies_file") or ""
-            if cf and Path(cf).parent == DATA_DIR:
-                Path(cf).unlink(missing_ok=True)
-        except OSError:
-            pass
-        try:
-            for p in DATA_DIR.glob("cookies.probe.*"):
-                p.unlink(missing_ok=True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            shutil.rmtree(DATA_DIR / "profiles", ignore_errors=True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            (DATA_DIR / "webview_clear.pending").write_text("1", encoding="utf-8")
-            for name in ("webview_login", "webview"):
-                shutil.rmtree(DATA_DIR / name, ignore_errors=True)
-        except Exception:  # noqa: BLE001
-            pass
-        saved_res = self.save_settings({"cookie_mode": "none", "cookie_snapshot": "", "cookies_file": "",
-                                        "login_origin": "", "profiles": {}, "active_profiles": {}})
-        saved = saved_res.get("settings", self._settings)
+        except Exception as e:  # noqa: BLE001
+            log("logout cancel embedded login failed:", repr(e))
+        with self._login_lock:
+            self._bump_login_epoch()
+            try:
+                snap = self._settings.get("cookie_snapshot") or ""
+                if snap and Path(snap).parent == DATA_DIR:
+                    Path(snap).unlink(missing_ok=True)
+                cf = self._settings.get("cookies_file") or ""
+                if cf and Path(cf).parent == DATA_DIR:
+                    Path(cf).unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                for p in DATA_DIR.glob("cookies.probe.*"):
+                    p.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                shutil.rmtree(DATA_DIR / "profiles", ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                (DATA_DIR / "webview_clear.pending").write_text("1", encoding="utf-8")
+                for name in ("webview_login", "webview"):
+                    shutil.rmtree(DATA_DIR / name, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
+            saved_res = self.save_settings({"cookie_mode": "none", "cookie_snapshot": "", "cookies_file": "",
+                                            "login_origin": "", "profiles": {}, "active_profiles": {}})
+            saved = saved_res.get("settings", self._settings)
         return {"ok": True, "settings": saved}
 
     def validate_cookies_file(self, path):
@@ -4789,8 +5842,12 @@ try {
         code, out = run_capture(cmd, timeout=100)
         text = strip_ansi(out)
         low = text.lower()
-        bad = ("could not copy chrome cookie database", "failed to decrypt", "could not find",
-               "no cookies found", "failed to get cookies", "cookie database", "unable to open database")
+        bad = ("could not copy chrome cookie database", "failed to decrypt",
+               "could not find chrome cookies database", "could not find chromium cookies database",
+               "could not find edge cookies database", "could not find brave cookies database",
+               "could not find opera cookies database", "could not find vivaldi cookies database",
+               "could not find firefox", "cookies database", "no cookies found",
+               "failed to get cookies", "cookie database", "unable to open database")
         if any(p in low for p in bad):
             friendly, detail = friendly_error(text)
             return {"ok": False, "message": friendly, "detail": detail}
@@ -4840,7 +5897,11 @@ try {
                 break
         if not expected:
             return {"ok": False, "message": "无法获取官方 SHA2-256SUMS 校验值，已拒绝更新核心并保留当前版本。"}
-        fd, tmp_name = tempfile.mkstemp(prefix="yt-dlp.update.", suffix=".exe", dir=str(DATA_DIR))
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix="yt-dlp.update.", suffix=".exe", dir=str(target.parent))
+        except Exception as e:  # noqa: BLE001
+            log("update_ytdlp create temp file failed:", str(e)[:120])
+            return {"ok": False, "message": "无法在核心目录创建临时文件，已保留当前版本：" + _redact_text(str(e))[:100]}
         os.close(fd)
         tmp = Path(tmp_name)
         try:
@@ -4852,19 +5913,55 @@ try {
             if not _valid_version(new_ver) or new_ver.lstrip("vV") != latest:
                 return {"ok": False, "message": f"核心版本校验失败（{new_ver or '空'} ≠ {latest}），已保留当前版本。"}
             backup = target.with_name(target.name + ".backup")
+            backup_tmp = None
             try:
-                shutil.copy2(target, backup)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                shutil.copy2(tmp, target)
+                bfd, btmp_name = tempfile.mkstemp(prefix="yt-dlp.backup.", suffix=".tmp", dir=str(target.parent))
+                os.close(bfd)
+                backup_tmp = Path(btmp_name)
+                shutil.copy2(target, backup_tmp)
+                if not backup_tmp.is_file() or backup_tmp.stat().st_size != target.stat().st_size:
+                    raise OSError("核心备份文件不完整")
+                os.replace(str(backup_tmp), str(backup))
+                backup_tmp = None
             except Exception as e:  # noqa: BLE001
+                log("update_ytdlp backup failed:", str(e)[:120])
+                if backup_tmp is not None:
+                    try:
+                        backup_tmp.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return {"ok": False, "message": "无法创建核心备份，已取消更新并保留当前版本：" + _redact_text(str(e))[:100]}
+            try:
+                os.replace(str(tmp), str(target))
+            except Exception as e:  # noqa: BLE001
+                log("update_ytdlp replace failed:", str(e)[:120])
+                rollback_err = None
+                need_restore = True
                 try:
-                    if backup.is_file():
-                        shutil.copy2(backup, target)
+                    if target.is_file() and backup.is_file() and target.stat().st_size == backup.stat().st_size:
+                        if hmac.compare_digest(_sha256_file(target), _sha256_file(backup)):
+                            need_restore = False
                 except Exception:  # noqa: BLE001
-                    pass
-                return {"ok": False, "message": "替换核心失败：" + _redact_text(str(e))[:100]}
+                    need_restore = True
+                if need_restore:
+                    try:
+                        if not backup.is_file():
+                            raise FileNotFoundError("备份文件不存在")
+                        os.replace(str(backup), str(target))
+                    except Exception as re_err:  # noqa: BLE001
+                        rollback_err = re_err
+                        log("update_ytdlp rollback failed:", str(re_err)[:120])
+                if rollback_err is not None:
+                    return {
+                        "ok": False,
+                        "message": (
+                            f"替换核心失败且自动回滚失败：{_redact_text(str(e))[:80]}；"
+                            f"回滚错误：{_redact_text(str(rollback_err))[:60]}；"
+                            f"备份路径：{_redact_text(str(backup))}"
+                        ),
+                        "backup": str(backup),
+                    }
+                return {"ok": False, "message": "替换核心失败，已保留原版本：" + _redact_text(str(e))[:100]}
             self._ytdlp_version = new_ver
             return {"ok": True, "updated": True, "message": f"已更新：{cur} → {new_ver}", "version": new_ver}
         except Exception as e:  # noqa: BLE001
@@ -4912,27 +6009,50 @@ for _bridge_name in JS_API_WHITELIST:
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--login-helper":
         return _login_helper_main(sys.argv[2:])
-    import webview
 
     # Single instance guard: a second launch activates the existing window instead of stacking.
     _mutex = None
-    try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-        k32.CreateMutexW.restype = ctypes.c_void_p
-        k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        _mutex = k32.CreateMutexW(None, False, "Local\\yt-dlp-desktop-single-instance")
-        if _mutex and ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-            k32.CloseHandle(_mutex)
-            log("another instance is already running; activating it")
-            _activate_existing_instance()
-            return 0
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("yt-dlp.desktop")
-    except Exception:  # noqa: BLE001
-        pass
+    if os.name == "nt":
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+            k32.CreateMutexW.restype = ctypes.c_void_p
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            _mutex = k32.CreateMutexW(None, False, "Local\\yt-dlp-desktop-single-instance")
+            if _mutex and ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                k32.CloseHandle(_mutex)
+                log("another instance is already running; activating it")
+                activated = False
+                for attempt in range(3):
+                    if _activate_existing_instance():
+                        activated = True
+                        break
+                    if attempt < 2:
+                        time.sleep(0.2)
+                if activated:
+                    return 0
+                log("another instance is already running, but failed to activate existing main window")
+                _show_single_instance_notice()
+                return 1
+        except Exception as e:  # noqa: BLE001
+            log("single instance mutex init failed:", repr(e))
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("yt-dlp.desktop")
+        except Exception as e:  # noqa: BLE001
+            log("set AppUserModelID failed:", repr(e))
+
+    # Pre-check WebView2 Runtime availability on Windows before launching UI.
+    if os.name == "nt" and not _webview2_runtime_version():
+        log("WebView2 runtime not detected; prompting user to install Evergreen runtime")
+        _show_webview2_dialog(
+            "缺少 Microsoft Edge WebView2 运行时",
+            "未检测到 Microsoft Edge WebView2 运行时，无法打开应用界面。\n\n"
+            "点击「确定」立即打开微软官方 WebView2 Evergreen 下载页，安装完成后重新启动即可；\n"
+            "点击「取消」退出。",
+            offer_download=True,
+        )
+        return 1
+
     api = Api()
     # Pending profile cleanup from a previous logout: run before WebView2 starts and locks files.
     try:
@@ -4941,64 +6061,39 @@ def main():
             for name in ("webview_login", "webview"):
                 shutil.rmtree(DATA_DIR / name, ignore_errors=True)
             marker.unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        log("webview pending clear failed:", repr(e))
     index = _resource("web/index.html")
     geom = api._settings.get("window_geom") or {}
-    win_w = 1260
-    win_h = 860
-    win_x = None
-    win_y = None
-    try:
-        gw = int(geom.get("width") or 0)
-        gh = int(geom.get("height") or 0)
-        if gw >= 1040 and gh >= 720:
-            win_w, win_h = min(gw, 5000), min(gh, 3500)
-        gx, gy = geom.get("x"), geom.get("y")
-        if gx is not None and gy is not None:
-            import ctypes
-            user32 = ctypes.windll.user32
-            sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
-            gx, gy = int(gx), int(gy)
-            if -gw + 200 < gx < sw - 160 and -40 < gy < sh - 120:
-                win_x, win_y = gx, gy
-    except Exception:  # noqa: BLE001
-        pass
+    monitors = _get_monitor_work_areas()
+    clamped = _clamp_window_geom(geom, monitors)
+    win_w = clamped["width"]
+    win_h = clamped["height"]
+    win_x = clamped["x"]
+    win_y = clamped["y"]
+    min_w = min(MIN_WINDOW_WIDTH, win_w)
+    min_h = min(MIN_WINDOW_HEIGHT, win_h)
     create_kwargs = dict(
         url=index.as_uri(),
         js_api=JsApiFacade(api),
         width=win_w,
         height=win_h,
-        min_size=(1040, 720),
+        min_size=(min_w, min_h),
         background_color="#000000" if api._settings.get("theme") == "dark" else "#ffffff",
         text_select=True,
     )
-    if win_x is not None:
+    if win_x is not None and win_y is not None:
         create_kwargs["x"] = win_x
         create_kwargs["y"] = win_y
-    window = webview.create_window(APP_NAME, **create_kwargs)
-    api._window = window
 
     def on_closing():
         if getattr(api, "_quitting", False):
-            try:
-                api._manager.pause_all_for_exit()
-                api._manager.kill_all()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                api.embedded_login_cancel()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                api._tray_stop()
-            except Exception:  # noqa: BLE001
-                pass
+            _cleanup_on_exit(api)
             return None
         try:
             if api._manager.has_active():
                 try:
-                    window.evaluate_js("window.__onCloseRequest && window.__onCloseRequest()")
+                    api._window.evaluate_js("window.__onCloseRequest && window.__onCloseRequest()")
                 except Exception as e:  # noqa: BLE001
                     log("close hook js failed:", str(e)[:80])
                 return False
@@ -5012,30 +6107,53 @@ def main():
                 g["y"] = int(w.y)
             except Exception:  # noqa: BLE001
                 pass
-            if g["width"] >= 900 and g["height"] >= 600:
+            if g["width"] >= MIN_WINDOW_WIDTH and g["height"] >= MIN_WINDOW_HEIGHT:
                 api.save_settings({"window_geom": g})
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            api._quitting = True
-            api._manager.pause_all_for_exit()
-            api._manager.kill_all()
-            api.embedded_login_cancel()
-            api._tray_stop()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            log("save window_geom on closing failed:", repr(e))
+        api._quitting = True
+        _cleanup_on_exit(api)
         return None
 
+    def _post_start():
+        try:
+            _record_main_hwnd()
+        except Exception as e:  # noqa: BLE001
+            log("post_start record hwnd failed:", repr(e))
+        try:
+            api.tray_setup()
+        except Exception as e:  # noqa: BLE001
+            log("post_start tray_setup failed:", repr(e))
+
     try:
-        window.events.closing += on_closing
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        threading.Timer(1.2, api.tray_setup).start()
-    except Exception:  # noqa: BLE001
-        pass
-    # Persistent WebView2 profile: keeps the in-app login session between runs.
-    webview.start(private_mode=False, storage_path=str(DATA_DIR / "webview"))
+        import webview
+        window = webview.create_window(APP_NAME, **create_kwargs)
+        api._window = window
+        try:
+            window.events.closing += on_closing
+        except Exception as e:  # noqa: BLE001
+            log("attach closing event failed:", repr(e))
+        try:
+            t = threading.Timer(1.2, _post_start)
+            t.daemon = True
+            t.start()
+        except Exception as e:  # noqa: BLE001
+            log("schedule post_start timer failed:", repr(e))
+        # Persistent WebView2 profile: keeps the in-app login session between runs.
+        webview.start(private_mode=False, storage_path=str(DATA_DIR / "webview"))
+    except Exception as e:  # noqa: BLE001
+        log("webview start failed:", repr(e))
+        api._quitting = True
+        _cleanup_on_exit(api)
+        _show_webview2_dialog(
+            "无法启动应用界面",
+            "启动应用窗口失败，可能是系统缺少或损坏了 Microsoft Edge WebView2 运行时。\n\n"
+            f"错误信息：{_redact_text(str(e))[:200]}\n\n"
+            "点击「确定」打开微软官方 WebView2 Evergreen 下载页，点击「取消」退出。",
+            offer_download=True,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
