@@ -57,6 +57,7 @@
 
     <div class="side-group">
       <div class="group-label">导航</div>
+      <span class="nav-ind" id="navInd" aria-hidden="true"></span>
       <button class="nav-item active" data-page="download">
         <svg class="ni" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5v10.5m0 0 4.2-4.2M12 15l-4.2-4.2"/><path d="M5 19.5h14"/></svg>
         <span>下载</span>
@@ -87,6 +88,9 @@
         <span id="crumbText">下载</span>
       </div>
       <div class="topbar-right">
+        <button class="icon-ghost" id="btnHelp" title="快速上手 / 使用引导">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.6 2.2c-.8.5-1.2 1-1.2 1.9"/><circle cx="12" cy="17" r=".7" fill="currentColor" stroke="none"/></svg>
+        </button>
         <button class="icon-ghost" id="btnTheme" title="切换到纯黑主题">
           <svg class="ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5.2 5.2l1.7 1.7M17.1 17.1l1.7 1.7M5.2 18.8l1.7-1.7M17.1 6.9l1.7-1.7"/></svg>
           <svg class="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg>
@@ -152,7 +156,10 @@
 
       <div class="section-head">
         <h2>下载任务<span class="count" id="jobCount">0</span></h2>
-        <button class="btn ghost sm" id="btnClearDone">清除已完成</button>
+        <div class="section-side">
+          <span class="job-summary" id="jobSummary"></span>
+          <button class="btn ghost sm" id="btnClearDone">清除已完成</button>
+        </div>
       </div>
       <div id="jobList"></div>
     </section>
@@ -353,6 +360,28 @@
     <div class="clip-actions">
       <button type="button" class="btn ghost" id="btnClipIgnore">忽略</button>
       <button type="button" class="btn primary" id="btnClipGo">解析并下载</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 快速上手 / 引导 ==================== -->
+<div id="welcomeModal" class="modal clip-modal hidden" aria-hidden="true">
+  <div class="clip-card welcome-card" role="dialog" aria-modal="true" aria-label="快速上手">
+    <div class="clip-head">
+      <div class="clip-title" id="welcomeTitle">欢迎使用 yt-dlp 桌面版</div>
+      <button class="icon-ghost" id="btnWelcomeClose" title="关闭 (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="welcome-steps">
+      <div class="w-step"><span class="w-n">1</span><div><div class="w-t">粘贴链接，或直接拖进来</div><div class="w-d">把视频链接 / 分享文案 / BV 号粘到输入框；把整页文本拖到卡片上会自动切换「批量」模式并开始解析。</div></div></div>
+      <div class="w-step"><span class="w-n">2</span><div><div class="w-t">复制链接切回窗口，自动询问是否下载</div><div class="w-d">只有窗口打开且在前台时才检测剪贴板；点「忽略」后同一链接不再打扰，后台复制普通网页不会弹窗。</div></div></div>
+      <div class="w-step"><span class="w-n">3</span><div><div class="w-t">解析 → 选清晰度 → 下载</div><div class="w-d">只有需要登录解锁最高清的平台才需要登录：点「登录」在应用内扫码即可，无需安装插件、无需导出 Cookie。</div></div></div>
+      <div class="w-step"><span class="w-n">4</span><div><div class="w-t">有新版本会主动弹窗提醒</div><div class="w-d">软件会定时检查 GitHub 更新，发现新版本弹出通知，一键下载校验并自动重启完成更新。</div></div></div>
+    </div>
+    <div class="clip-actions">
+      <button type="button" class="btn ghost" id="btnWelcomePlatforms">看看支持平台</button>
+      <button type="button" class="btn primary" id="btnWelcomeDone">开始使用</button>
     </div>
   </div>
 </div>
