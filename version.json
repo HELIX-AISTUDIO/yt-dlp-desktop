@@ -10,8 +10,8 @@
     "默认纯白主题；已登录平台显示绿色标记；新增开机自启动开关与单实例守护"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v2.2.0/yt-dlp-desktop-update.zip",
-  "update_size": 12521133,
-  "sha256": "aa519942d5e037e772366419667bfc800b45a387a613972895d47f6afc15f748",
+  "update_size": 12518672,
+  "sha256": "4295e1face3243504536f096778f76419c2beb2442670cbdb2c866d02e79838c",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v2.2.0/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
