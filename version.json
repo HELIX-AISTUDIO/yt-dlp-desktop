@@ -1,7 +1,8 @@
 {
-  "version": "1.3.1",
+  "version": "1.3.2",
   "published_at": "2026-12-23",
   "notes": [
+    "界面精简：隐藏下载核心、组件版本、路径、提取器清单与技术详情等后端信息，清理无用小字，只保留用户可见功能",
     "引导弹窗改为分步引导（4 步 + 进度点 + 上一步/下一步），只能点 X 或完成步骤关闭，点击空白处与 Esc 不再误关",
     "更新更稳：事务式替换 + 失败自动回滚 + 版本一致性校验，杜绝更新循环",
     "关闭窗口不再丢任务：最小化到托盘后台继续，重启后任务可恢复续传",
@@ -9,12 +10,11 @@
     "错误本地化：DRM / 需登录 / 地区限制 / 限流 / 磁盘不足等给出一键动作",
     "登录态健康检查（B站实时校验）与多账号档案切换；剪贴板忽略记录持久化",
     "界面小字说明大幅精简；新增快捷键 Ctrl+V / Ctrl+1·2·3 / Ctrl+B / Ctrl+Shift+O / ?",
-    "窗口位置大小与上次页面记忆；重复启动自动激活已有窗口",
-    "新增 诊断包导出、缓存清理、设置导入导出、恢复默认、代理测试；发版接入自动化测试"
+    "窗口位置大小与上次页面记忆；重复启动自动激活已有窗口"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.1/yt-dlp-desktop-update.zip",
-  "update_size": 20038529,
-  "sha256": "0dc0ae12ac25f77228ac10db5e247cf15f2c5d3a68a8a1a45cac0ae616f2419f",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.1/yt-dlp-desktop-win64.zip",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.2/yt-dlp-desktop-update.zip",
+  "update_size": 20035731,
+  "sha256": "df2a12879f0114a24351bc6fd4e62f94286f410f1b4912108bb47beb364ed58e",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.2/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
