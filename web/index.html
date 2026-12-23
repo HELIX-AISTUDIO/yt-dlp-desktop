@@ -66,7 +66,6 @@
       <button class="nav-item" data-page="platforms">
         <svg class="ni" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg>
         <span>支持平台</span>
-        <span class="nav-side" id="navSites"></span>
       </button>
       <button class="nav-item" data-page="settings">
         <svg class="ni" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9.5m4.7 0H20M4 17h2.8m4.7 0H20"/><circle cx="16" cy="7" r="2.3"/><circle cx="8.2" cy="17" r="2.3"/></svg>
@@ -77,8 +76,6 @@
     <div class="side-divider"></div>
 
     <div class="side-status" id="sideStatus"></div>
-
-    <div class="side-foot" id="sideFoot">yt-dlp <span id="footVer">v2.0.0</span><br>本地运行 · 数据不上传</div>
   </aside>
 
   <main class="main" id="main">
@@ -187,37 +184,12 @@
         </div>
         <div class="search-wrap">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="platSearch" type="text" placeholder="搜索平台、域名或说明，例如：B站、youtube、音乐…" spellcheck="false">
+          <input id="platSearch" type="text" placeholder="搜索平台" spellcheck="false">
         </div>
       </div>
 
       <div id="platformGroups"></div>
 
-      <div class="card" id="extCard">
-        <div class="card-head-row">
-          <div>
-            <div class="card-title" id="extTitle">全部提取器</div>
-          </div>
-          <div class="ext-controls">
-            <input id="extSearch" class="input" type="text" placeholder="搜索提取器，如 bilibili、tiktok…" spellcheck="false">
-            <label class="check"><input type="checkbox" id="extShowBroken"><span>显示已失效</span></label>
-          </div>
-        </div>
-        <div class="ext-grid" id="extGrid"></div>
-        <div class="ext-more"><button class="btn ghost sm" id="btnExtMore">显示更多</button><span id="extCountNote"></span></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">它不能下载什么</div>
-        <ul class="limit-list">
-          <li><b>DRM 加密流媒体</b>：Netflix、Disney+、HBO Max、Prime Video、Hulu、Apple TV+、Spotify 等订阅平台，以及国内平台（爱奇艺 / 腾讯视频 / 优酷等）的 VIP 加密正片。yt-dlp 不破解 Widevine / PlayReady / FairPlay。</li>
-          <li><b>加密的 HLS</b>：SAMPLE-AES / FairPlay 加密流无法解密（普通 AES-128 可由 ffmpeg 处理）。</li>
-          <li><b>微信生态</b>：视频号、朋友圈、公众号内嵌视频、小程序、群文件（私有协议加密，无提取器）。</li>
-          <li><b>磁力、BT、迅雷链接、网盘分享页</b>：百度网盘 / 阿里云盘 / 夸克等需要客户端协议与签名，不支持。</li>
-          <li><b>未登录的私密 / 会员内容</b>：点击页面上的「一键登录」自动读取浏览器登录态即可解锁。</li>
-          <li><b>已失效的提取器</b>：完整列表中被划掉、标注「已失效」的条目，需要等待 yt-dlp 版本更新修复。</li>
-        </ul>
-      </div>
     </section>
 
     <!-- ==================== 设置 ==================== -->
@@ -314,7 +286,6 @@
             <label class="check"><input type="checkbox" id="setAutostart"><span>开机自动启动</span></label>
           </div>
           <div class="tools-row">
-            <button class="btn ghost sm" id="btnDiag">导出诊断包</button>
             <button class="btn ghost sm" id="btnCleanCache">清理缓存</button>
             <button class="btn ghost sm" id="btnExportSettings">导出设置</button>
             <button class="btn ghost sm" id="btnImportSettings">导入设置</button>
@@ -323,12 +294,12 @@
         </div>
 
         <div class="card" id="updateCard">
-          <div class="card-title">组件与更新</div>
+          <div class="card-title">软件更新</div>
           <div class="upd-block">
             <div class="upd-row">
               <div class="upd-info">
-                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v2.2.0</span></div>
-                <div class="upd-sub" id="appUpdateStatus">自动检查 GitHub 更新</div>
+                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.3.2</span></div>
+                <div class="upd-sub" id="appUpdateStatus">自动检查更新</div>
               </div>
               <div class="upd-actions">
                 <button class="btn ghost sm" id="btnCheckUpdate">检查更新</button>
@@ -340,22 +311,7 @@
               <div class="bar"><div class="bar-fill" id="appUpdateBar" style="width:0%"></div></div>
               <div class="upd-sub" id="appUpdateMsg"></div>
             </div>
-            <label class="check" style="margin-top:10px"><input type="checkbox" id="setAutoUpdate"><span>自动检查更新并弹窗提醒</span></label>
           </div>
-          <div class="upd-sep"></div>
-          <div class="upd-block">
-            <div class="upd-row">
-              <div class="upd-info">
-                <div class="upd-name">yt-dlp 下载核心 <span class="tag mute" id="coreVerTag">2026.12.12</span></div>
-                <div class="upd-sub" id="coreUpdateStatus">yt-dlp 官方核心</div>
-              </div>
-              <div class="upd-actions">
-                <button class="btn ghost sm" id="btnUpdateYtdlp">检查并更新</button>
-              </div>
-            </div>
-            <div class="upd-sub" id="updateResult" style="margin-top:6px"></div>
-          </div>
-          <div class="kv" id="aboutList" style="margin-top:16px;margin-bottom:0"></div>
         </div>
       </div>
     </section>
@@ -426,12 +382,11 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </div>
-    <div class="welcome-progress" id="welcomeDots"><i class="on"></i><i></i><i></i><i></i></div>
+    <div class="welcome-progress" id="welcomeDots"><i class="on"></i><i></i><i></i></div>
     <div class="welcome-steps" id="welcomeSteps">
       <div class="guide-step"><span class="guide-n">1</span><div><div class="guide-t">粘贴链接，或拖入整页文本</div></div></div>
       <div class="guide-step"><span class="guide-n">2</span><div><div class="guide-t">复制链接切回窗口，自动询问下载</div><div class="guide-d">仅窗口在前台时生效</div></div></div>
-      <div class="guide-step"><span class="guide-n">3</span><div><div class="guide-t">解析 → 选清晰度 → 下载</div><div class="guide-d">需 4K 时在应用内扫码登录</div></div></div>
-      <div class="guide-step"><span class="guide-n">4</span><div><div class="guide-t">新版本自动弹窗提醒</div><div class="guide-d">一键更新并重启</div></div></div>
+      <div class="guide-step"><span class="guide-n">3</span><div><div class="guide-t">解析 → 选清晰度 → 下载</div></div></div>
     </div>
     <div class="welcome-keys"><kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴解析 · <kbd>Ctrl</kbd>+<kbd>1/2/3</kbd> 切页 · <kbd>Ctrl</kbd>+<kbd>B</kbd> 批量 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> 文件夹</div>
     <div class="clip-actions welcome-actions">
