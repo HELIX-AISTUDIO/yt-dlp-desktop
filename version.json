@@ -1,19 +1,18 @@
 {
-  "version": "1.3.6",
+  "version": "1.3.7",
   "published_at": "2026-12-23",
   "notes": [
-    "更新修复：自更新替换失败回滚时完整恢复含 _internal/bin 的整个运行库，避免回滚后丢失 yt-dlp / ffmpeg / ffprobe / deno 核心组件",
-    "更新修复：旧进程 20 秒内未退出或新版启动失败会明确中止并回滚；pending_version.txt 改为替换完成后写入且启动失败不残留，杜绝误跳过版本",
-    "下载修复：取消任务只清理本次产生的 .part / .ytdl / 分片临时文件，不再误删成品，也不再误删其他正在运行的同名任务临时文件",
-    "下载修复：修复应用内临时下载路径重复拼接扩展名导致清不干净的问题，并消除 Popen 启动窗口期取消丢失、排队任务移除后仍启动孤儿进程的问题",
-    "下载修复：单次任务勾选的字幕设置优先于全局默认（含明确不勾选字幕），历史任务缺少该字段时才回退全局默认",
-    "界面修复：批量面板切换模式不再重建清晰度/片段/字幕控件，保留输入焦点；切换或删除账号档案、刷新登录页、在线检查失败时清除旧‘已验证’徽标；剪贴板异步返回时遇到其他弹窗不再叠弹窗",
-    "升级提示：从 v1.3.5 升级请先暂停所有下载任务再立即重启应用；若旧版更新异常导致核心缺失，下载本版本全量包 yt-dlp-desktop-win64.zip 覆盖原文件夹即可恢复（设置与登录态不受影响）"
+    "平台：新增红果短剧精选卡片（官方图标、官网直达）与官网/分享短链识别（含剪贴板与批量提取）；如实标注动态签名与加密流限制，并给出官方观看与公开直链替代指引",
+    "引导：快速上手新增第 1 步「依赖与工具」，实时展示内置 yt-dlp / FFmpeg / Deno 与系统 WebView2 运行时状态，区分便携版已内置项与按需安装项并提供官方入口",
+    "稳定：Windows 下载/解析进程组启用 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE，主程序被外部强杀时系统自动清理子进程，不再残留后台任务",
+    "稳定：设置保存的 icacls 权限收紧移到设置锁外执行，关窗保存窗口位置统一走设置锁与原子写，消除低概率写盘竞争",
+    "界面：修复多层弹窗（如更新弹窗叠加确认框）关闭后焦点恢复互相覆盖的问题，逐层准确回到原触发按钮",
+    "交付：CI 升级 checkout@v7 / setup-python@v7（原生 Node 24），消除 Node 20 弃用警告；从 v1.3.6 升级可在设置中直接重启应用更新"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.6/yt-dlp-desktop-update.zip",
-  "update_size": 21065266,
-  "sha256": "d8c1b24df56ac64c1895d0c84b98c8f04ad40436cbb96a606dd200e124d224a6",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.6/yt-dlp-desktop-win64.zip",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.7/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.7/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop",
-  "full_size": 165333500
+  "full_size": 0
 }

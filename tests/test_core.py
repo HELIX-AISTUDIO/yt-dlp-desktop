@@ -152,3 +152,167 @@ def test_clipboard_dismiss_modes(monkeypatch):
     assert api._settings["clip_ignored"] == ["u3|1"] and "u3" in api._settings["handled_urls"]
     api.clipboard_clear_ignored()
     assert api._settings["clip_ignored"] == [] and api._settings["handled_urls"] == []
+
+
+def test_hongguo_platform_catalog_and_links(dummy_api):
+    import json
+    data = json.loads((ROOT / "platforms.json").read_text(encoding="utf-8"))
+    dummy_api._platforms = data
+    cn = next(g["items"] for g in data["groups"] if g["id"] == "cn")
+    names = [it["name"] for it in cn]
+    assert "红果短剧" in names
+    assert len(names) == len(set(names)), "duplicate platform names in cn group"
+    item = next(it for it in cn if it["name"] == "红果短剧")
+    assert (ROOT / "web" / "logos" / item["logo"]).is_file()
+    assert item["url"] == "https://hongguoduanju.com" and item["url"].startswith("https://")
+    assert item["login"] is False and item["login_url"] == ""
+    assert "签名" in item["note"] and "直接解析" in item["note"]
+
+    assert dummy_api._guess_platform("https://hongguoduanju.com/detail?series_id=123")["name"] == "红果短剧"
+    assert dummy_api._guess_platform("https://novelquickapp.com/s/AbCd123/")["name"] == "红果短剧"
+    assert dummy_api._guess_platform("https://www.hongguoduanju.com/player/123/v1_abc")["name"] == "红果短剧"
+
+    text = "推荐 https://hongguoduanju.com/detail?series_id=123 和 https://novelquickapp.com/s/xyz987/ 重复 https://hongguoduanju.com/detail?series_id=123"
+    res = dummy_api.extract_batch_links(text)
+    assert res["ok"] is True and res["count"] == 2
+    assert res["urls"] == ["https://hongguoduanju.com/detail?series_id=123", "https://novelquickapp.com/s/xyz987/"]
+
+
+def test_hongguo_parse_url_short_circuits_without_subprocess(dummy_api, monkeypatch):
+    monkeypatch.setattr(app, "YTDLP", Path("yt-dlp.exe"))
+    calls = []
+
+    def forbidden_capture(*a, **k):
+        calls.append((a, k))
+        raise AssertionError("hongguo page URLs must not spawn yt-dlp")
+
+    monkeypatch.setattr(app, "run_capture", forbidden_capture)
+    for u in ("https://hongguoduanju.com/detail?series_id=123", "https://hongguoduanju.com/player/123/v1_abc",
+              "https://novelquickapp.com/s/abc123/"):
+        r = dummy_api.parse_url(u)
+        assert r["ok"] is False and r["login"] is False
+        assert r["error_action"] == "hongguo" and r["error_kind"] == "unsupported"
+        assert "替代方式" in r["detail"] and "直链" in r["detail"]
+    assert calls == []
+    # Direct media URLs (even on hongguo domains or with query strings) are NOT page URLs.
+    assert app._is_hongguo_page_url("https://cdn.hongguoduanju.com/ep1.mp4?token=abc") is False
+    assert app._is_hongguo_page_url("https://example.com/a.m3u8") is False
+
+
+def test_webview2_runtime_version_registry(monkeypatch):
+    import os
+    import types
+    if os.name != "nt":
+        assert app._webview2_runtime_version() == ""
+        return
+
+    def make_fake(mapping):
+        class FakeKey:
+            def __init__(self, key_id):
+                self.key_id = key_id
+
+            def __enter__(self):
+                return self.key_id
+
+            def __exit__(self, *a):
+                return False
+
+        def open_key(hive, sub):
+            key_id = (hive, sub)
+            if key_id not in mapping:
+                raise FileNotFoundError("not found")
+            return FakeKey(key_id)
+
+        def query_value_ex(key_id, name):
+            return (mapping[key_id], 1)
+
+        return types.SimpleNamespace(
+            HKEY_CURRENT_USER=1, HKEY_LOCAL_MACHINE=2,
+            OpenKey=open_key, QueryValueEx=query_value_ex,
+        )
+
+    monkeypatch.setitem(sys.modules, "winreg", make_fake({}))
+    assert app._webview2_runtime_version() == ""
+
+    guid = r"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    k_cu = (1, rf"Software\Microsoft\EdgeUpdate\Clients\{guid}")
+    k_lm = (2, rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{guid}")
+    fake = make_fake({k_cu: "0.0.0.0", k_lm: "131.0.2903.99"})
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    assert app._webview2_runtime_version() == "131.0.2903.99"
+
+
+def test_winjob_kill_on_close_terminates_child_on_handle_close():
+    import os
+    import subprocess
+    import time
+    import ctypes
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(app._JobObjectExtendedLimitInformation) == 144
+    if os.name != "nt":
+        return
+    job = app._WinJob()
+    proc = None
+    try:
+        assert job.handle and job.kill_on_close, "Job Object KILL_ON_JOB_CLOSE must be set"
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(app, "CREATE_NO_WINDOW", 0),
+        )
+        assert job.assign(proc) is True
+        time.sleep(0.2)
+        assert proc.poll() is None, "child should still be alive while job handle is open"
+        job.close()  # closing last handle of a KILL_ON_JOB_CLOSE job must kill the child
+        deadline = time.time() + 8
+        while proc.poll() is None and time.time() < deadline:
+            time.sleep(0.1)
+        assert proc.poll() is not None, "child survived Job Object handle close despite KILL_ON_JOB_CLOSE"
+    finally:
+        job.close()
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+
+def test_settings_acl_runs_outside_settings_lock_and_geom_saved(dummy_api, monkeypatch, api_env):
+    import json
+    import threading
+
+    class TrackingLock:
+        def __init__(self):
+            self._r = threading.RLock()
+            self.held = False
+
+        def __enter__(self):
+            self._r.acquire()
+            self.held = True
+            return self
+
+        def __exit__(self, *a):
+            self.held = False
+            self._r.release()
+            return False
+
+    lock = TrackingLock()
+    dummy_api._settings_lock = lock
+    acl_lock_states = []
+    monkeypatch.setattr(app, "_restrict_acl", lambda p: acl_lock_states.append(lock.held))
+
+    r1 = dummy_api.save_settings({"subtitles": True})
+    assert r1["ok"] is True
+    r2 = dummy_api.save_settings({"window_geom": {"width": 1280, "height": 800, "x": 10, "y": 20}})
+    assert r2["ok"] is True
+    on_disk = json.loads((api_env / "settings.json").read_text(encoding="utf-8"))
+    assert on_disk["window_geom"]["width"] == 1280 and dummy_api._settings["window_geom"]["height"] == 800
+
+    dummy_api.clipboard_dismiss("sig-a", ["https://hongguoduanju.com/detail?series_id=1"], "ignore")
+    dummy_api.clipboard_clear_ignored()
+    r3 = dummy_api.reset_settings()
+    assert r3["ok"] is True and r3["settings"]["onboarded"] is True
+
+    assert len(acl_lock_states) >= 5, "expected ACL application on all settings save paths"
+    assert all(state is False for state in acl_lock_states), "icacls/_restrict_acl must never run inside _settings_lock"

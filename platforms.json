@@ -266,6 +266,21 @@
      "logo": "meipai.png"
     },
     {
+     "name": "红果短剧",
+     "short": "红果",
+     "color": "#ff6a1a",
+     "domain": "hongguoduanju.com",
+     "login": false,
+     "note": "免费短剧/漫剧；支持官网与分享短链识别；正片为签名加密流暂不支持直接解析，可用官方客户端或公开直链",
+     "url": "https://hongguoduanju.com",
+     "login_url": "",
+     "match": [
+      "hongguoduanju",
+      "novelquickapp"
+     ],
+     "logo": "hongguo.png"
+    },
+    {
      "name": "网易云音乐",
      "short": "网",
      "color": "#c20c0c",

@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.3.6"
+APP_VERSION = "1.3.7"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -434,12 +434,49 @@ def _cleanup_partial_files(target, since=0):
     return removed
 
 
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS = 9
+
+
+class _JobObjectBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in (
+        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+    )]
+
+
+class _JobObjectExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobObjectBasicLimitInformation),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
 class _WinJob:
-    """Best-effort Windows Job Object so cancellation/timeout terminates the whole process tree."""
+    """Best-effort Windows Job Object so cancellation/timeout (or parent kill) terminates the whole process tree."""
 
     def __init__(self):
         self.handle = None
         self._k32 = None
+        self.kill_on_close = False
         if os.name != "nt":
             return
         try:
@@ -452,10 +489,20 @@ class _WinJob:
             k32.TerminateJobObject.restype = ctypes.c_bool
             k32.CloseHandle.argtypes = [ctypes.c_void_p]
             k32.CloseHandle.restype = ctypes.c_bool
+            k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            k32.SetInformationJobObject.restype = ctypes.c_bool
             self._k32 = k32
             self.handle = k32.CreateJobObjectW(None, None)
+            if self.handle:
+                info = _JobObjectExtendedLimitInformation()
+                info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                self.kill_on_close = bool(k32.SetInformationJobObject(
+                    self.handle, _JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                    ctypes.byref(info), ctypes.sizeof(info),
+                ))
         except Exception:  # noqa: BLE001
             self.handle = None
+            self.kill_on_close = False
 
     def assign(self, proc):
         if not self.handle or not self._k32:
@@ -633,6 +680,31 @@ def detect_runtimes():
     add("node", Path(r"C:\Program Files\nodejs\node.exe"))
     add("node", Path(r"C:\Program Files (x86)\nodejs\node.exe"))
     return runtimes
+
+
+def _webview2_runtime_version():
+    """Best-effort read of installed Edge WebView2 Runtime version from registry (never raises)."""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    guid = r"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    roots = [
+        (winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\EdgeUpdate\Clients\{guid}"),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{guid}"),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{guid}"),
+    ]
+    for hive, sub in roots:
+        try:
+            with winreg.OpenKey(hive, sub) as key:
+                pv = str(winreg.QueryValueEx(key, "pv")[0] or "").strip()
+                if pv and pv != "0.0.0.0":
+                    return pv
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
 
 
 BROWSER_EXES = {
@@ -993,18 +1065,20 @@ def load_settings():
     s = _normalize_settings(s)
     if migrated or existing and s.get("schema_version", 2) > 2:
         pass
-    if migrated:
-        save_settings_file(s)
+    if migrated and save_settings_file(s):
+        _restrict_acl(SETTINGS_PATH)
     return s
 
 
 def save_settings_file(s):
-    """Atomically persist settings. Returns True on success so callers never report false success."""
+    """Atomically persist settings JSON. Callers apply _restrict_acl after releasing _settings_lock.
+
+    Returns True on success so callers never report false success.
+    """
     tmp = SETTINGS_PATH.with_name(f"{SETTINGS_PATH.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, SETTINGS_PATH)
-        _restrict_acl(SETTINGS_PATH)
         return True
     except Exception as e:  # noqa: BLE001
         log("save settings failed:", e)
@@ -2171,15 +2245,17 @@ VIDEO_HOSTS = (
     "tiktok.com", "x.com", "twitter.com", "t.co", "instagram.com", "facebook.com", "fb.watch",
     "twitch.tv", "reddit.com", "redd.it", "vimeo.com", "dailymotion.com", "nicovideo.jp",
     "music.163.com", "163.com", "soundcloud.com", "bandcamp.com", "kuaishou.com", "pipix.com",
-    "pearvideo.com", "miaopai.com",
+    "pearvideo.com", "miaopai.com", "hongguoduanju.com", "novelquickapp.com",
 )
 _MEDIA_EXTS = (".mp4", ".m3u8", ".webm", ".flv", ".mkv", ".mov", ".ts")
+HONGGUO_PAGE_HOSTS = ("hongguoduanju.com", "novelquickapp.com")
 _URL_RE = re.compile(r"https?://[^\s<>\"'，。；！？、）】》\[\]]+")
 _BV_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
 _CLIP_ALIASES = {
     "b23.tv": "哔哩哔哩", "bili2233.cn": "哔哩哔哩", "bilibili.tv": "哔哩哔哩", "youtu.be": "YouTube",
     "v.douyin.com": "抖音", "xhslink.com": "小红书", "t.co": "X（Twitter）", "vm.tiktok.com": "TikTok",
     "vt.tiktok.com": "TikTok", "fb.watch": "Facebook", "redd.it": "Reddit", "b23.wtf": "哔哩哔哩",
+    "hongguoduanju.com": "红果短剧", "novelquickapp.com": "红果短剧",
 }
 
 
@@ -2189,6 +2265,15 @@ def _url_host(url):
         return (urlparse(url).hostname or "").lower()
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _is_hongguo_page_url(url):
+    """Hongguo detail/player/share page URLs (not direct media URLs) have no yt-dlp extractor."""
+    host = _url_host(url)
+    if not host or not any(host == h or host.endswith("." + h) for h in HONGGUO_PAGE_HOSTS):
+        return False
+    clean = str(url or "").split("?", 1)[0].split("#", 1)[0].lower()
+    return not clean.endswith(_MEDIA_EXTS)
 
 
 def _is_supported_link(url):
@@ -2586,7 +2671,8 @@ def _pending_update_guard(api):
             s = dict(api._settings)
             s["update_skipped_version"] = pending
             api._settings = s
-            save_settings_file(s)
+            if save_settings_file(s):
+                _restrict_acl(SETTINGS_PATH)
             api._set_update(phase="error", message=f"更新后版本未变化（仍为 v{APP_VERSION}），已暂停对该版本的更新提示。")
     except Exception as e:  # noqa: BLE001
         log("pending update guard failed:", str(e)[:100])
@@ -2890,6 +2976,7 @@ class Api:
             if not save_settings_file(s):
                 return {"ok": False, "message": "保存设置失败，已保留原设置", "settings": self._settings}
             self._settings = s
+        _restrict_acl(SETTINGS_PATH)
         with self._manager.cv:
             self._manager.cv.notify_all()
         return {"ok": True, "settings": s}
@@ -3351,6 +3438,7 @@ class Api:
             "ffmpeg_ok": bool(FFMPEG and FFMPEG.is_file()),
             "ffmpeg_version": self._ffmpeg_version,
             "runtimes": self._runtimes,
+            "webview2_version": _webview2_runtime_version(),
             "settings": self._settings,
             "platforms": {"groups": self._platforms_with_counts()},
             "extractors": self._extractors,
@@ -3402,6 +3490,21 @@ class Api:
                 self._parse_cancelled.discard(token)
                 return {"ok": False, "error": "已取消解析", "detail": "", "login": False,
                         "error_kind": "cancelled", "error_action": "", "cancelled": True}
+        if _is_hongguo_page_url(url):
+            return {
+                "ok": False,
+                "error": "红果短剧详情页/分享页暂不能直接解析下载（动态签名加密流）",
+                "detail": (
+                    "红果短剧的播放地址需官方客户端签名获取，正片视频采用加密分发，本工具不绕过平台加密保护，"
+                    "因此详情页、播放页与分享短链不会进入 yt-dlp 解析。\n"
+                    "可行替代方式：\n"
+                    "1. 点击「打开红果网页版」，在浏览器或红果官方客户端中观看（上方链接已识别归类为红果短剧）。\n"
+                    "2. 若你手上有公开未加密的 .mp4 / .m3u8 媒体直链（如公开宣传片直链），直接粘贴该直链即可正常解析下载。"
+                ),
+                "login": False,
+                "error_kind": "unsupported",
+                "error_action": "hongguo",
+            }
         cmd = [str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-J", "--flat-playlist", "--playlist-end", "100",
                "--no-warnings", *self.net_args(), "--", url]
         log("PARSE", url)
@@ -3643,6 +3746,7 @@ class Api:
             if not save_settings_file(normalized):
                 return {"ok": False, "settings": self._settings, "error": "保存设置失败（磁盘或权限问题），已保留原设置"}
             self._settings = normalized
+        _restrict_acl(SETTINGS_PATH)
         with self._manager.cv:
             self._manager.cv.notify_all()
         result = {"ok": True, "settings": normalized}
@@ -4080,6 +4184,7 @@ try {
                 if k:
                     self._clip_session_ignored.add(k)
                 return {"ok": True}
+            saved = False
             with (getattr(self, "_settings_lock", None) or contextlib.nullcontext()):
                 ign = list(self._settings.get("clip_ignored") or [])
                 if mode == "ignore" and k:
@@ -4096,18 +4201,23 @@ try {
                 hl = hl[-150:]
                 self._settings["clip_ignored"] = ign
                 self._settings["handled_urls"] = hl
-                save_settings_file(self._settings)
+                saved = save_settings_file(self._settings)
+            if saved:
+                _restrict_acl(SETTINGS_PATH)
         except Exception:  # noqa: BLE001
             pass
         return {"ok": True}
 
     def clipboard_clear_ignored(self):
+        saved = False
         with (getattr(self, "_settings_lock", None) or contextlib.nullcontext()):
             self._clip_session_ignored.clear()
             self._clip_ignored.clear()
             self._settings["clip_ignored"] = []
             self._settings["handled_urls"] = []
-            save_settings_file(self._settings)
+            saved = save_settings_file(self._settings)
+        if saved:
+            _restrict_acl(SETTINGS_PATH)
         return {"ok": True}
 
     def open_output_dir(self):
@@ -4902,8 +5012,7 @@ def main():
             except Exception:  # noqa: BLE001
                 pass
             if g["width"] >= 900 and g["height"] >= 600:
-                api._settings["window_geom"] = g
-                save_settings_file(api._settings)
+                api.save_settings({"window_geom": g})
         except Exception:  # noqa: BLE001
             pass
         try:

@@ -14,7 +14,7 @@ const { document } = window;
 
 const calls = [];
 const mockApi = {
-  bootstrap: async () => ({ app: { name: 'yt-dlp', version: '1.3.6' }, settings: {}, platforms: { groups: [] }, extractors: { total: 0, broken: 0, working: 0, items: [] }, login: { active: false, platforms: {} }, browser_labels: {}, ui: {}, ytdlp_ok: true, autostart_enabled: false, taskbar_pinned: false, interrupted_jobs: 0 }),
+  bootstrap: async () => ({ app: { name: 'yt-dlp', version: '1.3.7' }, settings: {}, platforms: { groups: [] }, extractors: { total: 0, broken: 0, working: 0, items: [] }, login: { active: false, platforms: {} }, browser_labels: {}, ui: {}, ytdlp_ok: true, autostart_enabled: false, taskbar_pinned: false, interrupted_jobs: 0 }),
   save_settings: async (patch) => ({ ok: true, settings: { ...window.__test.state.settings, ...patch } }),
   save_last_page: async () => ({ ok: true }),
   poll: async () => ({ jobs: [] }),
@@ -26,16 +26,23 @@ const mockApi = {
   start_downloads: async (items) => { calls.push(['start_downloads', items]); return { ok: true, ids: ['j1'] }; },
 };
 window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) }) };
-window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, closeClipPrompt, queueBatchDownload, renderUpdateSection };');
+window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, renderUpdateSection };');
 const T = window.__test;
 T.state.boot = {
-  app: { version: '1.3.6' },
+  app: { version: '1.3.7' },
   settings: { ...T.state.settings },
   platforms: { groups: [] },
   extractors: { total: 0, working: 0, broken: 0, items: [] },
   login: { active: false, platforms: {} },
   ui: {},
   ytdlp_ok: true,
+  ytdlp_version: '2026.12.12',
+  ffmpeg_ok: true,
+  ffmpeg_version: '9.0.2',
+  runtimes: [{ name: 'deno', path: 'C:\\bin\\deno.exe' }],
+  webview2_version: '131.0.2903.99',
+  portable: true,
+  frozen: true,
   autostart_enabled: false,
   taskbar_pinned: false,
   interrupted_jobs: 0,
@@ -287,6 +294,104 @@ await test('clipboard peek resolving after modal opens does not stack prompt', a
   T.closeWelcome(false);
   delete mockApi.clipboard_peek;
   document.hasFocus = oldFocus;
+});
+
+await test('welcome guide has dependency/tools step with bundled vs missing states and official links', async () => {
+  const oldBoot = { ...T.state.boot };
+  try {
+    T.state.boot = {
+      ...oldBoot, ytdlp_ok: true, ytdlp_version: '2026.12.12', ffmpeg_ok: true, ffmpeg_version: '9.0.2',
+      runtimes: [{ name: 'deno', path: '/x/deno.exe' }], webview2_version: '131.0.1.1', portable: true, frozen: true,
+    };
+    T.openWelcome();
+    assert.equal(el('#welcomeSteps').querySelectorAll('.guide-step').length, 4);
+    assert.equal(el('#welcomeDots').querySelectorAll('i').length, 4);
+    assert.equal(el('#welcomeSteps').querySelectorAll('.guide-step')[0].classList.contains('current'), true);
+    const envText = text(el('#welcomeEnv'));
+    assert.ok(envText.includes('已内置'), 'should show bundled tag for built-in tools');
+    assert.ok(envText.includes('无需安装 Python'), 'should explain portable needs no Python install');
+    assert.ok(envText.includes('系统已安装'), 'should show installed WebView2 version');
+    assert.equal(el('#welcomeEnv [data-env-act="webview2-dl"]'), null, 'no WebView2 download button when installed');
+    T.welcomeNext();
+    T.welcomeNext();
+    T.welcomeNext();
+    assert.equal(el('#welcomeSteps').querySelectorAll('.guide-step')[3].classList.contains('current'), true);
+    assert.equal(el('#btnWelcomeDone').classList.contains('hidden'), false);
+    assert.equal(el('#btnWelcomeNext').classList.contains('hidden'), true);
+    T.welcomePrev();
+    assert.equal(el('#welcomeSteps').querySelectorAll('.guide-step')[2].classList.contains('current'), true);
+    T.closeWelcome(false);
+
+    T.state.boot = { ...oldBoot, ytdlp_ok: false, ffmpeg_ok: false, runtimes: [], webview2_version: '', portable: false, frozen: false };
+    T.openWelcome();
+    const env2 = text(el('#welcomeEnv'));
+    assert.ok(env2.includes('未检测到') && env2.includes('Python 3.12'), 'source/missing mode shows actionable install info');
+    assert.ok(el('#welcomeEnv [data-env-act="webview2-dl"]') && el('#welcomeEnv [data-env-act="deno-dl"]'));
+    const opened = [];
+    const oldOpen = mockApi.open_url;
+    mockApi.open_url = async (u) => { opened.push(u); return true; };
+    await el('#welcomeEnv [data-env-act="webview2-dl"]').onclick();
+    assert.deepEqual(opened, ['https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/']);
+    mockApi.open_url = oldOpen;
+    T.closeWelcome(false);
+  } finally {
+    T.closeWelcome(false);
+    T.state.boot = oldBoot;
+  }
+});
+
+await test('nested modals restore focus per modal layer without clobbering', async () => {
+  const outerBtn = el('#btnHelp');
+  assert.ok(outerBtn);
+  outerBtn.focus();
+  assert.equal(document.activeElement, outerBtn);
+  T.openWelcome();
+  const innerBtn = el('#btnWelcomeNext');
+  innerBtn.focus();
+  assert.equal(document.activeElement, innerBtn);
+  const p = T.appConfirm({ title: '确认？', message: '嵌套测试' });
+  assert.equal(el('#confirmModal').classList.contains('hidden'), false);
+  T.resolveConfirm(true);
+  assert.equal(await p, true);
+  assert.equal(el('#confirmModal').classList.contains('hidden'), true);
+  assert.equal(document.activeElement, innerBtn, 'closing confirm must restore focus to inner button inside welcome modal');
+  T.closeWelcome(false);
+  assert.equal(document.activeElement, outerBtn, 'closing outer modal must still restore original outer trigger');
+});
+
+await test('hongguo parse error offers site button and platform card shows honest note', async () => {
+  const opened = [];
+  const oldOpen = mockApi.open_url;
+  mockApi.open_url = async (u) => { opened.push(u); return true; };
+  try {
+    T.showParseError({
+      ok: false,
+      error: '红果短剧详情页/分享页暂不能直接解析下载（动态签名加密流）',
+      detail: '可行替代方式：打开红果网页版，或使用公开直链',
+      error_kind: 'unsupported',
+      error_action: 'hongguo',
+      login: false,
+    });
+    assert.equal(el('#parseError').classList.contains('hidden'), false);
+    const siteBtn = el('#parseError [data-err-action="hongguo-site"]');
+    assert.ok(siteBtn);
+    const det = el('#parseError .alert-detail');
+    assert.ok(det.hasAttribute('open'), 'hongguo guidance details should be open by default');
+    assert.equal(text(det.querySelector('summary')), '说明与替代方式');
+    await siteBtn.onclick();
+    assert.deepEqual(opened, ['https://hongguoduanju.com/']);
+
+    const card = T.platCardHtml({
+      name: '红果短剧', domain: 'hongguoduanju.com',
+      note: '免费短剧/漫剧；支持官网与分享短链识别；正片为签名加密流暂不支持直接解析',
+      logo: 'hongguo.png', url: 'https://hongguoduanju.com', login: false, login_url: '',
+    });
+    assert.ok(card.includes('logos/hongguo.png') && card.includes('红果短剧'));
+    assert.ok(card.includes('暂不支持直接解析') && !card.includes('data-login-plat'));
+  } finally {
+    mockApi.open_url = oldOpen;
+    el('#parseError').classList.add('hidden');
+  }
 });
 
 for (const [status, name, extra] of results) {

@@ -34,8 +34,19 @@ const state = {
   updateState: null,
   updPoll: null,
   updModalOpen: false,
-  modalReturnFocus: null,
 };
+
+const modalFocusMap = new Map();
+function rememberModalFocus(m) {
+  if (!m) return;
+  if (m.classList && !m.classList.contains('hidden') && modalFocusMap.has(m)) return;
+  modalFocusMap.set(m, document.activeElement);
+}
+function restoreModalFocus(m) {
+  const prev = m ? modalFocusMap.get(m) : null;
+  if (m) modalFocusMap.delete(m);
+  try { if (prev && prev.focus && prev.isConnected !== false) prev.focus(); } catch (_) { /* ignore */ }
+}
 
 const QUICK_PLATFORMS = ['哔哩哔哩', 'YouTube', '抖音', '小红书', '微博', 'TikTok', 'X（Twitter）', '网易云音乐'];
 const PAGE_CRUMBS = { download: '下载', platforms: '支持平台', settings: '设置' };
@@ -413,13 +424,17 @@ function showParseError(res) {
     btns.push(`<button type="button" class="btn ghost" data-err-action="${action === 'output' ? 'output' : 'settings'}">${lbl}</button>`);
   }
   if (action === 'retry') btns.push('<button type="button" class="btn ghost" data-err-action="retry">重试</button>');
+  if (action === 'hongguo') btns.push('<button type="button" class="btn primary" data-err-action="hongguo-site">打开红果网页版</button>');
   if (['drm', 'unsupported', 'notfound', 'live'].includes(kind)) {
     btns.push('<button type="button" class="btn ghost" data-err-action="unsupported">查看不支持说明</button>');
   }
+  const summaryLabel = action === 'hongguo' ? '说明与替代方式' : '查看技术详情';
   box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>${btns.join('')}</div>` +
-    (detail ? `<details class="alert-detail"><summary>查看技术详情</summary><pre>${esc(detail)}</pre></details>` : '');
+    (detail ? `<details class="alert-detail"${action === 'hongguo' ? ' open' : ''}><summary>${summaryLabel}</summary><pre>${esc(detail)}</pre></details>` : '');
   box.classList.remove('hidden');
   const b = $('#btnErrLogin'); if (b) b.onclick = () => openLoginWizard();
+  const hg = box.querySelector('[data-err-action="hongguo-site"]');
+  if (hg) hg.onclick = () => { try { api('open_url', 'https://hongguoduanju.com/'); } catch (_) { /* ignore */ } };
   const st = box.querySelector('[data-err-action="settings"]');
   if (st) st.onclick = () => {
     switchPage('settings');
@@ -1191,7 +1206,6 @@ function stopEmbeddedPolling() {
 }
 
 function openLoginWizard(presetName) {
-  state.modalReturnFocus = document.activeElement;
   WIZ.open = true;
   WIZ.step = 'pick';
   WIZ.result = null;
@@ -1201,6 +1215,7 @@ function openLoginWizard(presetName) {
   const t = presetName ? loginTargets().find((x) => x.name === presetName) : null;
   WIZ.platform = t || null;
   const m = $('#loginModal');
+  rememberModalFocus(m);
   m.classList.remove('hidden');
   m.setAttribute('aria-hidden', 'false');
   if (t) startEmbeddedLogin(t.name);
@@ -1217,8 +1232,7 @@ function closeLoginWizard() {
   const m = $('#loginModal');
   if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
   try { api('embedded_login_cancel'); } catch (e) { /* ignore */ }
-  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
-  state.modalReturnFocus = null;
+  restoreModalFocus(m);
 }
 
 function finishWizardAndRefresh() {
@@ -2212,7 +2226,6 @@ async function clipTick() {
 }
 
 function showClipPrompt(data) {
-  state.modalReturnFocus = document.activeElement;
   clipCurrent = data;
   clipPromptOpen = true;
   const plat = data.platform || {};
@@ -2232,21 +2245,21 @@ function showClipPrompt(data) {
   const go = $('#btnClipGo');
   if (go) go.textContent = multi ? `批量解析 (${data.count})` : '立即解析';
   const m = $('#clipModal');
+  rememberModalFocus(m);
   m.classList.remove('hidden');
   m.setAttribute('aria-hidden', 'false');
 }
 
 function closeClipPrompt(mode) {
-  const m = mode === true ? 'ignore' : (mode === 'ignore' || mode === 'handled' || mode === 'session' ? mode : '');
-  if (m && clipCurrent && clipCurrent.sig) {
-    try { api('clipboard_dismiss', clipCurrent.sig, clipCurrent.urls || [], m); } catch (e) { /* ignore */ }
+  const modeStr = mode === true ? 'ignore' : (mode === 'ignore' || mode === 'handled' || mode === 'session' ? mode : '');
+  if (modeStr && clipCurrent && clipCurrent.sig) {
+    try { api('clipboard_dismiss', clipCurrent.sig, clipCurrent.urls || [], modeStr); } catch (e) { /* ignore */ }
   }
   clipPromptOpen = false;
   clipCurrent = null;
   const el = $('#clipModal');
   if (el) { el.classList.add('hidden'); el.setAttribute('aria-hidden', 'true'); }
-  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
-  state.modalReturnFocus = null;
+  restoreModalFocus(el);
 }
 
 function clipAccept() {
@@ -2352,12 +2365,12 @@ function renderUpdateSection() {
 
 function openUpdateModal(info) {
   if (info) state.updateInfo = info;
-  state.modalReturnFocus = document.activeElement;
   state.updModalOpen = true;
   const title = $('#updModalTitle');
   if (title) title.textContent = `发现新版本 v${(info && info.latest) || ''}`;
   renderUpdateModalBody(info || state.updateInfo);
   const m = $('#updateModal');
+  rememberModalFocus(m);
   m.classList.remove('hidden');
   m.setAttribute('aria-hidden', 'false');
 }
@@ -2371,8 +2384,7 @@ function closeUpdateModal(permanent) {
   state.updModalOpen = false;
   const m = $('#updateModal');
   if (m) { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); }
-  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
-  state.modalReturnFocus = null;
+  restoreModalFocus(m);
   renderUpdateSection();
 }
 
@@ -2550,7 +2562,7 @@ function appConfirm(opts = {}) {
   const m = $('#confirmModal');
   if (!m) return Promise.resolve(window.confirm(opts.message || opts.title || '确认？'));
   return new Promise((resolve) => {
-    state.modalReturnFocus = document.activeElement;
+    rememberModalFocus(m);
     confirmOpen = true;
     confirmResolve = resolve;
     const t = $('#confirmTitle'); if (t) t.textContent = opts.title || '请确认';
@@ -2573,8 +2585,7 @@ function resolveConfirm(val) {
   const fn = confirmResolve;
   confirmResolve = null;
   if (fn) fn(!!val);
-  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
-  state.modalReturnFocus = null;
+  restoreModalFocus(m);
 }
 function bindConfirm() {
   const ok = $('#btnConfirmOk'); if (ok) ok.onclick = () => resolveConfirm(true);
@@ -2770,18 +2781,7 @@ function bindExtraSettings() {
     toast((r && r.message) || '操作完成', r && r.ok && r.pinned ? 'ok' : 'warn');
   };
   const uc = $('#btnUpdateCore');
-  if (uc) uc.onclick = async () => {
-    if (uc.disabled) return;
-    uc.disabled = true;
-    const old = uc.textContent;
-    uc.textContent = '更新中…';
-    let r = null;
-    try { r = await api('update_ytdlp'); } catch (e) { r = { ok: false, message: '更新失败：' + e }; }
-    uc.disabled = false;
-    uc.textContent = old;
-    if (r && r.settings) state.settings = r.settings;
-    toast((r && r.message) || '更新完成', r && r.ok ? 'ok' : 'err');
-  };
+  if (uc) uc.onclick = () => updateCoreNow(uc);
   const es = $('#btnExportSettings');
   if (es) es.onclick = async () => {
     let r = null;
@@ -2848,26 +2848,102 @@ function sparkHtml(arr) {
   return `<span class="spark" title="最近下载速度趋势">${bars}</span>`;
 }
 
+async function updateCoreNow(btn) {
+  if (btn && btn.disabled) return null;
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '更新中…'; }
+  let r = null;
+  try { r = await api('update_ytdlp'); } catch (e) { r = { ok: false, message: '更新失败：' + e }; }
+  if (btn) { btn.disabled = false; btn.textContent = old || '更新核心'; }
+  if (r && r.settings) state.settings = r.settings;
+  if (r && r.version) { state.boot.ytdlp_version = r.version; state.boot.ytdlp_ok = true; }
+  toast((r && r.message) || '更新完成', r && r.ok ? 'ok' : 'err');
+  if (welcomeOpen) renderWelcomeEnv();
+  return r;
+}
+
 let welcomeOpen = false;
 let welcomeStep = 0;
-const WELCOME_TOTAL = 3;
+const WELCOME_TOTAL = 4;
+function renderWelcomeEnv() {
+  const box = $('#welcomeEnv');
+  if (!box) return;
+  const b = state.boot || {};
+  const runtimes = Array.isArray(b.runtimes) ? b.runtimes : [];
+  const deno = runtimes.find((r) => r && r.name === 'deno');
+  const node = runtimes.find((r) => r && r.name === 'node');
+  const jsLabel = deno ? 'Deno' : (node ? 'Node' : '');
+  const wvVer = String(b.webview2_version || '').trim();
+  const bundledTag = (b.frozen || b.portable) ? '<span class="mini-tag ok">已内置</span>' : '<span class="mini-tag ok">已就绪</span>';
+  const actBtn = (act, label, title) => `<button type="button" class="link-btn env-act" data-env-act="${act}"${title ? ` title="${esc(title)}"` : ''}>${esc(label)}</button>`;
+  const row = (name, tagHtml, plainMeta, actionsHtml) =>
+    `<div class="env-row"><span class="env-name">${esc(name)}</span>${tagHtml}${plainMeta ? `<span class="env-ver">${esc(plainMeta)}</span>` : ''}${actionsHtml || ''}</div>`;
+  const rows = [];
+  if (b.ytdlp_ok) rows.push(row('yt-dlp 下载核心', bundledTag, b.ytdlp_version || '', actBtn('core-update', '检查更新', '先校验官方 SHA-256 再替换核心')));
+  else rows.push(row('yt-dlp 下载核心', '<span class="mini-tag warn">未检测到</span>', '解析/下载必需', actBtn('core-dl', '官方下载')));
+  if (b.ffmpeg_ok) rows.push(row('FFmpeg / FFprobe', bundledTag, b.ffmpeg_version || '', ''));
+  else rows.push(row('FFmpeg / FFprobe', '<span class="mini-tag warn">未检测到</span>', '合并与转码必需', actBtn('ffmpeg-dl', '官方下载')));
+  if (jsLabel) rows.push(row('JS 运行时', bundledTag, jsLabel + '（YouTube 等签名挑战）', ''));
+  else rows.push(row('JS 运行时', '<span class="mini-tag warn">未检测到</span>', '可选，影响部分海外站', actBtn('deno-dl', 'Deno 官方')));
+  if (wvVer && wvVer !== '0.0.0.0') rows.push(row('WebView2 运行时', '<span class="mini-tag ok">系统已安装</span>', wvVer, ''));
+  else rows.push(row('WebView2 运行时', '<span class="mini-tag warn">未检测到</span>', '精简版 Win10 可能需安装', actBtn('webview2-dl', '微软官方下载')));
+
+  const summary = (b.frozen || b.portable)
+    ? '便携版已随包附带 yt-dlp、FFmpeg 与 Deno，无需安装 Python、FFmpeg 或 Node.js。'
+    : '当前为源码运行：需 Python 3.12 及哈希锁定依赖（pip install --require-hashes -r tools/requirements-build.txt）；跑前端测试另需 Node.js（npm ci）。';
+  const missingTip = !b.ytdlp_ok ? `<div class="env-note">核心缺失恢复：下载官方 yt-dlp.exe 放入 cli\\ 目录，或用全量包 yt-dlp-desktop-win64.zip 覆盖原文件夹。</div>` : '';
+  box.innerHTML = `<div class="env-summary">${esc(summary)}</div><div class="env-rows">${rows.join('')}</div>${missingTip}` +
+    `<div class="env-note">· 浏览器按需即可：只有「从本机浏览器导入 Cookie」才用得到（Edge / Chrome / Firefox 等）；应用内登录窗口不依赖外部浏览器，不必另装。</div>` +
+    `<div class="env-note">· 海外平台网络（非安装项）：YouTube / X / TikTok 等需本机网络可访问对应站点，如有代理可在设置中填写。 ${actBtn('proxy', '去设置代理')}</div>`;
+
+  $$('#welcomeEnv [data-env-act]').forEach((btn) => {
+    btn.onclick = async () => {
+      const act = btn.dataset.envAct;
+      if (act === 'core-update') { await updateCoreNow(btn); return; }
+      const urls = {
+        'core-dl': 'https://github.com/yt-dlp/yt-dlp/releases/latest',
+        'ffmpeg-dl': 'https://www.gyan.dev/ffmpeg/builds/',
+        'deno-dl': 'https://github.com/denoland/deno/releases/latest',
+        'webview2-dl': 'https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/',
+      };
+      if (urls[act]) { try { await api('open_url', urls[act]); } catch (_) { /* ignore */ } return; }
+      if (act === 'proxy') {
+        closeWelcome(true);
+        switchPage('settings');
+        setTimeout(() => { const el = $('#setProxy'); if (el) { el.scrollIntoView({ block: 'center' }); try { el.focus(); } catch (_) {} } }, 120);
+      }
+    };
+  });
+}
 function renderWelcomeStep() {
   const steps = $$('#welcomeSteps .guide-step');
-  steps.forEach((el, i) => el.classList.toggle('current', i === welcomeStep));
-  $$('#welcomeDots i').forEach((el, i) => el.classList.toggle('on', i === welcomeStep));
+  const total = steps.length || WELCOME_TOTAL;
+  steps.forEach((el, i) => {
+    el.classList.toggle('current', i === welcomeStep);
+    const n = el.querySelector('.guide-n');
+    if (n) n.textContent = String(i + 1);
+  });
+  const dotsBox = $('#welcomeDots');
+  if (dotsBox) {
+    if (dotsBox.querySelectorAll('i').length !== total) {
+      dotsBox.innerHTML = Array.from({ length: total }, () => '<i></i>').join('');
+    }
+    Array.from(dotsBox.querySelectorAll('i')).forEach((el, i) => el.classList.toggle('on', i === welcomeStep));
+  }
   const prev = $('#btnWelcomePrev'); if (prev) prev.classList.toggle('hidden', welcomeStep === 0);
-  const next = $('#btnWelcomeNext'); if (next) next.classList.toggle('hidden', welcomeStep >= WELCOME_TOTAL - 1);
-  const done = $('#btnWelcomeDone'); if (done) done.classList.toggle('hidden', welcomeStep < WELCOME_TOTAL - 1);
+  const next = $('#btnWelcomeNext'); if (next) next.classList.toggle('hidden', welcomeStep >= total - 1);
+  const done = $('#btnWelcomeDone'); if (done) done.classList.toggle('hidden', welcomeStep < total - 1);
+  if (welcomeStep === 0) renderWelcomeEnv();
 }
 function openWelcome() {
-  state.modalReturnFocus = document.activeElement;
+  const m = $('#welcomeModal');
+  rememberModalFocus(m);
   welcomeOpen = true;
   welcomeStep = 0;
-  renderWelcomeStep();
-  const m = $('#welcomeModal');
   if (!m) return;
   m.classList.remove('hidden');
   m.setAttribute('aria-hidden', 'false');
+  renderWelcomeStep();
 }
 function closeWelcome(done) {
   welcomeOpen = false;
@@ -2877,11 +2953,11 @@ function closeWelcome(done) {
     state.settings.onboarded = true;
     setSetting('onboarded', true, { silent: true });
   }
-  try { if (state.modalReturnFocus && state.modalReturnFocus.focus) state.modalReturnFocus.focus(); } catch (_) { /* ignore */ }
-  state.modalReturnFocus = null;
+  restoreModalFocus(m);
 }
 function welcomeNext() {
-  if (welcomeStep < WELCOME_TOTAL - 1) { welcomeStep += 1; renderWelcomeStep(); }
+  const total = $$('#welcomeSteps .guide-step').length || WELCOME_TOTAL;
+  if (welcomeStep < total - 1) { welcomeStep += 1; renderWelcomeStep(); }
   else closeWelcome(true);
 }
 function welcomePrev() {
