@@ -1,20 +1,21 @@
 {
-  "version": "1.3.2",
+  "version": "1.3.3",
   "published_at": "2026-12-23",
   "notes": [
+    "支持平台页新增「暂不支持下载的网页」说明，列出 DRM 流媒体、微信生态、磁力/网盘等并说明技术原因",
+    "下载方式扩展：新增「仅字幕」「仅封面」下载模式（视频/仅音频/仅字幕/仅封面）",
+    "新增时间片段下载：填写 00:30-02:10 只截取该片段（视频与音频模式均可用）",
+    "播放列表支持按序号区间勾选（如 1-10,15）；支持把 .txt/.m3u 链接清单文件直接拖进窗口批量解析",
     "界面精简：隐藏下载核心、组件版本、路径、提取器清单与技术详情等后端信息，清理无用小字，只保留用户可见功能",
     "引导弹窗改为分步引导（4 步 + 进度点 + 上一步/下一步），只能点 X 或完成步骤关闭，点击空白处与 Esc 不再误关",
     "更新更稳：事务式替换 + 失败自动回滚 + 版本一致性校验，杜绝更新循环",
     "关闭窗口不再丢任务：最小化到托盘后台继续，重启后任务可恢复续传",
     "下载队列新增 暂停/继续、失败自动重试、限速、筛选与一键批量操作",
-    "错误本地化：DRM / 需登录 / 地区限制 / 限流 / 磁盘不足等给出一键动作",
-    "登录态健康检查（B站实时校验）与多账号档案切换；剪贴板忽略记录持久化",
-    "界面小字说明大幅精简；新增快捷键 Ctrl+V / Ctrl+1·2·3 / Ctrl+B / Ctrl+Shift+O / ?",
-    "窗口位置大小与上次页面记忆；重复启动自动激活已有窗口"
+    "错误本地化：DRM / 需登录 / 地区限制 / 限流 / 磁盘不足等给出一键动作"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.2/yt-dlp-desktop-update.zip",
-  "update_size": 20035532,
-  "sha256": "2e825cdf93b516af045dd0c503eee5d8d32e0c7b2e3497c91118f5405e82f1bc",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.2/yt-dlp-desktop-win64.zip",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.3/yt-dlp-desktop-update.zip",
+  "update_size": 20038229,
+  "sha256": "f5d99b2de272dee7f216ab21ba4f75303f325537b31f3b695c56c3d61d99c3a1",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.3/yt-dlp-desktop-win64.zip",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
