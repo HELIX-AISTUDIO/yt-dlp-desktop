@@ -24,6 +24,7 @@ const state = {
   batch: null,
   batchOpts: { quality: 'auto' },
   speedHist: {},
+  jobFilter: 'all',
   updateInfo: null,
   updateChecking: false,
   updatePhase: 'idle',
@@ -133,6 +134,9 @@ async function boot() {
   bindClipboard();
   bindUpdateUI();
   bindWelcome();
+  bindJobTools();
+  bindCloseModal();
+  bindExtraSettings();
   bindSettings();
   bindPlatforms();
   bindWizard();
@@ -141,6 +145,8 @@ async function boot() {
   renderUpdateSection();
   positionNavIndicator();
   window.addEventListener('resize', positionNavIndicator);
+  if (state.settings.last_page && state.settings.last_page !== 'download') switchPage(state.settings.last_page);
+  renderLoginProfiles();
   if (!state.settings.onboarded) {
     setTimeout(() => { if (!WIZ.open && !clipPromptOpen && !state.updModalOpen) openWelcome(); }, 950);
   }
@@ -175,6 +181,10 @@ function switchPage(page) {
   const main = $('#main'); if (main) main.scrollTop = 0;
   positionNavIndicator();
   if (page === 'platforms' && changed) setTimeout(animateStatCounters, 80);
+  if (changed) {
+    state.settings.last_page = page;
+    try { api('save_settings', { last_page: page }); } catch (e) { /* ignore */ }
+  }
 }
 function bindNav() {
   $$('.nav-item').forEach((b) => { b.onclick = () => switchPage(b.dataset.page); });
@@ -241,6 +251,7 @@ async function refreshLoginOverview() {
   renderLoginStatus();
   renderPlatforms();
   if (WIZ.open && WIZ.step === 'pick') renderWizard();
+  renderLoginProfiles();
 }
 function loginState() {
   const s = state.settings || {};
@@ -250,7 +261,7 @@ function loginState() {
     const lbl = (state.boot.browser_labels || {})[s.browser] || s.browser || '浏览器';
     return {
       active: true, source: lbl, short: `已登录 · ${lbl}`, title: names.length ? `已登录 · ${namesTxt}` : `已登录 · ${lbl}`,
-      detail: `${names.length ? `已登录平台：${namesTxt}。` : ''}登录态来自 ${lbl}，已保存在本机，之后下载无需保持浏览器打开。`,
+      detail: `来源 ${lbl}`
     };
   }
   if (s.cookie_mode === 'file') {
@@ -262,20 +273,18 @@ function loginState() {
         active: true, source: '应用内登录',
         short: names.length ? `已登录 · ${names.length} 平台` : '已登录',
         title: names.length ? `已登录 · ${namesTxt}` : '已登录 · 应用内登录',
-        detail: names.length
-          ? `已登录平台：${namesTxt}。登录态已保存在本机，重启后依然有效。`
-          : '登录态由应用内登录窗口获取并保存在本机，关闭浏览器或重启软件后依然有效。',
+        detail: '应用内登录 · 本机保存',
       };
     }
     return {
       active: true, source: 'cookies.txt', short: names.length ? `已登录 · ${names.length} 平台` : '已登录 · 文件',
       title: names.length ? `已登录 · ${namesTxt}` : '已登录 · cookies.txt',
-      detail: `${names.length ? `已登录平台：${namesTxt}。` : ''}正在使用 cookies.txt 文件（${name}），浏览器开着也不影响。`,
+      detail: 'cookies.txt 文件',
     };
   }
   return {
     active: false, source: '', short: '未登录', title: '未登录',
-    detail: '公开视频可直接下载；登录后可下载 4K、高码率与会员内容。',
+    detail: '公开内容可直接下载',
   };
 }
 function logoImg(it, cls = '') {
@@ -692,6 +701,12 @@ function renderJobs() {
       summary.textContent = `${running.length} 个下载中${totalSpeed ? ' · ' + humanBytes(totalSpeed) + '/s' : ''}`;
     } else summary.textContent = '';
   }
+  const filter = state.jobFilter || 'all';
+  const matchFilter = (x) => filter === 'all' ? true
+    : filter === 'active' ? ['running', 'queued', 'paused'].includes(x.status)
+    : filter === 'done' ? x.status === 'done'
+    : ['error', 'canceled'].includes(x.status);
+  const shown = jobs.filter(matchFilter);
   if (!jobs.length) {
     box.innerHTML = `<div class="empty-state">
       <div class="empty-ic">${ICON.inbox}</div>
@@ -705,7 +720,11 @@ function renderJobs() {
     </div>`;
     return;
   }
-  box.innerHTML = jobs.map(jobHtml).join('');
+  if (!shown.length) {
+    box.innerHTML = '<div class="empty-inline">当前筛选下没有任务</div>';
+    return;
+  }
+  box.innerHTML = shown.map(jobHtml).join('');
 }
 
 function jobHtml(job) {
@@ -715,10 +734,12 @@ function jobHtml(job) {
   if (st === 'running') pctText = pct.toFixed(0) + '%';
   else if (st === 'done') pctText = '100%';
   else if (st === 'queued') pctText = '…';
+  else if (st === 'paused') pctText = '暂停';
   else if (st === 'error') pctText = '失败';
   let sub = [job.quality_label, job.uploader].filter(Boolean).join(' · ');
-  if (st === 'running') sub = [sub, job.stage || '正在下载…'].filter(Boolean).join(' · ');
+  if (st === 'running') sub = [sub, job.stage || '下载中…'].filter(Boolean).join(' · ');
   else if (st === 'queued') sub += ' · 排队中';
+  else if (st === 'paused') sub = [sub, job.stage || '已暂停'].filter(Boolean).join(' · ');
   else if (st === 'done') sub += ' · 已完成';
   else if (st === 'canceled') sub += ' · 已取消';
 
@@ -733,19 +754,27 @@ function jobHtml(job) {
     meta.push(`<span title="${esc(job.filepath || '')}">已保存：${esc(base || '文件已生成')}</span>`);
   } else if (st === 'error') {
     meta.push(`<span>${esc(job.error || '下载失败')}</span>`);
+    if (job.stage) meta.push(`<span>${esc(job.stage)}</span>`);
   } else if (st === 'queued') {
     meta.push('<span>等待空闲下载通道…</span>');
   }
 
   const actions = [];
   if (st === 'running' || st === 'queued') {
+    actions.push(`<button type="button" class="btn ghost sm" data-job-action="pause" data-id="${esc(job.id)}">暂停</button>`);
     actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">取消</button>`);
+  }
+  if (st === 'paused') {
+    actions.push(`<button type="button" class="btn primary sm" data-job-action="resume" data-id="${esc(job.id)}">继续</button>`);
+    actions.push(`<button type="button" class="btn ghost sm" data-job-action="dismiss" data-id="${esc(job.id)}">移除</button>`);
   }
   if (st === 'done') {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="reveal" data-id="${esc(job.id)}" data-path="${esc(job.filepath || '')}">打开文件夹</button>`);
   }
   if (st === 'error') {
-    actions.push(`<button type="button" class="btn primary sm" data-job-action="retry" data-id="${esc(job.id)}">重试</button>`);
+    if (job.error_action === 'login') actions.push(`<button type="button" class="btn ghost sm" data-job-action="login" data-id="${esc(job.id)}">去登录</button>`);
+    else if (job.error_action === 'settings') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-id="${esc(job.id)}">去设置</button>`);
+    actions.push(`<button type="button" class="btn primary sm" data-job-action="resume" data-id="${esc(job.id)}">重试</button>`);
   }
   if (st === 'done' || st === 'error' || st === 'canceled') {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="dismiss" data-id="${esc(job.id)}">移除</button>`);
@@ -796,16 +825,20 @@ function bindDownload() {
     applyTheme();
     await setSetting('theme', next, { silent: true });
   };
-  $('#btnClearDone').onclick = async () => { await api('clear_finished'); pollOnce(); };
+  const bcd = $('#btnClearDone'); if (bcd) bcd.onclick = async () => { await api('clear_finished'); pollOnce(); };
   $('#jobList').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-job-action]');
     if (!btn) return;
     const id = btn.dataset.id;
     const action = btn.dataset.jobAction;
     if (action === 'cancel') { await api('cancel_job', id); }
+    else if (action === 'pause') { await api('pause_job', id); }
+    else if (action === 'resume') { await api('resume_job', id); }
     else if (action === 'retry') { const r = await api('retry_job', id); if (r && r.ok) toast('已重新加入下载队列', 'ok'); }
     else if (action === 'dismiss') { await api('dismiss_job', id); }
     else if (action === 'reveal') { await api('reveal_file', btn.dataset.path || ''); }
+    else if (action === 'login') { openLoginWizard(); }
+    else if (action === 'settings') { switchPage('settings'); }
     pollOnce();
   });
 }
@@ -836,8 +869,13 @@ function applySettingsToUI() {
   setVal('#setAudioFormat', s.audio_format || 'mp3');
   setVal('#setTheme', s.theme === 'dark' ? 'dark' : 'light');
   setVal('#setProxy', s.proxy || '');
+  setVal('#setRateLimit', s.rate_limit || '');
+  setVal('#setSubLangs', s.sub_langs || 'zh.*,en.*');
+  setVal('#setFilename', s.filename_template || '');
   setChk('#setSubtitles', s.subtitles);
+  setChk('#setEmbedSubs', s.embed_subs);
   setChk('#setEmbedThumb', s.embed_thumbnail !== false);
+  setChk('#setAutoRetry', s.auto_retry !== false);
   setChk('#setAutostart', !!(state.boot && state.boot.autostart_enabled));
   setChk('#setAutoUpdate', s.auto_check_update !== false);
 }
@@ -1335,6 +1373,38 @@ function bindWizard() {
 }
 function bindKeys() {
   document.addEventListener('keydown', (e) => {
+    const tag = ((document.activeElement && document.activeElement.tagName) || '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+    const anyModal = WIZ.open || welcomeOpen || clipPromptOpen || state.updModalOpen;
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); api('open_output_dir'); return; }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !typing && !anyModal) {
+      const k = e.key.toLowerCase();
+      if (k === '1') { e.preventDefault(); switchPage('download'); return; }
+      if (k === '2') { e.preventDefault(); switchPage('platforms'); return; }
+      if (k === '3') { e.preventDefault(); switchPage('settings'); return; }
+      if (k === 'b') { e.preventDefault(); setUrlMode(state.urlMode === 'batch' ? 'single' : 'batch'); return; }
+      if (k === 'v') {
+        e.preventDefault();
+        api('clipboard_read').then((r) => {
+          const txt = String((r && r.text) || '').trim();
+          if (!txt) { toast('剪贴板是空的', 'warn'); return; }
+          const lines = txt.split(/\r?\n/).filter((x) => x.trim());
+          const n = (txt.match(/https?:\/\//g) || []).length;
+          switchPage('download');
+          if (lines.length > 1 || n > 1) {
+            setUrlMode('batch');
+            const ta = $('#urlBatch'); if (ta) ta.value = txt;
+            runBatchFromText(txt);
+          } else {
+            setUrlMode('single');
+            const inp = $('#urlInput'); if (inp) inp.value = txt;
+            doParse();
+          }
+        }).catch(() => {});
+        return;
+      }
+    }
+    if (e.key === '?' && !typing && !anyModal) { e.preventDefault(); openWelcome(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       const s = $('#sideSearch');
@@ -1342,6 +1412,8 @@ function bindKeys() {
       return;
     }
     if (e.key === 'Escape') {
+      const cm = $('#closeModal');
+      if (cm && !cm.classList.contains('hidden')) { cm.classList.add('hidden'); cm.setAttribute('aria-hidden', 'true'); return; }
       if (welcomeOpen) { closeWelcome(true); return; }
       if (state.updModalOpen) { closeUpdateModal(true); return; }
       if (clipPromptOpen) { closeClipPrompt(true); return; }
@@ -1775,7 +1847,7 @@ function showClipPrompt(data) {
   $('#clipLink').textContent = shown;
   $('#clipLink').title = data.urls.join('\n');
   const srcTxt = plat.name ? `${plat.name} 链接` : '视频链接';
-  $('#clipSub').textContent = multi ? `${srcTxt} · 是否立即批量解析并下载？` : `${srcTxt} · 是否立即解析并下载？`;
+  $('#clipSub').textContent = multi ? `${data.count} 个链接 · 批量解析？` : `${srcTxt} · 立即解析下载？`;
   const go = $('#btnClipGo');
   if (go) go.textContent = multi ? `批量解析 (${data.count})` : '解析并下载';
   const m = $('#clipModal');
@@ -1785,7 +1857,7 @@ function showClipPrompt(data) {
 
 function closeClipPrompt(dismiss) {
   if (dismiss && clipCurrent && clipCurrent.sig) {
-    try { api('clipboard_dismiss', clipCurrent.sig); } catch (e) { /* ignore */ }
+    try { api('clipboard_dismiss', clipCurrent.sig, clipCurrent.urls || []); } catch (e) { /* ignore */ }
   }
   clipPromptOpen = false;
   clipCurrent = null;
@@ -1872,10 +1944,10 @@ function renderUpdateSection() {
   if (status) {
     if (state.updateChecking) status.textContent = '正在检查 GitHub 上的最新版本…';
     else if (updatePhaseActive() && state.updateState) status.textContent = state.updateState.message || '正在更新…';
-    else if (info && info.ok && info.has_update) status.textContent = `发现新版本 v${info.latest}（当前 v${cur}）`;
-    else if (info && info.ok) status.textContent = `已是最新版本（v${cur}${info.repo ? ' · 来源 GitHub ' + info.repo : ''}）`;
-    else if (info && !info.ok) status.textContent = info.message || '检查更新失败';
-    else status.textContent = '启动时自动检查 GitHub 最新版本，有新版本会弹窗通知';
+    else if (info && info.ok && info.has_update) status.textContent = `发现新版本 v${info.latest}`;
+    else if (info && info.ok) status.textContent = `已是最新 v${cur}`;
+    else if (info && !info.ok) status.textContent = '检查更新失败，稍后重试';
+    else status.textContent = '自动检查 GitHub 更新';
   }
   if (btnCheck) {
     btnCheck.disabled = state.updateChecking || updatePhaseActive();
@@ -2033,6 +2105,183 @@ function bindUpdateUI() {
   const au = $('#setAutoUpdate');
   if (au) au.onchange = () => setSetting('auto_check_update', au.checked, { silent: false });
 }
+
+/* ============================================================
+   v2.3.0 additions: job tools, close modal, settings extras,
+   login profiles / health, shortcuts helpers
+   ============================================================ */
+function bindJobTools() {
+  const seg = $('#jobFilterSeg');
+  if (seg) seg.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    state.jobFilter = b.dataset.jfilter || 'all';
+    $$('#jobFilterSeg button').forEach((x) => x.classList.toggle('active', x === b));
+    renderJobs();
+  });
+  const bar = document.querySelector('.jobs-toolbar');
+  if (bar) bar.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-bulk]');
+    if (!b) return;
+    await api('bulk_job_action', b.dataset.bulk);
+    pollOnce();
+  });
+}
+
+function bindCloseModal() {
+  const m = $('#closeModal');
+  if (!m) return;
+  const hide = () => { m.classList.add('hidden'); m.setAttribute('aria-hidden', 'true'); };
+  const ca = $('#btnCloseCancel'); if (ca) ca.onclick = hide;
+  const cx = $('#btnCloseX'); if (cx) cx.onclick = hide;
+  const tray = $('#btnCloseTray');
+  if (tray) tray.onclick = async () => { hide(); try { await api('close_action', 'tray'); } catch (e) { /* ignore */ } };
+  const qu = $('#btnCloseQuit');
+  if (qu) qu.onclick = async () => { hide(); try { await api('close_action', 'quit'); } catch (e) { /* ignore */ } };
+  window.__onCloseRequest = () => {
+    const active = (state.jobs || []).filter((x) => ['running', 'queued'].includes(x.status)).length;
+    const sub = $('#closeSub');
+    if (sub) sub.textContent = `${active} 个任务进行中 · 最小化到托盘后后台继续`;
+    m.classList.remove('hidden');
+    m.setAttribute('aria-hidden', 'false');
+  };
+}
+
+async function renderLoginProfiles() {
+  const box = $('#loginProfiles');
+  if (!box) return;
+  let r = null;
+  try { r = await api('login_profiles'); } catch (e) { r = null; }
+  const plats = (r && r.platforms) || [];
+  if (!plats.length) { box.innerHTML = ''; return; }
+  box.innerHTML = plats.map((p) => {
+    const active = p.profiles.find((x) => x.active) || p.profiles[0];
+    return `<div class="lp-row"><span class="lp-plat">${esc(p.platform)}</span><select class="input lp-sel" data-lp-plat="${esc(p.platform)}">${p.profiles.map((x) => `<option value="${esc(x.id)}" ${x.id === active.id ? 'selected' : ''}>${esc(x.label)}${x.saved_at ? ' · ' + esc(x.saved_at) : ''}</option>`).join('')}</select><button type="button" class="btn ghost sm" data-lp-del="${esc(p.platform)}" data-lp-id="${esc(active.id)}">删除</button></div>`;
+  }).join('');
+  $$('#loginProfiles .lp-sel').forEach((sel) => {
+    sel.onchange = async () => {
+      let rr = null;
+      try { rr = await api('switch_profile', sel.dataset.lpPlat, sel.value); } catch (e) { rr = null; }
+      if (rr && rr.ok) {
+        if (rr.settings) state.settings = rr.settings;
+        if (rr.overview) state.loginInfo = rr.overview;
+        renderLoginStatus();
+        renderPlatforms();
+        await renderLoginProfiles();
+        toast('已切换账号', 'ok');
+      } else toast('切换失败', 'err');
+    };
+  });
+  $$('#loginProfiles [data-lp-del]').forEach((b) => {
+    b.onclick = async () => {
+      let rr = null;
+      try { rr = await api('delete_profile', b.dataset.lpDel, b.dataset.lpId); } catch (e) { rr = null; }
+      if (rr && rr.ok) {
+        if (rr.settings) state.settings = rr.settings;
+        if (rr.overview) state.loginInfo = rr.overview;
+        renderLoginStatus();
+        renderPlatforms();
+        await renderLoginProfiles();
+        toast('已删除账号', 'ok');
+      }
+    };
+  });
+}
+
+async function checkLoginHealth() {
+  const out = $('#loginHealth');
+  if (out) { out.className = 'hint-inline'; out.textContent = '检查中…'; }
+  let r = null;
+  try { r = await api('check_login_health'); } catch (e) { r = null; }
+  if (!r || !r.ok) {
+    if (out) out.textContent = '检查失败';
+    return;
+  }
+  const plats = r.platforms || {};
+  const keys = Object.keys(plats);
+  const bad = keys.filter((k) => plats[k].checked && !plats[k].valid);
+  const okOnes = keys.filter((k) => plats[k].checked && plats[k].valid && plats[k].account);
+  if (out) {
+    out.className = 'hint-inline ' + (bad.length ? 'err' : 'ok');
+    out.textContent = bad.length ? ('已过期：' + bad.join('、')) : (keys.length ? ('有效' + (okOnes.length ? ' · ' + okOnes.map((k) => plats[k].account || k).join('、') : '')) : '未登录');
+  }
+  toast(bad.length ? ('登录已过期：' + bad.join('、')) : '登录态正常', bad.length ? 'err' : 'ok');
+}
+
+function bindExtraSettings() {
+  const setSelChange = (id, key, fallback) => {
+    const el = $(id);
+    if (el) el.onchange = () => setSetting(key, el.value || fallback || '', { silent: false });
+  };
+  setSelChange('#setRateLimit', 'rate_limit', '');
+  const ft = $('#setFilename');
+  if (ft) ft.onchange = () => setSetting('filename_template', ft.value.trim() || '%(uploader).40B - %(title).150B.%(ext)s', { silent: false });
+  const sl = $('#setSubLangs');
+  if (sl) sl.onchange = () => setSetting('sub_langs', sl.value.trim() || 'zh.*,en.*', { silent: false });
+  const chk = (id, key) => {
+    const el = $(id);
+    if (el) el.onchange = () => setSetting(key, el.checked, { silent: false });
+  };
+  chk('#setAutoRetry', 'auto_retry');
+  chk('#setEmbedSubs', 'embed_subs');
+  const tp = $('#btnTestProxy');
+  if (tp) tp.onclick = async () => {
+    const out = $('#proxyResult');
+    if (out) { out.className = 'hint-inline'; out.textContent = '测试中…'; }
+    let r = null;
+    try { r = await api('test_proxy'); } catch (e) { r = null; }
+    if (out) {
+      out.className = 'hint-inline ' + (r && r.ok ? 'ok' : 'err');
+      out.textContent = (r && r.message) || '测试失败';
+    }
+  };
+  const health = $('#btnCheckHealth');
+  if (health) health.onclick = () => checkLoginHealth();
+  const diag = $('#btnDiag');
+  if (diag) diag.onclick = async () => {
+    let r = null;
+    try { r = await api('export_diagnostics'); } catch (e) { r = null; }
+    toast((r && r.message) || '完成', r && r.ok ? 'ok' : 'warn');
+  };
+  const cc = $('#btnCleanCache');
+  if (cc) cc.onclick = async () => {
+    let r = null;
+    try { r = await api('cleanup_cache'); } catch (e) { r = null; }
+    toast((r && r.message) || '已清理', 'ok');
+  };
+  const es = $('#btnExportSettings');
+  if (es) es.onclick = async () => {
+    let r = null;
+    try { r = await api('export_settings'); } catch (e) { r = null; }
+    toast((r && r.message) || '', r && r.ok ? 'ok' : 'warn');
+  };
+  const is = $('#btnImportSettings');
+  if (is) is.onclick = async () => {
+    let r = null;
+    try { r = await api('import_settings'); } catch (e) { r = null; }
+    if (r && r.ok) {
+      if (r.settings) state.settings = r.settings;
+      applyTheme();
+      applySettingsToUI();
+      renderUpdateSection();
+      toast('设置已导入', 'ok');
+    } else toast((r && r.message) || '已取消', 'warn');
+  };
+  const rs = $('#btnResetSettings');
+  if (rs) rs.onclick = async () => {
+    if (!confirm('恢复默认设置？登录态与下载目录会保留')) return;
+    let r = null;
+    try { r = await api('reset_settings'); } catch (e) { r = null; }
+    if (r && r.ok) {
+      state.settings = r.settings;
+      applyTheme();
+      applySettingsToUI();
+      renderUpdateSection();
+      toast('已恢复默认设置', 'ok');
+    }
+  };
+}
+
 
 /* ============================================================
    Motion & interaction polish: nav indicator, counters, drag&drop,
