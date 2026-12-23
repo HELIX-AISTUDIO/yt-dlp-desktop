@@ -1923,6 +1923,7 @@ async function checkAppUpdate(manual) {
   state.updateChecking = false;
   if (res && res.ok) {
     state.updateInfo = res;
+    state.updateRetry = 0;
     renderUpdateSection();
     if (manual) toast(res.has_update ? `发现新版本 v${res.latest}` : `已是最新版本 v${res.current}`, 'ok');
     const skipped = state.settings.update_skipped_version === res.latest;
@@ -1931,6 +1932,14 @@ async function checkAppUpdate(manual) {
     state.updateInfo = res;
     renderUpdateSection();
     if (manual) toast((res && res.message) || '检查更新失败', 'err');
+    else if (state.settings.auto_check_update !== false) {
+      state.updateRetry = (state.updateRetry || 0) + 1;
+      if (state.updateRetry <= 3) {
+        setTimeout(() => {
+          if (state.settings.auto_check_update !== false && !state.updateChecking && !updatePhaseActive()) checkAppUpdate(false);
+        }, 25000);
+      }
+    }
   }
 }
 
