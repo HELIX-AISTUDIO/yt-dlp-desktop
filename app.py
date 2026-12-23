@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
 
@@ -2907,13 +2907,23 @@ try {
   $bakInt = Join-Path $appDir '_internal.bak'
   $newInt = Join-Path $stage '_internal'
   $newExe = Join-Path $stage 'yt-dlp.exe'
+  $keepBin = Join-Path $appDir '_bin_keep'
   $movedOld = $false
+  $keptBin = $false
   $swapped = $false
   Log "replacing from $stage"
   try {
     if (Test-Path -LiteralPath $bakInt) { Remove-Item -LiteralPath $bakInt -Recurse -Force }
+    if (Test-Path -LiteralPath $keepBin) { Remove-Item -LiteralPath $keepBin -Recurse -Force }
+    $oldBin = Join-Path $oldInt 'bin'
+    if (Test-Path -LiteralPath $oldBin) { Move-Item -LiteralPath $oldBin -Destination $keepBin -Force; $keptBin = $true }
     if (Test-Path -LiteralPath $oldInt) { Move-Item -LiteralPath $oldInt -Destination $bakInt -Force; $movedOld = $true }
     Move-Item -LiteralPath $newInt -Destination $oldInt -Force
+    if ($keptBin -and (Test-Path -LiteralPath $keepBin)) {
+      $destBin = Join-Path $oldInt 'bin'
+      if (Test-Path -LiteralPath $destBin) { Remove-Item -LiteralPath $destBin -Recurse -Force -ErrorAction SilentlyContinue }
+      Move-Item -LiteralPath $keepBin -Destination $destBin -Force
+    }
     Copy-Item -LiteralPath $newExe -Destination $exe -Force
     $swapped = $true
     Log "replaced ok; launching"
@@ -2927,6 +2937,10 @@ try {
       try {
         if (Test-Path -LiteralPath $oldInt) { Remove-Item -LiteralPath $oldInt -Recurse -Force -ErrorAction SilentlyContinue }
         if ($movedOld -and (Test-Path -LiteralPath $bakInt)) { Move-Item -LiteralPath $bakInt -Destination $oldInt -Force; Log "rolled back" }
+        if ($keptBin -and (Test-Path -LiteralPath $keepBin)) {
+          $destBin = Join-Path $oldInt 'bin'
+          if (-not (Test-Path -LiteralPath $destBin)) { Move-Item -LiteralPath $keepBin -Destination $destBin -Force }
+        }
       } catch { Log ("ROLLBACK ERR: " + $_.Exception.Message) }
     }
     try { Start-Process -FilePath $exe -WorkingDirectory $appDir } catch {}
