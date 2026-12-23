@@ -75,6 +75,12 @@ def download_verified(url: str, dest: Path, sha256: str, timeout=240):
     if not SHA_RE.fullmatch(want):
         raise ValueError("invalid expected sha256")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file():
+        try:
+            if _sha256_file(dest) == want:
+                return dest
+        except OSError:
+            pass
     last_err = None
     for attempt in range(3):
         try:
@@ -158,6 +164,10 @@ def prepare(out_dir: Path = OUT_DIR, lock_path: Path = LOCK_PATH):
         item = lock[name]
         dest = out_dir / name
         download_verified(item["url"], dest, item["sha256"])
+    for sub in ("deno", "ffmpeg", "nsis"):
+        sub_dir = out_dir / sub
+        if sub_dir.exists():
+            shutil.rmtree(sub_dir)
     _safe_extract(out_dir / "deno.zip", out_dir / "deno")
     _safe_extract(out_dir / "ffmpeg.zip", out_dir / "ffmpeg")
     _safe_extract(out_dir / "nsis.zip", out_dir / "nsis")

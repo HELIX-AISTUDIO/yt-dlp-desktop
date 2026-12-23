@@ -85,11 +85,19 @@ Copy-Item "dist/yt-dlp/*" $appDir -Recurse -Force
 Copy-Item "build_assets/yt-dlp.exe","build_assets/ffmpeg.exe","build_assets/ffprobe.exe","build_assets/deno.exe" "$appDir/_internal/bin/" -Force
 Copy-Item "使用说明.txt","创建桌面快捷方式.vbs" "$appDir/" -Force
 
-# 生成一键安装包 + 更新包 + 全量 zip + SHA256SUMS.txt 与 version.json（不发布）
+# 生成一键安装包 + 更新包 + 全量 zip + SHA256SUMS.txt 与 out_dir/version.json（不发布，默认不改写仓库根 version.json）
 python tools/release.py --app-dir pack/yt-dlp-desktop --version 1.3.8 --build-installer
 ```
 
-安装包脚本位于 `installer/yt-dlp-desktop.nsi`（NSIS 3 MUI2，`RequestExecutionLevel user` 当前用户安装、免 UAC，默认装到 `%LOCALAPPDATA%\Programs\yt-dlp-desktop`；支持 `/S` 静默安装和 `/D=<路径>` 自定义目录；卸载不删除用户下载文件与 `%LOCALAPPDATA%\yt-dlp-desktop` 配置）。
+安装包脚本位于 `installer/yt-dlp-desktop.nsi`（NSIS 3 MUI2，`RequestExecutionLevel user` 当前用户安装、免 UAC，默认装到 `%LOCALAPPDATA%\Programs\yt-dlp-desktop`；启用 `AllowSkipFiles off`，安装/卸载前自动按路径精确检测 `$INSTDIR\` 下运行中进程，覆盖安装时安全替换 `_internal`，卸载时仅清理指向当前安装目录的开机自启项，且不删除用户下载文件与 `%LOCALAPPDATA%\yt-dlp-desktop` 配置）。
+
+静默安装示例：
+
+```powershell
+yt-dlp-desktop-setup-win64.exe /S /D=D:\Tools\yt-dlp-desktop
+```
+
+> 注意：按 NSIS 规则，`/D=<路径>` **必须放在命令最后，且路径两端不要加引号**（即使路径中包含空格，例如 `/S /D=D:\My Tools\yt-dlp-desktop`）；安装器会主动拒绝非法 `/D=` 格式、超长路径（>240 字符）、磁盘根目录或被普通文件占用的父路径，不会静默回退到默认目录。
 
 独立分发目录结构：
 
@@ -115,24 +123,29 @@ yt-dlp-desktop/
   "published_at": "2026-12-23",
   "notes": ["本次更新内容 1"],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-update.zip",
-  "update_size": 20076902,
-  "sha256": "<64 位十六进制 SHA-256>",
+  "update_size": 21075116,
+  "sha256": "<更新包 64 位十六进制 SHA-256>",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-win64.zip",
-  "full_size": 164340745
+  "full_size": 165344736,
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-setup-win64.exe",
+  "installer_size": 127239934,
+  "installer_sha256": "<安装包 64 位十六进制 SHA-256>",
+  "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
 ```
+
+每次正式 Release 除 `version.json` 外，还会随包上传 `SHA256SUMS.txt`，列出 `yt-dlp-desktop-setup-win64.exe`、`yt-dlp-desktop-update.zip` 与 `yt-dlp-desktop-win64.zip` 各自独立的 SHA-256 校验值；本地运行 `tools/release.py` 时更新包与全量 zip 均使用固定规范时间戳以保证相同输入可复现，默认仅写入 `--out-dir`（默认 `release-assets/`）而不会污染源码树根目录的 `version.json`。
 
 客户端检查顺序（任一可达且通过字段校验即可）：
 
 1. `https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/latest/download/version.json`
 2. `https://raw.githubusercontent.com/HELIX-AISTUDIO/yt-dlp-desktop/main/version.json`
-3. `https://cdn.jsdelivr.net/gh/HELIX-AISTUDIO/yt-dlp-desktop@latest/version.json`
-4. `https://cdn.jsdelivr.net/gh/HELIX-AISTUDIO/yt-dlp-desktop@main/version.json`
+3. `https://cdn.jsdelivr.net/gh/HELIX-AISTUDIO/yt-dlp-desktop@main/version.json`（CI 发布成功后会自动触发 `purge.jsdelivr.net` 刷新 `@main` 缓存）
 
-更新流程：`check_update` 拉取并校验清单并缓存；`start_update` 复用缓存，下载更新包（有活跃任务会先确认），校验字节数、`sha256`、解压限制、`version.txt` 与 `_internal` 结构后进入 `ready`；`apply_update` 原子置 `applying`，由 `%LOCALAPPDATA%\yt-dlp-desktop\updates\apply_update.ps1` 在确认旧进程退出（最长等待 20 秒）后完整备份旧 `_internal`（含 `bin`）并替换文件、复制保留 `bin` 核心组件，替换完成后才写入 `pending_version.txt`；若替换异常或新版 4 秒存活检查失败，会回滚完整旧 `_internal`（含 `bin`）与旧 exe 并清除 `pending_version.txt`。正常更新保留大组件 `_internal/bin`，用户设置与登录态不受影响。
+更新流程：`check_update` 拉取并校验清单并缓存；`start_update` 复用缓存，下载更新包（有活跃任务会先确认），校验字节数、`sha256`、解压限制、`version.txt` 与 `_internal` 结构后进入 `ready`；`apply_update` 原子置 `applying`，由 `%LOCALAPPDATA%\yt-dlp-desktop\updates\apply_update.ps1` 在确认旧进程退出（最长等待 20 秒）后完整备份旧 `_internal`（含 `bin`）并替换文件、复制保留 `bin` 核心组件，替换完成后才写入 `pending_version.txt`；若替换异常或新版启动存活检查失败，会回滚完整旧 `_internal`（含 `bin`）与旧 exe 并清除 `pending_version.txt`。正常更新保留大组件 `_internal/bin`，用户设置与登录态不受影响。
 
 ### 发布新版本
 
-1. 修改 `app.py` 的 `APP_VERSION` 与 `version.json` 的 `version` / `notes` / `published_at`。
-2. 提交并推送 `main`，然后打标签并推送（示例：`v1.3.8`）。
-3. GitHub Actions 会安装 `tools/requirements-build.txt` 哈希锁定依赖，运行后端与前端测试，调用 `tools/prepare_build_assets.py` 校验下载资产，完成 PyInstaller 构建、复制说明与 vbs、检查包结构后调用 `tools/release.py --publish` 创建 Release（上传更新包、完整包、`version.json`）。源码树中的 `version.json` 使用未发布的占位校验字段（`sha256: ""`），避免与 CI 构建产物哈希不一致；tag 发布成功后工作流会自动把 **CI 实际产物计算出的** `version.json` 提交并推送回 `main`（本地 `--push-manifest` 手动发布同理，只在 Release 创建成功后 push）。
+1. 修改 `app.py` 的 `APP_VERSION` 与 `version.json` 的 `version` / `notes` / `published_at`，同时将未发布版本的 `sha256`、`installer_sha256` 置空占位（`""`）、`update_size`、`installer_size` 置 `0` 并更新 `update_url` / `download_url` / `installer_url` 中的版本号，避免在合入 `main` 至 CI 构建完成前出现「新版本号配旧包哈希」的不一致清单。
+2. 提交并推送 `main`，然后打标签并推送（格式严格为 `vX.Y.Z`，示例：`v1.3.9`；`tools/check_release.py` 使用严格正则 `^v?(\d+\.\d+\.\d+(?:\.\d+)?)$` 校验版本号）。
+3. GitHub Actions 会安装 `tools/requirements-build.txt` 哈希锁定依赖，运行 `tools/check_release.py` 与前后端测试，调用 `tools/prepare_build_assets.py` 按哈希锁下载/复用并校验构建资产（且在 CI 中启用 `RELEASE_STRICT_NSIS=1` 禁止未锁定 NSIS 回退），完成 PyInstaller 构建、复制说明与 vbs、检查包结构后调用 `tools/release.py --build-installer --publish` 上传一键安装包、更新包、全量 zip、`version.json` 与 `SHA256SUMS.txt` 创建 Release；tag 触发发布成功后会自动基于最新 `origin/main` 回写实际产物的 `version.json`（绝不 force push），并容错刷新 jsDelivr `@main/version.json` 缓存。因此已发布版本在 `main` 根目录的 `version.json` 保存的是最近一次正式发布的真实校验字段，准备下一版本发布时再按第 1 步置占位。

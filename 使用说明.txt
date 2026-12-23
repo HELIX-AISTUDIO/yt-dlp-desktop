@@ -5,8 +5,9 @@ yt-dlp 桌面版（Windows x64） v1.3.8
   · 方式一：一键安装包（推荐，最省事）
       1. 下载 yt-dlp-desktop-setup-win64.exe，双击运行。
       2. 如果弹出蓝色「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」（个人开源软件没买代码签名证书，不捆绑任何插件）。
-      3. 安装界面一路点「下一步」即可：不需要管理员权限，默认装到当前用户目录 %LOCALAPPDATA%\Programs\yt-dlp-desktop，自动在桌面和开始菜单建好图标，最后点「完成」自动打开软件。
-      4. 卸载：在 Windows「设置 → 应用」里找到「yt-dlp 桌面版」点卸载（或用开始菜单里的「卸载 yt-dlp 桌面版」）。卸载只删除程序文件，不会删除你已下载的视频，也不会清空你的登录与设置。
+      3. 安装界面一路点「下一步」即可：不需要管理员权限，默认装到当前用户目录 %LOCALAPPDATA%\Programs\yt-dlp-desktop，自动在桌面和开始菜单建好图标，最后点「完成」自动打开软件。覆盖升级或卸载前请先退出托盘中的程序（安装/卸载程序也会检测当前安装目录中的运行进程，防止文件占用导致残缺）。
+      4. 卸载：在 Windows「设置 → 应用」里找到「yt-dlp 桌面版」点卸载（或用开始菜单里的「卸载 yt-dlp 桌面版」）。卸载只删除当前目录的程序文件与指向本目录的开机自启项，不会删除你已下载的视频，不会清空 %LOCALAPPDATA%\yt-dlp-desktop 中的登录与设置，也不会影响其他目录的绿色版。
+      5. 静默安装（脚本/自动化）：支持 /S 静默安装与 /D=<路径> 自定义目录，示例：yt-dlp-desktop-setup-win64.exe /S /D=D:\Tools\yt-dlp-desktop（注意：/D= 必须放在命令最后，且路径两端不要加引号，即使路径包含空格）。
   · 方式二：绿色免安装包（yt-dlp-desktop-win64.zip）
       1. 完整解压 zip，把整个 yt-dlp-desktop 文件夹放在任意位置（yt-dlp.exe 必须与 _internal 在一起，不要单独拖出 exe）。
       2. 双击文件夹里的 yt-dlp.exe 启动。想放桌面可双击「创建桌面快捷方式.vbs」。
@@ -66,7 +67,9 @@ yt-dlp 桌面版（Windows x64） v1.3.8
   cli\                  命令行版（yt-dlp.exe、download.bat、yt-dlp.conf、ffmpeg.exe、ffprobe.exe）
   默认下载目录       新用户为系统「下载\yt-dlp」（如 %USERPROFILE%\Downloads\yt-dlp，自动创建；老用户沿用已保存目录）
   VideoGrab\            项目源码与测试（普通用户无需打开）
-  yt-dlp-desktop-win64.zip   当前版本的完整发布压缩包
+  yt-dlp-desktop-setup-win64.exe  一键安装包（当前用户安装、免管理员权限）
+  yt-dlp-desktop-win64.zip        当前版本的绿色免安装全量压缩包
+  SHA256SUMS.txt                  各发布包（安装包 / 更新包 / 全量 zip）各自独立的 SHA-256 校验清单
 
 七、环境与数据
   · Windows 10 1809 及以上（64 位）。需要 Microsoft Edge WebView2 Runtime；Windows 11 通常自带，部分 Windows 10 需要先安装微软官方 WebView2 Evergreen Runtime，否则图形窗口无法启动。

@@ -10,3 +10,4 @@ node_modules/
 downloads/
 *.spec
 .venv/
+installer/*.exe

@@ -29,7 +29,7 @@ jobs:
       - name: Verify version consistency (tag == APP_VERSION == version.json)
         shell: pwsh
         env:
-          RELEASE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name || '') }}
         run: python tools/check_release.py
 
       - name: Run unit tests
@@ -69,11 +69,23 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name || '') }}
           RELEASE_REF_TYPE: ${{ github.ref_type }}
+          RELEASE_STRICT_NSIS: "1"
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          $args = @("--app-dir", "pack/yt-dlp-desktop", "--version", $env:RELEASE_VERSION, "--publish", "--build-installer")
+          $ver = $env:RELEASE_VERSION
+          if (-not $ver) {
+            $ver = (Get-Content "version.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          }
+          $args = @("--app-dir", "pack/yt-dlp-desktop", "--version", $ver, "--publish", "--build-installer")
           if ($env:RELEASE_REF_TYPE -eq "tag") { $args += "--push-manifest" }
           python tools/release.py @args
+
+      - name: Purge jsDelivr cache for @main version.json
+        if: success()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --max-time 20 "https://purge.jsdelivr.net/gh/HELIX-AISTUDIO/yt-dlp-desktop@main/version.json"
