@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,12 +25,22 @@ def log(*a):
     print(*a, flush=True)
 
 
-def make_update_zip(app_dir: Path, dst: Path) -> None:
+def app_version() -> str:
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', src)
+    if not m:
+        raise RuntimeError("APP_VERSION not found in app.py")
+    return m.group(1)
+
+
+def make_update_zip(app_dir: Path, dst: Path, version: str) -> None:
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(app_dir / "yt-dlp.exe", "yt-dlp.exe")
         for p in sorted((app_dir / "_internal").rglob("*")):
             if p.is_file():
                 z.write(p, str(p.relative_to(app_dir)).replace("\\", "/"))
+        # the client verifies this file against the manifest version before applying
+        z.writestr("version.txt", version)
 
 
 def sha256_of(path: Path) -> str:
@@ -43,7 +54,7 @@ def sha256_of(path: Path) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--app-dir", default=str(ROOT / "pack" / "yt-dlp-desktop"), help="assembled app directory (yt-dlp.exe + _internal + bin)")
-    ap.add_argument("--version", default="", help="version like 2.3.0 (default: version.json)")
+    ap.add_argument("--version", default="", help="version like 2.3.0 (default: version.json / app.py)")
     ap.add_argument("--notes", default="", help="release notes text; use '\\n' separated lines or a file path")
     ap.add_argument("--out-dir", default=str(ROOT / "release-assets"))
     ap.add_argument("--publish", action="store_true", help="create GitHub release and upload assets via gh CLI")
@@ -56,9 +67,13 @@ def main() -> int:
         return 2
     manifest_path = ROOT / "version.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    version = (args.version or manifest.get("version") or "").strip().lstrip("vV")
+    ver_from_code = app_version()
+    version = (args.version or manifest.get("version") or ver_from_code or "").strip().lstrip("vV")
     if not version:
         log("[error] version missing")
+        return 2
+    if version != ver_from_code:
+        log(f"[error] version mismatch: release v{version} != app.py APP_VERSION v{ver_from_code}")
         return 2
     if args.notes:
         p = Path(args.notes)
@@ -75,7 +90,7 @@ def main() -> int:
     upd = out_dir / "yt-dlp-desktop-update.zip"
     full = out_dir / "yt-dlp-desktop-win64.zip"
     log("[1/4] building update package ...")
-    make_update_zip(app_dir, upd)
+    make_update_zip(app_dir, upd, version)
     log("[2/4] building full package ...")
     if full.exists():
         full.unlink()
