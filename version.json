@@ -10,12 +10,12 @@
     "安装包构建工具 NSIS 3.13 已纳入 build_assets.lock.json 固定版本与 SHA-256 校验；保留原绿色 zip 包供偏好免安装的用户选择"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 21075116,
+  "sha256": "e2e44f7b674ceb6f22929902770da3dc615d695423d4bfb2d5e8453001951fa2",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-win64.zip",
-  "full_size": 0,
+  "full_size": 165344736,
   "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 0,
-  "installer_sha256": "",
+  "installer_size": 127239934,
+  "installer_sha256": "12ffbd3498b30fbb9abb72c0ca5265eb67c0cd1231cd43648ba405f03210eb67",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
