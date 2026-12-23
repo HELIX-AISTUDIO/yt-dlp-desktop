@@ -9,7 +9,7 @@ const state = {
   loginInfo: { active: false, platforms: {}, label: '' },
   result: null,
   selected: new Set(),
-  parseOpts: { qualityIdx: 0, mode: 'video', subs: false },
+  parseOpts: { qualityIdx: 0, mode: 'video', subs: false, sections: '' },
   jobs: [],
   jobsJson: '',
   prevStatus: {},
@@ -376,7 +376,7 @@ async function doParse() {
       state.result = res;
       state.selected = new Set();
       if (res.kind === 'playlist') res.entries.forEach((_, i) => state.selected.add(i));
-      state.parseOpts = { qualityIdx: 0, mode: 'video', subs: !!state.settings.subtitles };
+      state.parseOpts = { qualityIdx: 0, mode: 'video', subs: !!state.settings.subtitles, sections: '' };
       renderResult();
       const area = $('#resultArea');
       if (area && area.scrollIntoView) area.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -440,22 +440,28 @@ function videoResultHtml(res) {
           <div class="seg" id="modeSeg">
             <button type="button" data-mode="video" class="${mode === 'video' ? 'active' : ''}">视频</button>
             <button type="button" data-mode="audio" class="${mode === 'audio' ? 'active' : ''}">仅音频</button>
+            <button type="button" data-mode="subs" class="${mode === 'subs' ? 'active' : ''}">仅字幕</button>
+            <button type="button" data-mode="thumb" class="${mode === 'thumb' ? 'active' : ''}">仅封面</button>
           </div>
         </div>
-        <div class="opt-group ${mode === 'audio' ? 'hidden' : ''}" id="qualityGroup">
+        <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="qualityGroup">
           <span class="opt-label">清晰度</span>
           <select class="input" id="qualitySel">${opts}</select>
         </div>
-        <div class="opt-group ${mode === 'audio' ? 'hidden' : ''}" id="subsGroup">
-          <span class="opt-label">字幕</span>
-          <label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕（中 / 英）</span></label>
+        <div class="opt-group ${mode === 'audio' || mode === 'video' ? '' : 'hidden'}" id="sectionGroup">
+          <span class="opt-label">片段</span>
+          <input class="input" id="sectionInput" placeholder="00:30-02:10" value="${esc(state.parseOpts.sections || '')}" spellcheck="false" style="width:140px">
         </div>
-        <div class="opt-group ${mode === 'video' ? 'hidden' : ''}" id="audioHintGroup">
+        <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="subsGroup">
+          <span class="opt-label">字幕</span>
+          <label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕</span></label>
+        </div>
+        <div class="opt-group ${mode === 'audio' ? '' : 'hidden'}" id="audioHintGroup">
           <span class="opt-label">音频格式</span>
           <div class="audio-hint">${esc(afmt)}${state.settings.embed_thumbnail !== false ? ' · 内嵌封面' : ''}</div>
         </div>
         <div class="result-action">
-          <button type="button" class="btn primary big" id="btnDownload">${res.is_live ? '录制直播' : '下载'}</button>
+          <button type="button" class="btn primary big" id="btnDownload">${res.is_live && mode === 'video' ? '录制直播' : mode === 'subs' ? '下载字幕' : mode === 'thumb' ? '下载封面' : mode === 'audio' ? '下载音频' : '下载'}</button>
         </div>
       </div>
     </div>
@@ -475,6 +481,8 @@ function bindVideoEvents() {
   if (qs) qs.onchange = () => { state.parseOpts.qualityIdx = Number(qs.value) || 0; };
   const sc = $('#subsChk');
   if (sc) sc.onchange = () => { state.parseOpts.subs = sc.checked; };
+  const si = $('#sectionInput');
+  if (si) si.oninput = () => { state.parseOpts.sections = si.value.trim(); };
   const go = $('#btnGotoLogin');
   if (go) go.onclick = () => openLoginWizard();
   const dl = $('#btnDownload');
@@ -521,19 +529,23 @@ function playlistResultHtml(res) {
         <div class="seg" id="modeSeg">
           <button type="button" data-mode="video" class="${mode === 'video' ? 'active' : ''}">视频</button>
           <button type="button" data-mode="audio" class="${mode === 'audio' ? 'active' : ''}">仅音频</button>
+          <button type="button" data-mode="subs" class="${mode === 'subs' ? 'active' : ''}">仅字幕</button>
+          <button type="button" data-mode="thumb" class="${mode === 'thumb' ? 'active' : ''}">仅封面</button>
         </div>
       </div>
-      <div class="opt-group ${mode === 'audio' ? 'hidden' : ''}" id="qualityGroup">
+      <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="qualityGroup">
         <span class="opt-label">清晰度</span>
         <select class="input" id="qualitySel">${opts}</select>
       </div>
-      <div class="opt-group ${mode === 'audio' ? 'hidden' : ''}" id="subsGroup">
+      <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="subsGroup">
         <span class="opt-label">字幕</span>
-        <label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕（中 / 英）</span></label>
+        <label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕</span></label>
       </div>
       <div class="result-action">
         <button type="button" class="btn ghost sm" id="btnSelAll">全选</button>
         <button type="button" class="btn ghost sm" id="btnSelNone">取消全选</button>
+        <input class="input pl-range" id="plRange" placeholder="1-10,15" spellcheck="false" title="按序号区间选择">
+        <button type="button" class="btn ghost sm" id="btnRangeSel">区间</button>
         <button type="button" class="btn primary big" id="btnDownload" ${selectedCount ? '' : 'disabled'}>下载所选 (${selectedCount})</button>
       </div>
     </div>
@@ -578,6 +590,26 @@ function bindPlaylistEvents() {
     $$('#plList input[type=checkbox]').forEach((cb) => { cb.checked = false; });
     updateDownloadBtn();
   };
+  const rangeBtn = $('#btnRangeSel');
+  if (rangeBtn) rangeBtn.onclick = () => {
+    if (!state.result || !state.result.entries) return;
+    const raw = (($('#plRange') || {}).value || '').trim();
+    if (!raw) return;
+    const n = state.result.entries.length;
+    const sel = new Set();
+    raw.split(/[,，\s]+/).forEach((part) => {
+      const m = part.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+      if (!m) return;
+      let a = parseInt(m[1], 10);
+      let b = m[2] ? parseInt(m[2], 10) : a;
+      if (a > b) { const t = a; a = b; b = t; }
+      for (let i = Math.max(1, a); i <= Math.min(n, b); i++) sel.add(i - 1);
+    });
+    if (!sel.size) { toast('区间格式示例：1-10,15', 'warn'); return; }
+    state.selected = sel;
+    $$('#plList input[type=checkbox]').forEach((cb) => { cb.checked = sel.has(Number(cb.dataset.idx)); });
+    updateDownloadBtn();
+  };
   const dl = $('#btnDownload'); if (dl) dl.onclick = () => queueDownload();
 }
 
@@ -588,12 +620,24 @@ async function queueDownload() {
   const subs = state.parseOpts.subs;
   const q = (res.qualities && res.qualities[state.parseOpts.qualityIdx]) || (res.qualities && res.qualities[0]) || { selector: 'bv*+ba/b', label: '最佳画质' };
   const audioLabel = '音频 · ' + (state.settings.audio_format || 'mp3').toUpperCase();
-  const qualityLabel = mode === 'audio' ? audioLabel : q.label;
+  let sections = '';
+  if (res.kind === 'video' && (mode === 'video' || mode === 'audio')) {
+    const rawSec = String(state.parseOpts.sections || '').trim();
+    if (rawSec) {
+      if (!/^\d{1,2}(:\d{2}){1,2}\s*-\s*\d{1,2}(:\d{2}){1,2}$/.test(rawSec)) {
+        toast('片段格式示例：00:30-02:10', 'warn');
+        return;
+      }
+      sections = rawSec.replace(/\s+/g, '');
+    }
+  }
+  const secTxt = sections ? ` · 片段 ${sections}` : '';
+  const qualityLabel = mode === 'audio' ? audioLabel + secTxt : mode === 'subs' ? '仅字幕' : mode === 'thumb' ? '仅封面' : q.label + secTxt;
   const items = [];
   if (res.kind === 'video') {
     items.push({
       url: res.url, title: res.title, uploader: res.uploader, thumbnail: res.thumbnail,
-      mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs, extractor: res.extractor,
+      mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs, sections, extractor: res.extractor,
     });
   } else {
     const sel = Array.from(state.selected).sort((a, b) => a - b);
@@ -603,7 +647,7 @@ async function queueDownload() {
       if (!e) return;
       items.push({
         url: e.url, title: e.title, uploader: e.uploader, thumbnail: e.thumbnail,
-        mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs, extractor: res.extractor,
+        mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs, sections: '', extractor: res.extractor,
       });
     });
   }
@@ -1531,10 +1575,19 @@ function bindUrlModes() {
       if (ev === 'dragleave' && card.contains(e.relatedTarget)) return;
       card.classList.remove('dragover');
     }));
-    card.addEventListener('drop', (e) => {
+    card.addEventListener('drop', async (e) => {
       e.preventDefault(); e.stopPropagation(); card.classList.remove('dragover');
       const dt = e.dataTransfer;
-      const txt = String((dt && (dt.getData('text/plain') || dt.getData('text/uri-list'))) || '').trim();
+      let txt = String((dt && (dt.getData('text/plain') || dt.getData('text/uri-list'))) || '').trim();
+      const files = dt && dt.files ? Array.from(dt.files) : [];
+      if (files.length) {
+        for (const f of files.slice(0, 4)) {
+          if (/\.(txt|list|m3u8?|csv)$/i.test(f.name) || (f.type && f.type.indexOf('text/') === 0)) {
+            try { txt += '\n' + (await f.text()); } catch (err) { /* ignore */ }
+          }
+        }
+        txt = txt.trim();
+      }
       if (!txt) return;
       const lines = txt.split(/\r?\n/).filter((x) => x.trim());
       const urlCount = (txt.match(/https?:\/\//g) || []).length;
