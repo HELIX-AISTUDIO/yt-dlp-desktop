@@ -190,6 +190,18 @@
 
       <div id="platformGroups"></div>
 
+      <div class="card" id="unsupportedCard">
+        <div class="card-title">暂不支持下载的网页</div>
+        <div class="unsup-grid">
+          <div class="unsup-item"><div class="unsup-t">Netflix / Disney+ / HBO / Prime Video / Apple TV+ / Spotify 等订阅流媒体</div><div class="unsup-d">这些平台使用 DRM 加密（Widevine / PlayReady / FairPlay），解密密钥在受保护的硬件模块里，绕过它等于破解版权保护，工具不提供也不支持。</div></div>
+          <div class="unsup-item"><div class="unsup-t">国内平台 VIP 加密正片（爱奇艺 / 腾讯视频 / 优酷 / 芒果TV 等）</div><div class="unsup-d">会员内容走 DRM 或私有加密协议，必须用已授权的客户端播放器解密；普通网页链接只会拿到预告片或低清试看片段。</div></div>
+          <div class="unsup-item"><div class="unsup-t">微信视频号 / 朋友圈 / 公众号视频 / 小程序</div><div class="unsup-d">使用私有传输协议并加密视频流，必须在微信客户端内、通过受信任环境拉流，网页端拿不到真实视频地址。</div></div>
+          <div class="unsup-item"><div class="unsup-t">磁力链接 / BT 种子 / 迅雷链接 / 网盘分享页（百度网盘 / 阿里云盘 / 夸克等）</div><div class="unsup-d">它们属于 P2P 或网盘协议，需要客户端 SDK、账号签名或专用协议；本软件只解析网页里的视频流，不处理这类协议。</div></div>
+          <div class="unsup-item"><div class="unsup-t">普通网页 / 图文页面 / 失效的网盘直链（页面里没有视频流）</div><div class="unsup-d">通用解析只嗅探页面中的 mp4 / m3u8 / mpd 视频流；如果页面没有视频源，或视频地址带防盗链签名且仅限站内播放，就无法生成可下载地址。</div></div>
+          <div class="unsup-item"><div class="unsup-t">未登录状态下的私密 / 会员内容</div><div class="unsup-d">视频受账号权限控制，需要先在应用内登录对应平台并保存登录态，再解析下载即可解锁。</div></div>
+        </div>
+      </div>
+
     </section>
 
     <!-- ==================== 设置 ==================== -->
