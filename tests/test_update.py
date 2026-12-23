@@ -257,9 +257,9 @@ def test_apply_ps1_success_keeps_bin_and_removes_backup(dummy_api, api_env, monk
     import subprocess as real_sp
     script_path, app_dir, _stage = _generate_apply_ps1(dummy_api, api_env, monkeypatch)
     txt = script_path.read_text(encoding="utf-8-sig")
-    # Replace Start-Process launch with a marker file write + fake running process object for health check.
+    # Replace Start-AppProcess launch with a no-op + fake running process for deterministic health check.
     txt = txt.replace(
-        "$newProc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru",
+        "$newProc = Start-AppProcess $exe $appDir",
         "$newProc = $null",
     )
     # Force health-check branch to pass deterministically (launcher itself not executed in test).

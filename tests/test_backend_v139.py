@@ -822,7 +822,7 @@ def test_b09_run_job_aborts_before_popen_when_disk_full(tmp_path, monkeypatch):
     job = mgr.jobs[jid]
     assert job["status"] == "error"
     assert job["error_kind"] == "disk"
-    assert job["error_action"] == "settings"
+    assert job["error_action"] == "output"
     assert "磁盘空间不足" in job["error"]
     assert notified
 
@@ -1056,3 +1056,165 @@ def test_u11_reveal_file_existing_vs_missing_and_invalid(dummy_api, tmp_path, mo
         "opened_dir": False,
         "message": "原文件已不存在或已被移动，且无法打开下载目录",
     }
+
+
+# ============================================================
+# Round 2 Backend Fixes (F-03 ~ F-12)
+# ============================================================
+def test_r2_f03_auto_login_respects_login_epoch_on_concurrent_logout(dummy_api, api_env, monkeypatch):
+    exp_file = api_env / "probe_export.txt"
+    exp_file.write_text(".bilibili.com\tTRUE\t/\tFALSE\t2099999999\tSESSDATA\tFAKE_VAL\n", encoding="utf-8")
+    monkeypatch.setattr(app, "YTDLP", api_env / "yt-dlp.exe")
+    monkeypatch.setattr(app, "browsers_info", lambda: [{"id": "edge", "name": "Edge", "installed": True, "running": False, "readable_while_running": True}])
+
+    def slow_probe(_bid):
+        # User hits logout while browser cookie probe is running
+        dummy_api.logout()
+        return {"ok": True, "code": "ok", "cookies": 1, "export": str(exp_file)}
+
+    monkeypatch.setattr(dummy_api, "_probe_browser_cookies", slow_probe)
+    res = dummy_api.auto_login("哔哩哔哩")
+    assert res["ok"] is False and res["code"] == "canceled"
+    assert dummy_api._settings.get("cookie_mode") == "none"
+    assert not (api_env / "cookies.txt").exists(), "stale auto_login must not resurrect cookies.txt after logout"
+    assert not exp_file.exists(), "probe temp file must still be cleaned up"
+
+
+def test_r2_f04_save_settings_and_normalize_reject_proxy_control_chars(dummy_api):
+    prev = dummy_api._settings.get("proxy", "")
+    for bad in ("http://127.0.0.1:7890\x00evil", "http://127.0.0.1:7890\r\nX:1", "http://127.0.0.1:7890\x7f"):
+        r = dummy_api.save_settings({"proxy": bad})
+        assert r["ok"] is False
+        assert dummy_api._settings.get("proxy") == prev
+    norm = app._normalize_settings({"proxy": "http://127.0.0.1:7890\x00bad"})
+    assert norm["proxy"] == ""
+
+
+def test_r2_f05_cleanup_partials_escapes_brackets_cleans_split_streams_and_preserves_siblings(tmp_path):
+    # 1) Brackets in filename ([4K] ...) must be escaped and cleaned
+    bracket_target = tmp_path / "[4K] 演示视频.mp4"
+    bp1 = tmp_path / "[4K] 演示视频.mp4.part"
+    bp2 = tmp_path / "[4K] 演示视频.f140.m4a.part"
+    bp1.write_bytes(b"p1")
+    bp2.write_bytes(b"p2")
+    removed = app._cleanup_partial_files(bracket_target)
+    assert removed == 2
+    assert not bp1.exists() and not bp2.exists()
+
+    # 2) video.mp4 failure cleans video.f140.m4a.part but NEVER deletes sibling video.hd.mp4.part
+    target = tmp_path / "video.mp4"
+    target.write_bytes(b"final")
+    own_p = tmp_path / "video.mp4.part"
+    own_f140 = tmp_path / "video.f140.m4a.part"
+    own_f137 = tmp_path / "video.f137.mp4.part-Frag2"
+    sibling = tmp_path / "video.hd.mp4.part"
+    for f in (own_p, own_f140, own_f137, sibling):
+        f.write_bytes(b"x")
+    removed2 = app._cleanup_partial_files(target)
+    assert removed2 == 3
+    assert not own_p.exists() and not own_f140.exists() and not own_f137.exists()
+    assert sibling.exists(), "sibling job partial video.hd.mp4.part must survive"
+    assert target.exists(), "final file must survive"
+
+
+def test_r2_f06_user32_win64_argtypes_accept_high_handles():
+    if os.name != "nt":
+        pytest.skip("Windows-only ctypes check")
+    user32 = ctypes.windll.user32
+    app._configure_user32_win64(user32)
+    big_hwnd = 0x180001234
+    # Must NOT raise ctypes.ArgumentError / OverflowError on 64-bit handles > 0x7FFFFFFF
+    assert user32.IsWindow(big_hwnd) == 0
+    assert user32.GetWindowTextLengthW(big_hwnd) == 0
+    assert user32.IsZoomed(big_hwnd) == 0
+
+
+def test_r2_f07_ast_zero_local_import_shadowing_for_all_top_level_imports():
+    src = Path(app.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    top_names = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_names.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                top_names.add(alias.asname or alias.name)
+    shadows = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(node):
+                if sub is node:
+                    continue
+                if isinstance(sub, ast.Import):
+                    for alias in sub.names:
+                        root = (alias.asname or alias.name).split(".")[0]
+                        if root in top_names:
+                            shadows.append((node.name, sub.lineno, alias.name))
+    assert shadows == [], f"Unexpected local imports shadowing top-level modules: {shadows}"
+
+
+def test_r2_f08_restore_preserves_maximized_window_state():
+    calls = []
+
+    class FakeUser32:
+        def IsWindowVisible(self, h):
+            return True
+
+        def IsIconic(self, h):
+            return False
+
+        def IsZoomed(self, h):
+            return True
+
+        def ShowWindow(self, h, cmd):
+            calls.append(("ShowWindow", h, cmd))
+            return 1
+
+        def SetForegroundWindow(self, h):
+            calls.append(("SetForegroundWindow", h))
+            return 1
+
+    app._restore_and_focus_hwnd(FakeUser32(), 42)
+    assert ("ShowWindow", 42, 9) not in calls, "maximized visible window must NOT receive SW_RESTORE(9)"
+    assert ("SetForegroundWindow", 42) in calls
+
+    # Hidden maximized window restores with SW_SHOWMAXIMIZED(3), not SW_RESTORE(9)
+    calls.clear()
+
+    class HiddenZoomedUser32(FakeUser32):
+        def IsWindowVisible(self, h):
+            return False
+
+    app._restore_and_focus_hwnd(HiddenZoomedUser32(), 43)
+    assert ("ShowWindow", 43, 3) in calls
+    assert ("ShowWindow", 43, 9) not in calls
+
+
+def test_r2_f10_disk_precheck_before_mkdir_and_f12_compound_error_hints(tmp_path, monkeypatch):
+    # F-10: low disk space aborts before creating missing subdir and uses error_action="output"
+    target_dir = tmp_path / "never_create_me" / "nested"
+    mgr = _bare_manager(tmp_path)
+
+    class FakeApi:
+        _settings = {"output_dir": str(target_dir), "auto_retry": False}
+
+        def build_download_cmd(self, job):
+            pytest.fail("build_download_cmd (and its mkdir) must not run when disk space precheck fails")
+
+        def _tray_notify(self, *a):
+            pass
+
+    mgr.api = FakeApi()
+    jid = mgr.add_job({"url": "https://example.test/v", "filesize": 500 * 1024 * 1024}, persist=False)
+    monkeypatch.setattr(app.shutil, "disk_usage", lambda p: types.SimpleNamespace(total=10**9, used=10**9 - 1024, free=1024))
+    mgr._run_job(jid)
+    assert mgr.jobs[jid]["error_kind"] == "disk"
+    assert mgr.jobs[jid]["error_action"] == "output"
+    assert not target_dir.exists()
+
+    # F-12: compound errors match fine-grained hint consistent with kind
+    c_live = app.classify_error("ERROR: Video unavailable. This live event will begin in 3 hours.")
+    assert c_live["kind"] == "live" and "直播尚未开始" in c_live["friendly"]
+    c_proxy = app.classify_error("ERROR: Unable to download webpage: ProxyError('Cannot connect to proxy')")
+    assert c_proxy["kind"] == "proxy" and "代理连接失败" in c_proxy["friendly"]

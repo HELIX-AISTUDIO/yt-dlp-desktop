@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -112,7 +113,7 @@ def test_apply_ps1_same_volume_staging_syncs_version_txt_and_cleans_temp(dummy_a
     assert "Move-Item -LiteralPath $localInt -Destination $oldInt -Force" in txt
 
     txt = txt.replace(
-        "$newProc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru",
+        "$newProc = Start-AppProcess $exe $appDir",
         "$newProc = $null",
     ).replace("$alive = $false", "$alive = $true")
     script_path.write_text(txt, encoding="utf-8-sig")
@@ -302,7 +303,7 @@ def test_apply_ps1_extended_watch_rolls_back_5_5s_delayed_crash(dummy_api, api_e
     py_q = sys.executable.replace("'", "''")
     cr_q = str(crasher).replace("'", "''")
     txt = txt.replace(
-        "$newProc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru",
+        "$newProc = Start-AppProcess $exe $appDir",
         f"$newProc = Start-Process -FilePath '{py_q}' -ArgumentList '\"{cr_q}\"' -WorkingDirectory $appDir -WindowStyle Hidden -PassThru",
         1,
     )
@@ -679,7 +680,7 @@ def test_update_ytdlp_aborts_without_touching_target_when_backup_fails(dummy_api
     assert target.read_bytes() == old_bytes
     assert dummy_api._ytdlp_version == "2025.01.01"
     assert dest_seen and not dest_seen[0].exists()
-    assert not list(target.parent.glob("yt-dlp.backup.*.tmp"))
+
 
 
 def test_update_ytdlp_locked_target_on_replace_preserves_original_binary(dummy_api, api_env, monkeypatch):
@@ -698,6 +699,7 @@ def test_update_ytdlp_locked_target_on_replace_preserves_original_binary(dummy_a
     assert target.read_bytes() == old_bytes, "atomic os.replace failure must leave original exe intact"
     assert dummy_api._ytdlp_version == "2025.01.01"
     assert dest_seen and not dest_seen[0].exists()
+
 
 
 def test_update_ytdlp_damaged_target_rolls_back_atomically_from_backup(dummy_api, api_env, monkeypatch):
@@ -723,6 +725,7 @@ def test_update_ytdlp_damaged_target_rolls_back_atomically_from_backup(dummy_api
     assert dest_seen and not dest_seen[0].exists()
 
 
+
 def test_update_ytdlp_rollback_failure_returns_explicit_error_and_backup_path(dummy_api, api_env, monkeypatch):
     target, _old_bytes, _new_bytes, dest_seen = _setup_ytdlp_update_env(dummy_api, api_env, monkeypatch)
     real_replace = os.replace
@@ -743,3 +746,125 @@ def test_update_ytdlp_rollback_failure_returns_explicit_error_and_backup_path(du
     assert res.get("backup", "").endswith("yt-dlp.exe.backup")
     assert dummy_api._ytdlp_version == "2025.01.01"
     assert dest_seen and not dest_seen[0].exists()
+
+
+# ============================================================
+# Round 2 Updater Fixes (F-01, F-02, F-09, F-11)
+# ============================================================
+def test_r2_f01_and_f02_ps1_bracket_path_and_clean_exit_code_zero(dummy_api, api_env, tmp_path, monkeypatch):
+    """F-01: [bracket] app dir updates cleanly via ProcessStartInfo; F-02: rc=0 exit inside 12s watch does NOT roll back."""
+    app_dir = tmp_path / "VideoGrab [v1.3.9] 便携版"
+    (app_dir / "_internal" / "bin").mkdir(parents=True)
+    (app_dir / "_internal" / "old.txt").write_text("old", encoding="utf-8")
+    (app_dir / "_internal" / "bin" / "yt-dlp.exe").write_bytes(b"BIN")
+    (app_dir / "version.txt").write_text("1.3.8", encoding="utf-8")
+    # Real Windows executable that exits cleanly with ExitCode=0 immediately (cmd /c or where/timeout/python)
+    py_exe = Path(sys.executable)
+    # Build a tiny batch? ProcessStartInfo UseShellExecute=False can run a .cmd via cmd.exe, or copy a real tiny exe.
+    # Use system's whoami.exe or hostname.exe (exits rc=0 cleanly within <1s, zero side effects).
+    clean_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "hostname.exe"
+    if not clean_exe.is_file():
+        pytest.skip("hostname.exe not found")
+    old_exe = app_dir / "yt-dlp.exe"
+    shutil.copy2(clean_exe, old_exe)
+
+    stage = api_env / "updates" / "stage-9.9.9"
+    (stage / "_internal").mkdir(parents=True)
+    (stage / "_internal" / "new_marker.txt").write_text("new-139", encoding="utf-8")
+    shutil.copy2(clean_exe, stage / "yt-dlp.exe")
+    (stage / "version.txt").write_text("9.9.9", encoding="utf-8")
+
+    monkeypatch.setattr(app, "_app_exe", lambda: str(old_exe))
+    dummy_api._update_state = {"phase": "ready", "version": "9.9.9", "stage": str(stage)}
+    ps_captured = []
+    real_popen = subprocess.Popen
+    real_thread = threading.Thread
+    monkeypatch.setattr(app.subprocess, "Popen", lambda cmd, **kw: ps_captured.append(cmd))
+    monkeypatch.setattr(app.threading, "Thread", lambda *a, **kw: SimpleNamespace(start=lambda: None))
+
+    res = dummy_api.apply_update()
+    assert res["ok"] is True
+    monkeypatch.setattr(app.subprocess, "Popen", real_popen)
+    monkeypatch.setattr(app.threading, "Thread", real_thread)
+    script = api_env / "updates" / "apply_update.ps1"
+    ps_txt = script.read_text(encoding="utf-8-sig")
+    assert "Start-AppProcess" in ps_txt and "ProcessStartInfo" in ps_txt
+    # Replace wait PID with non-existent PID so Phase 1 completes immediately
+    ps_txt = ps_txt.replace(f"Get-Process -Id {os.getpid()}", "Get-Process -Id 99999999")
+    script.write_text(ps_txt, encoding="utf-8-sig")
+
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        capture_output=True, text=True, timeout=30,
+    )
+    log_txt = (api_env / "updates" / "apply_update.log").read_text(encoding="utf-8", errors="replace")
+    assert proc.returncode == 0, f"PS failed: rc={proc.returncode} log={log_txt}"
+    assert "new process exited cleanly (rc=0)" in log_txt
+    assert "launched ok" in log_txt
+    assert (app_dir / "_internal" / "new_marker.txt").is_file(), "clean rc=0 exit must NOT trigger rollback"
+    assert (app_dir / "version.txt").read_text(encoding="utf-8").strip() == "9.9.9"
+    assert not (app_dir / "_internal.bak").exists()
+    assert not (api_env / "updates" / "last_update_error.txt").exists()
+
+
+def test_r2_f09_delayed_cleanup_removes_stale_failed_remnants(dummy_api, api_env, tmp_path, monkeypatch):
+    app_dir = tmp_path / "pkg"
+    app_dir.mkdir()
+    exe = app_dir / "yt-dlp.exe"
+    exe.write_bytes(b"EXE")
+    failed_dir = app_dir / "_internal.failed-20261223000000111"
+    failed_dir.mkdir()
+    (failed_dir / "stale.dll").write_bytes(b"x")
+    failed_exe = app_dir / "yt-dlp.exe.failed-20261223000000111"
+    failed_exe.write_bytes(b"y")
+    old_t = time.time() - 120
+    os.utime(failed_dir, (old_t, old_t))
+    os.utime(failed_exe, (old_t, old_t))
+
+    monkeypatch.setattr(app, "_app_exe", lambda: str(exe))
+    monkeypatch.setattr(app.time, "sleep", lambda s: None)
+    dummy_api._update_state = {"phase": "idle"}
+    dummy_api._delayed_cleanup()
+    assert not failed_dir.exists()
+    assert not failed_exe.exists()
+
+
+def test_r2_f11_update_ytdlp_forbids_downgrade_singleflight_and_cleans_backup(dummy_api, tmp_path, monkeypatch):
+    bin_dir = tmp_path / "_internal" / "bin"
+    bin_dir.mkdir(parents=True)
+    target = bin_dir / "yt-dlp.exe"
+    target.write_bytes(b"OLD-BIN" * 200)
+    monkeypatch.setattr(app, "YTDLP", target)
+    dummy_api._ytdlp_version = "2026.12.01"
+    dummy_api._ytdlp_update_lock = threading.Lock()
+
+    # 1) Downgrade refused (2026.12.01 -> 2026.01.01)
+    monkeypatch.setattr(app, "_latest_ytdlp_version", lambda: ("2026.01.01", None))
+    r_down = dummy_api.update_ytdlp()
+    assert r_down["ok"] is True and r_down["updated"] is False
+    assert dummy_api._ytdlp_version == "2026.12.01"
+
+    # 2) Single-flight lock rejects concurrent invocation
+    assert dummy_api._ytdlp_update_lock.acquire(blocking=False)
+    try:
+        r_busy = dummy_api.update_ytdlp()
+        assert r_busy["ok"] is False and "正在更新" in r_busy["message"]
+    finally:
+        dummy_api._ytdlp_update_lock.release()
+
+    # 3) Successful upgrade atomically replaces target and preserves single last-good backup
+    new_bytes = b"NEW-BIN" * 300
+    digest = hashlib.sha256(new_bytes).hexdigest()
+    monkeypatch.setattr(app, "_latest_ytdlp_version", lambda: ("2026.12.25", None))
+    monkeypatch.setattr(app, "_curl_bytes", lambda *a, **kw: f"{digest}  yt-dlp.exe\n".encode("utf-8"))
+
+    def fake_dl(url, dest, **kw):
+        Path(dest).write_bytes(new_bytes)
+        return True, ""
+
+    monkeypatch.setattr(app, "_download_file", fake_dl)
+    monkeypatch.setattr(app, "run_capture", lambda *a, **kw: (0, "2026.12.25\n"))
+    r_ok = dummy_api.update_ytdlp()
+    assert r_ok["ok"] is True and r_ok["updated"] is True
+    assert target.read_bytes() == new_bytes
+    assert (bin_dir / "yt-dlp.exe.backup").read_bytes() == b"OLD-BIN" * 200

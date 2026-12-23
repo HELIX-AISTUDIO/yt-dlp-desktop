@@ -9,6 +9,7 @@ try:
     import ctypes.wintypes as _wintypes
 except Exception:  # noqa: BLE001
     _wintypes = None
+import glob
 import hashlib
 import hmac
 import json
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -163,7 +165,8 @@ def _windows_downloads_dir() -> Path:
             fn.restype = ctypes.c_long
             ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
             ole32.CoTaskMemFree.restype = None
-            hr = fn(ctypes.byref(folder_id), 0, None, ctypes.byref(ptr))
+            # KF_FLAG_DONT_VERIFY = 0x00004000 so redirected Downloads path still resolves before dir exists
+            hr = fn(ctypes.byref(folder_id), 0x00004000, None, ctypes.byref(ptr))
             try:
                 if hr == 0 and ptr.value:
                     val = ctypes.wstring_at(ptr.value).strip()
@@ -437,21 +440,32 @@ def _restrict_acl(path):
         pass
 
 
-def _cleanup_partial_files(target, since=0):
-    """Remove only yt-dlp partial files for this run; NEVER delete the target file itself."""
+def _cleanup_partial_files(target, since=0, exclude_names=None):
+    """Remove only yt-dlp partial files for this run; NEVER delete the target file or sibling jobs."""
     if not target:
         return 0
     try:
         p = Path(str(target))
     except Exception:  # noqa: BLE001
         return 0
+    excluded = {str(x).lower() for x in (exclude_names or ()) if x}
     candidates = []
     try:
         parent = p.parent
         if parent.is_dir():
-            pats = [p.name + ".part*", p.name + ".ytdl*"]
+            esc_name = glob.escape(p.name)
+            pats = [esc_name + ".part*", esc_name + ".ytdl*", esc_name + ".temp*"]
             if p.suffix:
-                pats += [f"{p.stem}.*{p.suffix}.part*", f"{p.stem}.*{p.suffix}.ytdl*"]
+                esc_stem = glob.escape(p.stem)
+                esc_suf = glob.escape(p.suffix)
+                # Match only yt-dlp split format streams (e.g. video.f140.m4a.part / video.f137.mp4.part)
+                # and temp mux files, NEVER broad `{stem}.*{suffix}.part*` which would hit sibling `video.hd.mp4.part`.
+                pats += [
+                    f"{esc_stem}.f[0-9]*.part*",
+                    f"{esc_stem}.f[0-9]*.ytdl*",
+                    f"{esc_stem}.f[0-9]*.temp*",
+                    f"{esc_stem}.temp{esc_suf}*",
+                ]
             for pat in pats:
                 candidates.extend(parent.glob(pat))
     except Exception:  # noqa: BLE001
@@ -459,10 +473,13 @@ def _cleanup_partial_files(target, since=0):
     removed = 0
     seen = set()
     min_mtime = float(since or 0) - 2.0
+    target_low = str(p).lower()
     for c in candidates:
         try:
             key = str(c).lower()
-            if key in seen or (min_mtime > 2 and c.stat().st_mtime < min_mtime):
+            if key == target_low or key in seen or c.name.lower() in excluded:
+                continue
+            if min_mtime > 2 and c.stat().st_mtime < min_mtime:
                 continue
             seen.add(key)
             if c.is_file():
@@ -1013,6 +1030,16 @@ DEFAULT_SETTINGS = {
 }
 
 
+def _valid_proxy_url(raw):
+    text = str(raw or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return False
+    p = text.strip()
+    if not p:
+        return True
+    return bool(re.match(r"^(https?|socks5h?)://[^\s]+$", p, re.I))
+
+
 def _normalize_settings(s):
     if s.get("theme") not in ("dark", "light"):
         s["theme"] = "light"
@@ -1021,8 +1048,8 @@ def _normalize_settings(s):
     s["auto_retry"] = bool(s.get("auto_retry", True))
     s["embed_subs"] = bool(s.get("embed_subs", False))
     s["clipboard_watch"] = bool(s.get("clipboard_watch", True))
-    proxy = str(s.get("proxy") or "").strip()
-    s["proxy"] = proxy if (not proxy or re.match(r"^(https?|socks5h?)://[^\s]+$", proxy, re.I)) else ""
+    raw_proxy = str(s.get("proxy") or "")
+    s["proxy"] = raw_proxy.strip() if _valid_proxy_url(raw_proxy) else ""
     sl = str(s.get("sub_langs") or "").strip()[:80]
     s["sub_langs"] = sl or "zh.*,en.*"
     ft = str(s.get("filename_template") or "").strip()[:120]
@@ -1156,20 +1183,24 @@ ERROR_HINTS = [
     ("this video is private", "这是私密内容，需要先登录有权限的账号：点「一键登录」后再试。"),
     ("not available in your country", "该内容存在地区限制，请在设置中配置代理后重试。"),
     ("blocked it in your country", "该内容存在地区限制，请在设置中配置代理后重试。"),
-    ("video unavailable", "视频不存在、已删除或当前地区不可用。"),
-    ("requested format is not available", "所选清晰度不可用，请换一个清晰度或选择「最佳画质（自动）」。"),
-    ("http error 403", "服务器拒绝访问（403）：可能需要登录 Cookie，或该链接已失效。"),
-    ("http error 429", "请求过于频繁（429），请稍后再试。"),
-    ("http error 412", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
-    ("precondition failed", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
-    ("http error 404", "资源不存在（404）：链接可能已失效。"),
+    ("this live event will begin", "直播尚未开始，暂时无法下载。"),
+    ("premieres in", "首映尚未开始，暂时无法下载。"),
     ("http error 407", "代理认证失败（407）：请检查代理账号、密码与类型。"),
     ("proxy authentication", "代理认证失败：请检查代理账号、密码与类型。"),
     ("tunnel connection failed", "代理连接失败：请检查设置中的代理地址是否正确。"),
+    ("proxyerror", "代理连接失败：请检查设置中的代理地址是否正确。"),
+    ("unable to connect to proxy", "代理连接失败：请检查设置中的代理地址是否正确。"),
+    ("http error 429", "请求过于频繁（429），请稍后再试。"),
+    ("http error 412", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
+    ("precondition failed", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
     ("no space left", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
     ("disk full", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
     ("not enough space", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
     ("errno 28", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
+    ("video unavailable", "视频不存在、已删除或当前地区不可用。"),
+    ("requested format is not available", "所选清晰度不可用，请换一个清晰度或选择「最佳画质（自动）」。"),
+    ("http error 403", "服务器拒绝访问（403）：可能需要登录 Cookie，或该链接已失效。"),
+    ("http error 404", "资源不存在（404）：链接可能已失效。"),
     ("unable to download webpage", "网络请求失败：请检查网络连接，或在设置中填写代理地址。"),
     ("failed to resolve", "无法解析域名：请检查网络连接或代理设置。"),
     ("getaddrinfo failed", "无法解析域名：请检查网络连接或代理设置。"),
@@ -1178,10 +1209,6 @@ ERROR_HINTS = [
     ("connection refused", "连接被拒绝：请检查网络连接或代理设置。"),
     ("connection reset", "连接被重置：请检查网络连接或代理设置。"),
     ("connection aborted", "连接中断：请检查网络连接或代理设置。"),
-    ("proxyerror", "代理连接失败：请检查设置中的代理地址是否正确。"),
-    ("unable to connect to proxy", "代理连接失败：请检查设置中的代理地址是否正确。"),
-    ("this live event will begin", "直播尚未开始，暂时无法下载。"),
-    ("premieres in", "首映尚未开始，暂时无法下载。"),
     ("is not a valid url", "链接格式无效，请输入完整的视频页面链接。"),
 ]
 
@@ -1678,14 +1705,22 @@ class DownloadManager:
         target = job.get("_tmp_target")
         if not target:
             return 0
-        shared = any(
-            k != jid and isinstance(o, dict) and o.get("_tmp_target") == target
-            and o.get("status") in ("running", "queued")
+        other_targets = [
+            o.get("_tmp_target")
             for k, o in self.jobs.items()
-        )
-        if shared:
+            if k != jid and isinstance(o, dict) and o.get("_tmp_target")
+            and o.get("status") in ("running", "queued")
+        ]
+        if target in other_targets:
             return 0
-        return _cleanup_partial_files(target, since=job.get("started") or 0)
+        exclude_names = []
+        for ot in other_targets:
+            try:
+                op = Path(str(ot))
+                exclude_names.extend([op.name, op.name + ".part", op.name + ".ytdl"])
+            except Exception:  # noqa: BLE001
+                pass
+        return _cleanup_partial_files(target, since=job.get("started") or 0, exclude_names=exclude_names)
 
     def _run_job(self, jid):
         with self.lock:
@@ -1697,7 +1732,6 @@ class DownloadManager:
             return
         proc = None
         try:
-            cmd = self.api.build_download_cmd(job)
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
                     return
@@ -1714,7 +1748,7 @@ class DownloadManager:
                     job["error"] = msg
                     job["detail"] = f"output_dir={_redact_text(str(out_dir))}\nfree={free_b}\nrequired={need_b}"
                     job["error_kind"] = "disk"
-                    job["error_action"] = "settings"
+                    job["error_action"] = "output"
                     job["stage"] = ""
                     job["speed"] = ""
                     job["eta"] = ""
@@ -1724,6 +1758,10 @@ class DownloadManager:
                 except Exception:  # noqa: BLE001
                     pass
                 return
+            cmd = self.api.build_download_cmd(job)
+            with self.lock:
+                if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
+                    return
             log("RUN", subprocess.list2cmdline(cmd))
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
@@ -1895,7 +1933,6 @@ class DownloadManager:
 
 
 def _latest_ytdlp_version():
-    import urllib.request
     last_err = None
     for _ in range(3):
         try:
@@ -2651,8 +2688,6 @@ def _probe_update_url_reachable(url, timeout=5):
         except Exception as e:  # noqa: BLE001
             log("curl probe update_url failed:", str(e)[:80])
     try:
-        import urllib.error
-
         class _NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
@@ -3015,6 +3050,38 @@ class _MONITORINFO(ctypes.Structure):
     ]
 
 
+def _configure_user32_win64(user32):
+    """Ensure 64-bit safe ctypes argtypes/restype on real Win32 user32 DLL (no-op for test mocks)."""
+    if user32 is None or _wintypes is None or not isinstance(user32, ctypes.CDLL):
+        return
+    wt = _wintypes
+    specs = {
+        "GetMonitorInfoW": ([ctypes.c_void_p, ctypes.c_void_p], wt.BOOL),
+        "EnumDisplayMonitors": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], wt.BOOL),
+        "SystemParametersInfoW": ([wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT], wt.BOOL),
+        "IsWindow": ([ctypes.c_void_p], wt.BOOL),
+        "IsWindowVisible": ([ctypes.c_void_p], wt.BOOL),
+        "IsIconic": ([ctypes.c_void_p], wt.BOOL),
+        "IsZoomed": ([ctypes.c_void_p], wt.BOOL),
+        "ShowWindow": ([ctypes.c_void_p, ctypes.c_int], wt.BOOL),
+        "SetForegroundWindow": ([ctypes.c_void_p], wt.BOOL),
+        "GetWindowTextLengthW": ([ctypes.c_void_p], ctypes.c_int),
+        "GetWindowTextW": ([ctypes.c_void_p, wt.LPWSTR, ctypes.c_int], ctypes.c_int),
+        "GetWindowThreadProcessId": ([ctypes.c_void_p, ctypes.POINTER(wt.DWORD)], wt.DWORD),
+        "GetForegroundWindow": ([], ctypes.c_void_p),
+        "EnumWindows": ([ctypes.c_void_p, ctypes.c_void_p], wt.BOOL),
+        "MessageBoxW": ([ctypes.c_void_p, wt.LPCWSTR, wt.LPCWSTR, wt.UINT], ctypes.c_int),
+    }
+    for name, (argtypes, restype) in specs.items():
+        try:
+            fn = getattr(user32, name, None)
+            if fn is not None and hasattr(fn, "argtypes"):
+                fn.argtypes = argtypes
+                fn.restype = restype
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _get_monitor_work_areas():
     """Collect rcWork rectangles of all active monitors on Windows (primary first)."""
     if os.name != "nt":
@@ -3022,6 +3089,7 @@ def _get_monitor_work_areas():
     monitors = []
     try:
         user32 = ctypes.windll.user32
+        _configure_user32_win64(user32)
         MonitorEnumProc = ctypes.WINFUNCTYPE(
             ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_RECT), ctypes.c_void_p
         )
@@ -3195,6 +3263,7 @@ def _window_process_path(hwnd):
     try:
         wt = _wintypes
         user32 = ctypes.windll.user32
+        _configure_user32_win64(user32)
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
         k32.OpenProcess.restype = wt.HANDLE
@@ -3226,6 +3295,7 @@ def _record_main_hwnd(hwnd=None):
         return False
     try:
         user32 = ctypes.windll.user32
+        _configure_user32_win64(user32)
         target_hwnd = int(hwnd or 0)
         if not target_hwnd and _wintypes is not None:
             my_pid = os.getpid()
@@ -3281,6 +3351,7 @@ def _is_matching_main_window(user32, hwnd, me):
     try:
         if not hwnd:
             return False
+        _configure_user32_win64(user32)
         is_win = getattr(user32, "IsWindow", None)
         if callable(is_win) and not is_win(hwnd):
             return False
@@ -3299,20 +3370,33 @@ def _is_matching_main_window(user32, hwnd, me):
 
 
 def _restore_and_focus_hwnd(user32, hwnd):
-    """Restore a hidden (tray) or minimized window and bring it to foreground."""
+    """Restore a hidden (tray) or minimized window without un-maximizing a maximized window."""
+    _configure_user32_win64(user32)
+    SW_SHOWMAXIMIZED = 3
     SW_SHOW = 5
     SW_RESTORE = 9
     vis_fn = getattr(user32, "IsWindowVisible", None)
+    iconic_fn = getattr(user32, "IsIconic", None)
+    zoomed_fn = getattr(user32, "IsZoomed", None)
     is_visible = bool(vis_fn(hwnd)) if callable(vis_fn) else True
-    if not is_visible:
-        user32.ShowWindow(hwnd, SW_SHOW)
-    user32.ShowWindow(hwnd, SW_RESTORE)
+    is_iconic = bool(iconic_fn(hwnd)) if callable(iconic_fn) else False
+    is_zoomed = bool(zoomed_fn(hwnd)) if callable(zoomed_fn) else False
+    if is_zoomed:
+        if not is_visible:
+            user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+    else:
+        if not is_visible:
+            user32.ShowWindow(hwnd, SW_SHOW)
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        elif is_iconic:
+            user32.ShowWindow(hwnd, SW_RESTORE)
     user32.SetForegroundWindow(hwnd)
 
 
 def _activate_existing_instance():
     try:
         user32 = ctypes.windll.user32
+        _configure_user32_win64(user32)
         me = os.path.normcase(os.path.abspath(_app_exe() or sys.executable))
 
         # Fast path: check recorded main window HWND in DATA_DIR (still strictly validated).
@@ -3371,6 +3455,7 @@ class Api:
         self._clip_ignored = set()
         self._clip_session_ignored = set()
         self._update_lock = threading.RLock()
+        self._ytdlp_update_lock = threading.Lock()
         self._update_state = {"phase": "idle"}
         self._last_update_info = None
         self._settings_lock = threading.RLock()
@@ -3453,6 +3538,18 @@ class Api:
                                 p.unlink(missing_ok=True)
                         except Exception:  # noqa: BLE001
                             pass
+                # Clean stale failed-rollback remnants (_internal.failed-* / yt-dlp.exe.failed-*) once safe
+                for p in list(app_dir.iterdir()):
+                    try:
+                        nm = p.name
+                        if nm.startswith("_internal.failed-") and p.is_dir():
+                            if time.time() - p.stat().st_mtime >= 20:
+                                shutil.rmtree(p, ignore_errors=True)
+                        elif nm.startswith("yt-dlp.exe.failed-") and p.is_file():
+                            if time.time() - p.stat().st_mtime >= 20:
+                                p.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001
+                        pass
         except Exception:  # noqa: BLE001
             pass
 
@@ -4377,11 +4474,11 @@ class Api:
                         return {"ok": False, "settings": self._settings,
                                 "error": "文件名模板不安全或缺少 %(占位符)，禁止斜杠、..、盘符与保留名"}
                 if "proxy" in new_settings:
-                    p = str(new_settings.get("proxy") or "").strip()
-                    if p and not re.match(r"^(https?|socks5h?)://[^\s]+$", p, re.I):
+                    raw_p = str(new_settings.get("proxy") or "")
+                    if not _valid_proxy_url(raw_p):
                         return {"ok": False, "settings": self._settings,
-                                "error": "代理格式不正确，示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"}
-                    s["proxy"] = p
+                                "error": "代理格式不正确或包含非法控制字符，示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"}
+                    s["proxy"] = raw_p.strip()
                 if "output_dir" in new_settings:
                     od = str(new_settings.get("output_dir") or "").strip()
                     if not od:
@@ -4714,6 +4811,14 @@ function Remove-PathWithRetry($path, [switch]$Recurse) {
   }
   return (-not (Test-Path -LiteralPath $path))
 }
+function Start-AppProcess($exePath, $workDir) {
+  # Use ProcessStartInfo directly to avoid PS 5.1 Start-Process wildcard expansion on [brackets] in WorkingDirectory
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exePath
+  $psi.WorkingDirectory = $workDir
+  $psi.UseShellExecute = $false
+  return [System.Diagnostics.Process]::Start($psi)
+}
 
 # Phase 1: wait for old process to exit. On timeout, NEVER launch a second instance.
 try {
@@ -4865,7 +4970,7 @@ try {
     }
     try { Set-Content -LiteralPath $pendingFile -Value '@VER@' -Encoding UTF8 } catch {}
     Log "replaced ok; launching"
-    $newProc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru
+    $newProc = Start-AppProcess $exe $appDir
     $watchMs = @WATCH_MS@
     $watchStepMs = 500
     $alive = $false
@@ -4877,7 +4982,18 @@ try {
         $waited += $watchStepMs
         try {
           $newProc.Refresh()
-          if ($newProc.HasExited) { $stillUp = $false; break }
+          if ($newProc.HasExited) {
+            $ec = $null
+            try { $ec = $newProc.ExitCode } catch {}
+            if ($ec -eq 0) {
+              Log "new process exited cleanly (rc=0)"
+              $stillUp = $true
+            } else {
+              Log ("new process exited with code " + $ec)
+              $stillUp = $false
+            }
+            break
+          }
         } catch {
           $stillUp = $false
           break
@@ -4993,14 +5109,14 @@ try {
       exit 1
     }
     Write-ErrFile $errMsg
-    try { Start-Process -FilePath $exe -WorkingDirectory $appDir } catch { Log ("RESTART ERR: " + $_.Exception.Message) }
+    try { [void](Start-AppProcess $exe $appDir) } catch { Log ("RESTART ERR: " + $_.Exception.Message) }
   }
 } catch {
   $fmsg = $_.Exception.Message
   Log ("FATAL: " + $fmsg)
   Write-ErrFile $fmsg
   if ((Get-SameAppProcs $exe).Count -eq 0 -and (Test-Path -LiteralPath $exe)) {
-    try { Start-Process -FilePath $exe -WorkingDirectory $appDir } catch {}
+    try { [void](Start-AppProcess $exe $appDir) } catch {}
   }
   exit 1
 }
@@ -5046,6 +5162,11 @@ try {
 
         def _quit():
             time.sleep(0.6)
+            self._quitting = True
+            try:
+                _clear_main_hwnd()
+            except Exception as e:  # noqa: BLE001
+                log("apply_update clear_main_hwnd failed:", str(e)[:100])
             try:
                 self._manager.pause_all_for_exit()
             except Exception as e:  # noqa: BLE001
@@ -5275,6 +5396,7 @@ try {
         target = str(platform or "").strip()
         if not YTDLP:
             return {"ok": False, "code": "no_ytdlp", "message": "未找到 yt-dlp 核心组件，无法读取登录态。", "settings": self._settings}
+        epoch = self._current_login_epoch()
         infos = browsers_info()
         installed = [b for b in infos if b["installed"]]
         if not installed:
@@ -5285,12 +5407,15 @@ try {
             }
         errors = []
         for b in installed:
+            if epoch != self._current_login_epoch():
+                return {"ok": False, "code": "canceled", "message": "登录操作已被取消或重置，未保存登录态。", "settings": self._settings}
             if b["running"] and not b["readable_while_running"]:
                 continue
             res = self._probe_browser_cookies(b["id"])
             if res.get("ok"):
                 snapshot = ""
                 exp = res.get("export") or ""
+                stale = False
                 try:
                     exported = _read_cookie_file(exp) if exp else []
                     selected = []
@@ -5320,9 +5445,20 @@ try {
                         if not selected:
                             errors.append((b["name"], "no_cookies", ""))
                             continue
-                    snap_path = DATA_DIR / "cookies.txt"
-                    _write_cookies_file(selected, str(snap_path))
-                    snapshot = str(snap_path)
+                    lock = getattr(self, "_login_lock", None) or contextlib.nullcontext()
+                    with lock:
+                        if epoch != getattr(self, "_login_epoch", 0):
+                            stale = True
+                        else:
+                            snap_path = DATA_DIR / "cookies.txt"
+                            _write_cookies_file(selected, str(snap_path))
+                            snapshot = str(snap_path)
+                            saved_res = self.save_settings({
+                                "cookie_mode": "browser", "browser": b["id"], "cookie_snapshot": snapshot,
+                                "login_origin": "browser",
+                            })
+                            if not saved_res.get("ok"):
+                                snapshot = ""
                 except Exception as e:  # noqa: BLE001
                     log("save cookie snapshot failed:", e)
                     snapshot = ""
@@ -5332,14 +5468,9 @@ try {
                             Path(exp).unlink(missing_ok=True)
                         except OSError:
                             pass
+                if stale:
+                    return {"ok": False, "code": "canceled", "message": "登录操作已被取消或重置，未保存登录态。", "settings": self._settings}
                 if not snapshot:
-                    errors.append((b["name"], "save_failed", ""))
-                    continue
-                saved_res = self.save_settings({
-                    "cookie_mode": "browser", "browser": b["id"], "cookie_snapshot": snapshot,
-                    "login_origin": "browser",
-                })
-                if not saved_res.get("ok"):
                     errors.append((b["name"], "save_failed", ""))
                     continue
                 saved = saved_res["settings"]
@@ -5867,19 +5998,29 @@ try {
     def update_ytdlp(self):
         if not bool(YTDLP):
             return {"ok": False, "message": "未找到 yt-dlp.exe。"}
+        lock = getattr(self, "_ytdlp_update_lock", None)
+        if lock is not None and not lock.acquire(blocking=False):
+            return {"ok": False, "message": "正在更新 yt-dlp 核心，请稍候…"}
+        try:
+            return self._update_ytdlp_locked()
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _update_ytdlp_locked(self):
         try:
             if self._manager.has_active():
                 return {"ok": False, "message": "有下载任务进行中，请稍后再更新 yt-dlp 核心。"}
         except Exception:  # noqa: BLE001
             pass
-        cur = self._ytdlp_version or ""
+        cur = str(self._ytdlp_version or "").strip().lstrip("vV")
         latest, err = _latest_ytdlp_version()
         if not latest:
             return {"ok": False, "message": f"检查更新失败（无法获取版本信息）：{err}"}
         latest = str(latest).strip().lstrip("vV")
         if not _valid_version(latest):
             return {"ok": False, "message": "获取到的 yt-dlp 版本号格式无效，已拒绝更新。"}
-        if latest == cur:
+        if cur and _valid_version(cur) and _ver_key(latest) <= _ver_key(cur):
             return {"ok": True, "updated": False, "message": f"yt-dlp 已是最新版本（{cur}）。", "version": cur}
         target = Path(YTDLP).resolve()
         if not (target.parent.name.lower() == "bin" and target.parent.parent.name.lower() == "_internal"):
