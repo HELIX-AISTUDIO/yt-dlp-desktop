@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file: 'unsafe-inline'; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: https: data:; connect-src 'self' file:; object-src 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: https: data:; connect-src 'self' file:; object-src 'none'; base-uri 'none'">
 <title>yt-dlp</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -66,6 +66,7 @@
       <button class="nav-item" data-page="settings">
         <svg class="ni" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9.5m4.7 0H20M4 17h2.8m4.7 0H20"/><circle cx="16" cy="7" r="2.3"/><circle cx="8.2" cy="17" r="2.3"/></svg>
         <span>设置</span>
+        <span class="nav-badge-upd hidden" id="navUpdateBadge">新</span>
       </button>
     </div>
 
@@ -376,7 +377,7 @@
 
 <!-- ==================== 关窗确认 ==================== -->
 <div id="closeModal" class="modal clip-modal hidden" aria-hidden="true">
-  <div class="clip-card" style="max-width:460px">
+  <div class="clip-card" role="dialog" aria-modal="true" aria-label="下载还在进行" style="max-width:460px">
     <div class="clip-head">
       <div class="clip-title">下载还在进行</div>
       <button class="icon-ghost" id="btnCloseX" title="取消">

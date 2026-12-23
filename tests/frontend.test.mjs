@@ -6,6 +6,7 @@ import { JSDOM } from 'jsdom';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const html = fs.readFileSync(path.join(ROOT, 'web', 'index.html'), 'utf8');
+const css = fs.readFileSync(path.join(ROOT, 'web', 'style.css'), 'utf8');
 const js = fs.readFileSync(path.join(ROOT, 'web', 'app.js'), 'utf8');
 
 const dom = new JSDOM(html, { url: 'file:///index.html', runScripts: 'outside-only', pretendToBeVisual: true });
@@ -26,7 +27,7 @@ const mockApi = {
   start_downloads: async (items) => { calls.push(['start_downloads', items]); return { ok: true, ids: ['j1'] }; },
 };
 window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) }) };
-window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, renderUpdateSection };');
+window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindCloseModal, bindConfirm, bindWelcome };');
 const T = window.__test;
 T.state.boot = {
   app: { version: '1.3.8' },
@@ -397,6 +398,480 @@ await test('hongguo parse error offers site button and platform card shows hones
     mockApi.open_url = oldOpen;
     el('#parseError').classList.add('hidden');
   }
+});
+
+// Bind interactive listeners once for the deep-polish regression suite
+T.bindConfirm();
+T.bindDownload();
+T.bindUrlModes();
+T.bindCloseModal();
+T.bindSettings();
+T.bindExtraSettings();
+T.bindWelcome();
+T.bindKeys();
+
+const clearToasts = () => { const box = el('#toasts'); if (box) box.innerHTML = ''; };
+const toastItems = () => Array.from(document.querySelectorAll('#toasts .toast')).map((n) => ({ cls: n.className, text: n.textContent }));
+
+await test('modalStack dynamic z-index, Esc/Tab top-only, focus trap/restore, and auto-update suppression', async () => {
+  const savedOnboarded = T.state.settings.onboarded;
+  const oldCheck = mockApi.check_update;
+  try {
+    T.state.settings.onboarded = false;
+    const trigger = el('#btnHelp');
+    trigger.focus();
+    T.openWelcome();
+    const wm = el('#welcomeModal');
+    const cm = el('#closeModal');
+    assert.equal(wm.classList.contains('hidden'), false);
+    assert.equal(wm.style.zIndex, '900');
+    assert.ok(wm.contains(document.activeElement), 'opening welcomeModal must move focus inside modal');
+
+    // Auto update check while welcomeModal is open must NOT stack updateModal
+    mockApi.check_update = async () => ({ ok: true, has_update: true, current: '1.3.8', latest: '9.9.9', notes: ['n1'] });
+    await T.checkAppUpdate(false);
+    assert.equal(el('#updateModal').classList.contains('hidden'), true, 'auto check must not stack updateModal over open modal');
+    assert.equal(el('#navUpdateBadge').classList.contains('hidden'), false, 'sidebar update badge should reflect available update');
+
+    // __onCloseRequest pushes closeModal on top of welcomeModal with higher z-index and moves focus into closeModal
+    window.__onCloseRequest();
+    assert.equal(cm.classList.contains('hidden'), false);
+    assert.ok(Number(cm.style.zIndex) > Number(wm.style.zIndex), 'closeModal zIndex must exceed welcomeModal');
+    assert.equal(T.getTopModal(), cm);
+    assert.ok(cm.contains(document.activeElement), 'closeModal must receive focus on open');
+    assert.equal(document.activeElement.id, 'btnCloseTray');
+
+    // Tab trap strictly cycles inside top modal (#closeModal)
+    el('#btnCloseTray').focus();
+    const tabEv = new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    document.dispatchEvent(tabEv);
+    assert.equal(tabEv.defaultPrevented, true, 'Tab at last focusable of top modal must wrap');
+    assert.ok(cm.contains(document.activeElement), 'Tab must stay trapped inside top modal');
+    assert.equal(document.activeElement.id, 'btnCloseX');
+
+    // Shift+Tab from first focusable wraps back to last focusable of top modal
+    const sTabEv = new window.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+    document.dispatchEvent(sTabEv);
+    assert.equal(sTabEv.defaultPrevented, true);
+    assert.equal(document.activeElement.id, 'btnCloseTray');
+
+    // Esc closes ONLY top modal (closeModal); welcomeModal remains open and onboarded stays false
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(cm.classList.contains('hidden'), true, 'Esc must close top closeModal');
+    assert.equal(wm.classList.contains('hidden'), false, 'underlying welcomeModal must stay open');
+    assert.equal(T.state.settings.onboarded, false, 'onboarded must NOT be marked true while welcomeModal was covered');
+    assert.ok(wm.contains(document.activeElement), 'focus must return inside welcomeModal');
+
+    // If a child confirm modal opens while focus was artificially on a background button, closing confirm keeps focus in parent modal
+    trigger.focus();
+    const p = T.appConfirm({ title: '子确认', message: '焦点保护' });
+    assert.equal(el('#confirmModal').classList.contains('hidden'), false);
+    assert.ok(Number(el('#confirmModal').style.zIndex) > Number(wm.style.zIndex));
+    assert.ok(el('#confirmModal').contains(document.activeElement));
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(await p, false);
+    assert.ok(wm.contains(document.activeElement), 'closing child confirm must NOT drop focus back to background while parent modal is open');
+
+    // Now welcomeModal is top: Esc closes it, marks onboarded=true, and restores focus to main-document trigger
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(wm.classList.contains('hidden'), true);
+    assert.equal(T.state.settings.onboarded, true);
+    assert.equal(document.activeElement, trigger);
+
+    // Re-pushing an already-open modal moves it to top with higher z-index
+    T.openCloseModal();
+    T.openUpdateModal({ ok: true, has_update: true, latest: '9.9.9', notes: ['x'] });
+    assert.ok(Number(el('#updateModal').style.zIndex) > Number(cm.style.zIndex));
+    T.openCloseModal();
+    assert.equal(T.getTopModal(), cm);
+    assert.ok(Number(cm.style.zIndex) > Number(el('#updateModal').style.zIndex));
+    T.closeCloseModal();
+    T.closeUpdateModal(false);
+  } finally {
+    T.closeCloseModal();
+    T.closeUpdateModal(false);
+    T.closeWelcome(false);
+    T.state.settings.onboarded = savedOnboarded;
+    mockApi.check_update = oldCheck;
+  }
+});
+
+await test('batch subs mode filters no-subtitle items, blocks all-no-subs, and sends has_subtitles payload', async () => {
+  calls.length = 0;
+  clearToasts();
+  T.state.batchOpts = { quality: 'auto', mode: 'video', subs: true, sections: '' };
+  T.state.batch = {
+    items: [
+      { url: 'https://www.bilibili.com/video/BV1subyes0001', status: 'ok', checked: true, error: '', detail: '', token: '',
+        data: { url: 'https://www.bilibili.com/video/BV1subyes0001', title: '有字幕', uploader: 'u1', has_subtitles: true, qualities: [{ label: '1080p' }] } },
+      { url: 'https://www.bilibili.com/video/BV1subno00002', status: 'ok', checked: true, error: '', detail: '', token: '',
+        data: { url: 'https://www.bilibili.com/video/BV1subno00002', title: '无字幕', uploader: 'u2', has_subtitles: false, qualities: [{ label: '1080p' }] } },
+    ],
+    busy: false, canceled: false, total: 2, truncated: false, grandTotal: 2,
+  };
+  T.renderBatch(true);
+
+  // Video mode includes has_subtitles boolean on each item payload
+  await T.queueBatchDownload();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'start_downloads');
+  assert.equal(calls[0][1].length, 2);
+  assert.equal(calls[0][1][0].has_subtitles, true);
+  assert.equal(calls[0][1][0].subtitles, true);
+  assert.equal(calls[0][1][1].has_subtitles, false);
+  assert.equal(calls[0][1][1].subtitles, false);
+
+  // Switch to subs mode: partial no-subs shows hint, button reflects eligible count (1), skips no-subs item on download
+  calls.length = 0;
+  clearToasts();
+  el('#batchMode').value = 'subs';
+  el('#batchMode').onchange();
+  assert.equal(el('#batchSubsHint').classList.contains('hidden'), false);
+  assert.match(text(el('#batchSubsHint')), /1 个视频无可用字幕/);
+  assert.equal(el('#btnBatchDownload').disabled, false);
+  assert.equal(text(el('#btnBatchDownload')), '下载所选 (1)');
+  assert.ok(text(el('#batchList')).includes('无可用字幕'));
+
+  clearToasts();
+  await T.queueBatchDownload();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].length, 1, 'only subtitle-capable item should be sent to start_downloads');
+  assert.equal(calls[0][1][0].url, 'https://www.bilibili.com/video/BV1subyes0001');
+  assert.equal(calls[0][1][0].has_subtitles, true);
+  assert.ok(toastItems().some((t) => t.cls.includes('warn') && t.text.includes('已跳过 1 个无字幕视频')));
+
+  // All selected items have has_subtitles=false: disable button and refuse to call start_downloads
+  calls.length = 0;
+  clearToasts();
+  T.state.batch.items[0].checked = false;
+  T.state.batch.items[1].checked = true;
+  T.renderBatch();
+  assert.equal(el('#btnBatchDownload').disabled, true, 'all-no-subs selection must disable download button');
+  assert.match(text(el('#batchSubsHint')), /均无可用字幕/);
+  await T.queueBatchDownload();
+  assert.equal(calls.length, 0, 'all-no-subs must NOT invoke start_downloads');
+  assert.ok(toastItems().some((t) => t.cls.includes('warn') && t.text.includes('均无可用字幕')));
+});
+
+await test('global Ctrl+V and #urlInput paste do not clobber drafts/results on non-link text', async () => {
+  const oldClipRead = mockApi.clipboard_read;
+  const oldExtract = mockApi.extract_batch_links;
+  const oldParse = mockApi.parse_url;
+  let parseCount = 0;
+  try {
+    T.switchPage('settings');
+    T.setUrlMode('single');
+    el('#urlInput').value = '我的草稿输入';
+    el('#urlBatch').value = 'https://www.bilibili.com/video/BV1keep000001';
+    T.state.result = { ok: true, kind: 'video', url: 'https://www.bilibili.com/video/BV1keep000001', title: '保留结果' };
+    el('#resultArea').innerHTML = '<div id="keepSentinel">保留卡</div>';
+    clearToasts();
+
+    mockApi.clipboard_read = async () => ({ text: '明天下午三点开会（普通备忘，不是链接）' });
+    mockApi.extract_batch_links = async () => ({ ok: false, urls: [], count: 0, total: 0, truncated: false, message: '没有识别到支持的视频链接' });
+    mockApi.parse_url = async () => { parseCount++; return { ok: true, kind: 'video', url: 'x', title: 'x', qualities: [] }; };
+
+    await T.handleGlobalPaste();
+    assert.equal(T.state.activePage, 'settings', 'non-link global paste must NOT switch page');
+    assert.equal(el('#urlInput').value, '我的草稿输入', 'non-link global paste must NOT overwrite #urlInput');
+    assert.equal(el('#urlBatch').value, 'https://www.bilibili.com/video/BV1keep000001', 'non-link global paste must NOT overwrite #urlBatch');
+    assert.ok(el('#keepSentinel'), 'non-link global paste must NOT clear #resultArea');
+    assert.equal(T.state.result.title, '保留结果');
+    assert.equal(parseCount, 0, 'non-link global paste must NOT invoke parse_url');
+    assert.ok(toastItems().some((t) => t.cls.includes('info') && t.text.includes('未识别到支持的视频链接')));
+
+    // #urlInput paste with two lines of plain text must NOT preventDefault or switch to batch
+    const plainPaste = new window.Event('paste', { bubbles: true, cancelable: true });
+    plainPaste.clipboardData = { getData: () => '地址：北京市朝阳区\n电话：13800000000' };
+    el('#urlInput').dispatchEvent(plainPaste);
+    assert.equal(plainPaste.defaultPrevented, false, 'plain multiline paste in #urlInput must use native paste');
+    assert.equal(T.state.urlMode, 'single');
+    assert.equal(el('#urlBatch').value, 'https://www.bilibili.com/video/BV1keep000001');
+
+    // #urlInput paste with >=2 supported links switches to batch mode
+    mockApi.extract_batch_links = async () => ({
+      ok: true,
+      urls: ['https://www.bilibili.com/video/BV1aa1111111', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'],
+      count: 2, total: 2, truncated: false,
+    });
+    const multiPaste = new window.Event('paste', { bubbles: true, cancelable: true });
+    multiPaste.clipboardData = { getData: () => 'https://www.bilibili.com/video/BV1aa1111111\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ' };
+    el('#urlInput').dispatchEvent(multiPaste);
+    assert.equal(multiPaste.defaultPrevented, true, '2+ supported links in #urlInput should switch to batch');
+    assert.equal(T.state.urlMode, 'batch');
+    await new Promise((r) => setTimeout(r, 30));
+
+    // runBatchFromText clearing #resultArea also resets state.result = null
+    T.state.result = { ok: true, kind: 'video', url: 'https://example.test/old', title: 'stale' };
+    el('#resultArea').innerHTML = '<div>stale</div>';
+    mockApi.extract_batch_links = async () => ({ ok: false, urls: [], count: 0, total: 0, truncated: false, message: '无链接' });
+    await T.runBatchFromText('无链接文本');
+    assert.equal(T.state.result, null, 'runBatchFromText failure must clear state.result along with DOM');
+    assert.equal(el('#resultArea').innerHTML, '');
+  } finally {
+    mockApi.clipboard_read = oldClipRead;
+    mockApi.extract_batch_links = oldExtract;
+    mockApi.parse_url = oldParse;
+    el('#parseError').classList.add('hidden');
+  }
+});
+
+await test('showParseError limits unsupported button to drm/unsupported and shows retry for live/notfound/412', async () => {
+  const oldParse = mockApi.parse_url;
+  let retried = 0;
+  try {
+    mockApi.parse_url = async () => { retried++; return { ok: true, kind: 'video', url: 'https://example.test/r', title: 'r', qualities: [] }; };
+    el('#urlInput').value = 'https://www.bilibili.com/video/BV1retry00001';
+
+    T.showParseError({ error: '直播尚未开始', error_kind: 'live', error_action: 'retry', detail: '' });
+    assert.equal(el('#parseError [data-err-action="unsupported"]'), null, 'live must NOT show unsupported button');
+    assert.ok(el('#parseError [data-err-action="retry"]'), 'live must show retry button');
+
+    T.showParseError({ error: '资源不存在（404）', error_kind: 'notfound', error_action: 'retry', detail: '' });
+    assert.equal(el('#parseError [data-err-action="unsupported"]'), null, 'notfound must NOT show unsupported button');
+    const retryBtn = el('#parseError [data-err-action="retry"]');
+    assert.ok(retryBtn, 'notfound must show retry button');
+    await retryBtn.onclick();
+    assert.equal(retried, 1, 'clicking retry must re-invoke doParse');
+
+    T.showParseError({ error: '平台风控拦截（HTTP 412）', error_kind: 'network', error_action: 'retry', detail: '' });
+    assert.equal(el('#parseError [data-err-action="unsupported"]'), null);
+    assert.ok(el('#parseError [data-err-action="retry"]'));
+
+    T.showParseError({ error: '不支持的站点', error_kind: 'unsupported', error_action: '', detail: '' });
+    assert.ok(el('#parseError [data-err-action="unsupported"]'));
+  } finally {
+    mockApi.parse_url = oldParse;
+    el('#parseError').classList.add('hidden');
+  }
+});
+
+await test('batch error items preserve expandable technical detail and clean misleading copy when empty', async () => {
+  const oldExtract = mockApi.extract_batch_links;
+  const oldParse = mockApi.parse_url;
+  try {
+    mockApi.extract_batch_links = async () => ({
+      ok: true,
+      urls: ['https://example.test/fail-with-detail', 'https://example.test/fail-empty-detail'],
+      count: 2, total: 2, truncated: false,
+    });
+    mockApi.parse_url = async (u) => {
+      if (u.includes('with-detail')) {
+        return { ok: false, error: '解析/下载失败，请查看下方详情。', detail: 'STDERR <script>evil()</script> HTTP 412' };
+      }
+      return { ok: false, error: '解析/下载失败，请查看下方详情。', detail: '' };
+    };
+    await T.runBatchFromText('u1\nu2');
+    assert.equal(T.state.batch.items[0].detail, 'STDERR <script>evil()</script> HTTP 412');
+    const details = document.querySelectorAll('#batchList .batch-err-detail');
+    assert.equal(details.length, 1, 'only error item with non-empty detail renders details element');
+    assert.equal(details[0].closest('.pl-sub'), null, 'batch-err-detail must sit outside nowrap .pl-sub');
+    assert.equal(details[0].querySelectorAll('script').length, 0, 'detail pre must escape HTML');
+    assert.ok(details[0].querySelector('pre').textContent.includes('HTTP 412'));
+
+    // Preserve expanded state across partial renderBatch redraws
+    details[0].open = true;
+    T.renderBatch();
+    assert.equal(el('#batchList .batch-err-detail').open, true);
+
+    // Item without detail must NOT show misleading "请查看下方详情"
+    const row2 = document.querySelectorAll('#batchList .pl-row')[1];
+    assert.equal(row2.querySelector('.batch-err-detail'), null);
+    assert.ok(!row2.textContent.includes('请查看下方详情'), 'empty-detail error must not claim details exist below');
+  } finally {
+    mockApi.extract_batch_links = oldExtract;
+    mockApi.parse_url = oldParse;
+  }
+});
+
+await test('batch playlist open button sits outside .pl-sub in .pl-row-actions with concise copy', async () => {
+  const oldExtract = mockApi.extract_batch_links;
+  const oldParse = mockApi.parse_url;
+  try {
+    mockApi.extract_batch_links = async () => ({ ok: true, urls: ['https://www.bilibili.com/video/BV1list000001'], count: 1, total: 1, truncated: false });
+    mockApi.parse_url = async () => ({ ok: true, kind: 'playlist', title: '合集标题', entries: [{ url: 'https://example.test/e1', title: 'e1' }], count: 1, total: 1 });
+    await T.runBatchFromText('https://www.bilibili.com/video/BV1list000001');
+    const openBtn = el('#batchList [data-batch-open="0"]');
+    assert.ok(openBtn, 'playlist row must render 单条打开 button');
+    assert.equal(openBtn.closest('.pl-sub'), null, '单条打开 button must NOT be nested inside .pl-sub');
+    assert.ok(openBtn.closest('.pl-row-actions'), '单条打开 button must be inside .pl-row-actions');
+    const subTxt = text(el('#batchList .pl-sub'));
+    assert.equal(subTxt, '合集链接，请用单条解析');
+  } finally {
+    mockApi.extract_batch_links = oldExtract;
+    mockApi.parse_url = oldParse;
+  }
+});
+
+await test('batch stop button stays disabled as 正在停止… across header redraws', () => {
+  T.state.batchOpts = { quality: 'auto', mode: 'video', subs: false, sections: '' };
+  T.state.batch = {
+    items: [
+      { url: 'https://example.test/1', status: 'parsing', data: null, error: '', detail: '', checked: false, token: 't1' },
+      { url: 'https://example.test/2', status: 'pending', data: null, error: '', detail: '', checked: false, token: '' },
+    ],
+    busy: true, canceled: false, total: 2, truncated: false, grandTotal: 2,
+  };
+  T.renderBatch(true);
+  const stopBtn = el('#btnBatchStop');
+  assert.ok(stopBtn);
+  assert.equal(stopBtn.disabled, false);
+  assert.equal(stopBtn.textContent, '停止解析');
+  stopBtn.onclick();
+  assert.equal(T.state.batch.canceled, true);
+  // Simulate another item updating and triggering renderBatch() partial header redraw
+  T.state.batch.items[0].status = 'error';
+  T.state.batch.items[0].error = '已停止解析';
+  T.renderBatch();
+  const afterBtn = el('#btnBatchStop');
+  assert.ok(afterBtn);
+  assert.equal(afterBtn.disabled, true, 'stop button must stay disabled after redraw');
+  assert.equal(afterBtn.textContent, '正在停止…', 'stop button must not revert to 停止解析');
+});
+
+await test('reset_settings and other write actions show error toast on failure or exception', async () => {
+  const oldReset = mockApi.reset_settings;
+  const oldClean = mockApi.cleanup_cache;
+  const oldExport = mockApi.export_settings;
+  const oldImport = mockApi.import_settings;
+  try {
+    // 1. reset_settings returns ok:false
+    clearToasts();
+    mockApi.reset_settings = async () => ({ ok: false, message: '保存设置失败，已保留原设置' });
+    const clickP = el('#btnResetSettings').onclick();
+    T.resolveConfirm(true);
+    await clickP;
+    assert.ok(toastItems().some((t) => t.cls.includes('err') && t.text.includes('保存设置失败，已保留原设置')));
+
+    // 2. reset_settings throws
+    clearToasts();
+    mockApi.reset_settings = async () => { throw new Error('disk io error'); };
+    const clickP2 = el('#btnResetSettings').onclick();
+    T.resolveConfirm(true);
+    await clickP2;
+    assert.ok(toastItems().some((t) => t.cls.includes('err') && t.text.includes('disk io error')));
+
+    // 3. cleanup_cache fails
+    clearToasts();
+    mockApi.cleanup_cache = async () => ({ ok: false, message: '更新进行中，暂不能清理更新缓存' });
+    await el('#btnCleanCache').onclick();
+    assert.ok(toastItems().some((t) => t.cls.includes('err') && t.text.includes('暂不能清理更新缓存')));
+
+    // 4. export_settings fails (not user cancel)
+    clearToasts();
+    mockApi.export_settings = async () => ({ ok: false, message: '导出失败：Permission denied' });
+    await el('#btnExportSettings').onclick();
+    assert.ok(toastItems().some((t) => t.cls.includes('err') && t.text.includes('Permission denied')));
+
+    // 5. import_settings throws
+    clearToasts();
+    mockApi.import_settings = async () => { throw new Error('bad json'); };
+    await el('#btnImportSettings').onclick();
+    assert.ok(toastItems().some((t) => t.cls.includes('err') && t.text.includes('bad json')));
+  } finally {
+    mockApi.reset_settings = oldReset;
+    mockApi.cleanup_cache = oldClean;
+    mockApi.export_settings = oldExport;
+    mockApi.import_settings = oldImport;
+  }
+});
+
+await test('renderJobs preserves <summary> focus across polling re-renders and formats error meta separator', () => {
+  T.state.jobFilter = 'all';
+  T.state.prevStatus = {};
+  T.state.jobs = [
+    { id: 'err1', status: 'error', percent: 0, title: 'bad', uploader: 'u', quality_label: 'q', error: '磁盘空间不足。', detail: 'trace-x', error_action: '', stage: '写入磁盘失败', thumbnail: '' },
+    { id: 'run1', status: 'running', percent: 25, title: 'run', uploader: 'u', quality_label: 'q', speed: '1 MB/s', eta: '00:10', downloaded: 2, total: 8, thumbnail: '' },
+  ];
+  T.renderJobs();
+  const metaText = text(el('#jobList .job-card.error .job-meta'));
+  assert.ok(metaText.includes('磁盘空间不足。 · 写入磁盘失败'), 'job-meta must separate error and stage with ·');
+  const sum = el('#jobList .job-card[data-id="err1"] .job-detail > summary');
+  assert.ok(sum);
+  sum.focus();
+  assert.equal(document.activeElement, sum);
+  T.state.jobs = [
+    { ...T.state.jobs[0] },
+    { ...T.state.jobs[1], percent: 55, speed: '2 MB/s' },
+  ];
+  T.renderJobs();
+  assert.equal(document.activeElement.tagName, 'SUMMARY', 'summary focus must survive polling re-render');
+  assert.equal(document.activeElement.closest('.job-card').dataset.id, 'err1');
+});
+
+await test('reveal_file returning {ok:false} or false shows warn toast', async () => {
+  const oldReveal = mockApi.reveal_file;
+  try {
+    T.state.jobFilter = 'all';
+    T.state.jobs = [
+      { id: 'done1', status: 'done', percent: 100, title: 'done', uploader: 'u', quality_label: '1080p', filepath: 'C:\\missing\\a.mp4', thumbnail: '' },
+    ];
+    T.renderJobs();
+    const btn = el('#jobList [data-job-action="reveal"]');
+    assert.ok(btn);
+
+    clearToasts();
+    mockApi.reveal_file = async () => true;
+    btn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(toastItems().length, 0, 'existing file reveal should not emit warn toast');
+
+    clearToasts();
+    mockApi.reveal_file = async () => ({ ok: false, opened_dir: true, message: '原文件已不存在或已被移动，已为你打开下载目录' });
+    btn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(toastItems().some((t) => t.cls.includes('warn') && t.text.includes('原文件已不存在或已被移动')));
+
+    clearToasts();
+    mockApi.reveal_file = async () => false;
+    btn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(toastItems().some((t) => t.cls.includes('warn') && t.text.includes('已为你打开下载目录')));
+  } finally {
+    mockApi.reveal_file = oldReveal;
+  }
+});
+
+await test('CSP removes unsafe-inline from script-src, toast caps at 3, and CSS guards SVG/contrast/wizardFoot', () => {
+  const cspMeta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+  assert.ok(cspMeta);
+  const content = cspMeta.getAttribute('content') || '';
+  const scriptMatch = content.match(/script-src\s+([^;]+)/i);
+  const styleMatch = content.match(/style-src\s+([^;]+)/i);
+  assert.ok(scriptMatch, 'CSP must define script-src');
+  assert.ok(!scriptMatch[1].includes("'unsafe-inline'"), 'script-src must NOT allow unsafe-inline');
+  assert.ok(scriptMatch[1].includes("'self'") && scriptMatch[1].includes('file:'));
+  assert.ok(styleMatch && styleMatch[1].includes("'unsafe-inline'"), 'style-src keeps unsafe-inline for dynamic bars/dots');
+
+  // Toast concurrency cap: max 3 on screen, oldest removed
+  clearToasts();
+  for (let i = 1; i <= 10; i++) T.toast(`msg-${i}`, 'info');
+  const shown = toastItems();
+  assert.equal(shown.length, 3, 'toasts must be capped at 3 simultaneous items');
+  assert.deepEqual(shown.map((x) => x.text), ['msg-8', 'msg-9', 'msg-10']);
+
+  // CSS guards: SVG placeholder size, wizardFoot wrap + nowrap link, light text contrast >= 4.5:1
+  assert.match(css, /\.job-thumb\s*>\s*svg,\s*\.pl-thumb\s*>\s*svg\s*\{[^}]*width:\s*26px;\s*height:\s*26px;/);
+  assert.match(css, /#wizardFoot\s*\{[^}]*flex-wrap:\s*wrap;/);
+  assert.match(css, /#wizardFoot\s+\.link-btn\s*\{[^}]*white-space:\s*nowrap;/);
+
+  const lightBlock = css.match(/body\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/);
+  assert.ok(lightBlock);
+  const readVar = (name) => {
+    const m = lightBlock[1].match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`));
+    assert.ok(m, `light theme must define --${name}`);
+    return m[1];
+  };
+  const hex2rgb = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  const srgb = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+  const lum = ([r, g, b]) => 0.2126 * srgb(r) + 0.7152 * srgb(g) + 0.0722 * srgb(b);
+  const cr = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+  const mix = (fg, bg, a) => fg.map((v, i) => v * a + bg[i] * (1 - a));
+  const W = [255, 255, 255];
+  assert.ok(cr(hex2rgb(readVar('ok-text')), mix(hex2rgb(readVar('ok')), W, 0.10)) >= 4.5);
+  assert.ok(cr(hex2rgb(readVar('warn-text')), mix(hex2rgb(readVar('warn')), W, 0.12)) >= 4.5);
+  assert.ok(cr(hex2rgb(readVar('err-text')), mix(hex2rgb('#e8392b'), W, 0.08)) >= 4.5);
+  assert.ok(cr(hex2rgb(readVar('accent-text')), mix(hex2rgb(readVar('accent')), W, 0.09)) >= 4.5);
 });
 
 for (const [status, name, extra] of results) {
