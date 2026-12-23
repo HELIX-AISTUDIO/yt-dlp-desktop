@@ -1412,6 +1412,7 @@ function bindKeys() {
       return;
     }
     if (e.key === 'Escape') {
+      if (welcomeOpen) return; // onboarding guide requires X or finishing steps
       const cm = $('#closeModal');
       if (cm && !cm.classList.contains('hidden')) { cm.classList.add('hidden'); cm.setAttribute('aria-hidden', 'true'); return; }
       if (welcomeOpen) { closeWelcome(true); return; }
@@ -2333,8 +2334,20 @@ function sparkHtml(arr) {
 }
 
 let welcomeOpen = false;
+let welcomeStep = 0;
+const WELCOME_TOTAL = 4;
+function renderWelcomeStep() {
+  const steps = $$('#welcomeSteps .guide-step');
+  steps.forEach((el, i) => el.classList.toggle('current', i === welcomeStep));
+  $$('#welcomeDots i').forEach((el, i) => el.classList.toggle('on', i === welcomeStep));
+  const prev = $('#btnWelcomePrev'); if (prev) prev.classList.toggle('hidden', welcomeStep === 0);
+  const next = $('#btnWelcomeNext'); if (next) next.classList.toggle('hidden', welcomeStep >= WELCOME_TOTAL - 1);
+  const done = $('#btnWelcomeDone'); if (done) done.classList.toggle('hidden', welcomeStep < WELCOME_TOTAL - 1);
+}
 function openWelcome() {
   welcomeOpen = true;
+  welcomeStep = 0;
+  renderWelcomeStep();
   const m = $('#welcomeModal');
   if (!m) return;
   m.classList.remove('hidden');
@@ -2349,12 +2362,18 @@ function closeWelcome(done) {
     setSetting('onboarded', true, { silent: true });
   }
 }
+function welcomeNext() {
+  if (welcomeStep < WELCOME_TOTAL - 1) { welcomeStep += 1; renderWelcomeStep(); }
+  else closeWelcome(true);
+}
+function welcomePrev() {
+  if (welcomeStep > 0) { welcomeStep -= 1; renderWelcomeStep(); }
+}
 function bindWelcome() {
   const done = $('#btnWelcomeDone'); if (done) done.onclick = () => closeWelcome(true);
   const cl = $('#btnWelcomeClose'); if (cl) cl.onclick = () => closeWelcome(true);
-  const pl = $('#btnWelcomePlatforms');
-  if (pl) pl.onclick = () => { closeWelcome(true); switchPage('platforms'); };
-  const m = $('#welcomeModal');
-  if (m) m.addEventListener('click', (e) => { if (e.target.id === 'welcomeModal') closeWelcome(true); });
+  const next = $('#btnWelcomeNext'); if (next) next.onclick = () => welcomeNext();
+  const prev = $('#btnWelcomePrev'); if (prev) prev.onclick = () => welcomePrev();
+  // overlay click intentionally does nothing: the guide can only be closed via X / finishing the steps
   const help = $('#btnHelp'); if (help) help.onclick = () => openWelcome();
 }
