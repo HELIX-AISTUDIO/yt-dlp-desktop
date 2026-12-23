@@ -2888,13 +2888,22 @@ function renderWelcomeEnv() {
   if (wvVer && wvVer !== '0.0.0.0') rows.push(row('WebView2 运行时', '<span class="mini-tag ok">系统已安装</span>', wvVer, ''));
   else rows.push(row('WebView2 运行时', '<span class="mini-tag warn">未检测到</span>', '精简版 Win10 可能需安装', actBtn('webview2-dl', '微软官方下载')));
 
-  const summary = (b.frozen || b.portable)
-    ? '便携版已随包附带 yt-dlp、FFmpeg 与 Deno，无需安装 Python、FFmpeg 或 Node.js。'
-    : '当前为源码运行：需 Python 3.12 及哈希锁定依赖（pip install --require-hashes -r tools/requirements-build.txt）；跑前端测试另需 Node.js（npm ci）。';
-  const missingTip = !b.ytdlp_ok ? `<div class="env-note">核心缺失恢复：下载官方 yt-dlp.exe 放入 cli\\ 目录，或用全量包 yt-dlp-desktop-win64.zip 覆盖原文件夹。</div>` : '';
-  box.innerHTML = `<div class="env-summary">${esc(summary)}</div><div class="env-rows">${rows.join('')}</div>${missingTip}` +
+  const allReady = !!(b.ytdlp_ok && b.ffmpeg_ok && jsLabel && wvVer && wvVer !== '0.0.0.0');
+  const summary = allReady
+    ? '便携运行环境已全部就绪，无需安装 Python、FFmpeg 或 Node.js；按 ? 可随时回来查看本页。'
+    : (b.frozen || b.portable)
+      ? '下面是检测到的运行组件状态，通常只需处理标为「未检测到」的项目。'
+      : '当前为源码运行：需 Python 3.12 及哈希锁定依赖（pip install --require-hashes -r tools/requirements-build.txt）；跑前端测试另需 Node.js（npm ci）。';
+  const missingTip = !b.ytdlp_ok ? `<div class="env-note">核心缺失恢复：下载官方 yt-dlp.exe 放入 cli\\ 目录，或用安装包/全量包重新安装覆盖。</div>` : '';
+  const detailInner = `<div class="env-summary">${esc(summary)}</div><div class="env-rows">${rows.join('')}</div>${missingTip}` +
     `<div class="env-note">· 浏览器按需即可：只有「从本机浏览器导入 Cookie」才用得到（Edge / Chrome / Firefox 等）；应用内登录窗口不依赖外部浏览器，不必另装。</div>` +
     `<div class="env-note">· 海外平台网络（非安装项）：YouTube / X / TikTok 等需本机网络可访问对应站点，如有代理可在设置中填写。 ${actBtn('proxy', '去设置代理')}</div>`;
+  if (allReady) {
+    box.innerHTML = `<div class="env-ready"><div class="env-ready-t">✓ 环境已就绪，直接粘贴视频链接就能用</div><div class="env-ready-d">运行所需的 yt-dlp、FFmpeg、Deno 与系统组件全部就绪，不需要安装任何其他软件。</div></div>` +
+      `<details class="env-details"><summary>查看组件详情与工具设置（一般不用打开）</summary>${detailInner}</details>`;
+  } else {
+    box.innerHTML = detailInner;
+  }
 
   $$('#welcomeEnv [data-env-act]').forEach((btn) => {
     btn.onclick = async () => {

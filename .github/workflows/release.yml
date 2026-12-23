@@ -74,6 +74,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          $args = @("--app-dir", "pack/yt-dlp-desktop", "--version", $env:RELEASE_VERSION, "--publish")
+          $args = @("--app-dir", "pack/yt-dlp-desktop", "--version", $env:RELEASE_VERSION, "--publish", "--build-installer")
           if ($env:RELEASE_REF_TYPE -eq "tag") { $args += "--push-manifest" }
           python tools/release.py @args

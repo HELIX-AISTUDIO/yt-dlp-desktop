@@ -14,7 +14,7 @@ const { document } = window;
 
 const calls = [];
 const mockApi = {
-  bootstrap: async () => ({ app: { name: 'yt-dlp', version: '1.3.7' }, settings: {}, platforms: { groups: [] }, extractors: { total: 0, broken: 0, working: 0, items: [] }, login: { active: false, platforms: {} }, browser_labels: {}, ui: {}, ytdlp_ok: true, autostart_enabled: false, taskbar_pinned: false, interrupted_jobs: 0 }),
+  bootstrap: async () => ({ app: { name: 'yt-dlp', version: '1.3.8' }, settings: {}, platforms: { groups: [] }, extractors: { total: 0, broken: 0, working: 0, items: [] }, login: { active: false, platforms: {} }, browser_labels: {}, ui: {}, ytdlp_ok: true, autostart_enabled: false, taskbar_pinned: false, interrupted_jobs: 0 }),
   save_settings: async (patch) => ({ ok: true, settings: { ...window.__test.state.settings, ...patch } }),
   save_last_page: async () => ({ ok: true }),
   poll: async () => ({ jobs: [] }),
@@ -29,7 +29,7 @@ window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : a
 window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, renderUpdateSection };');
 const T = window.__test;
 T.state.boot = {
-  app: { version: '1.3.7' },
+  app: { version: '1.3.8' },
   settings: { ...T.state.settings },
   platforms: { groups: [] },
   extractors: { total: 0, working: 0, broken: 0, items: [] },
@@ -308,6 +308,9 @@ await test('welcome guide has dependency/tools step with bundled vs missing stat
     assert.equal(el('#welcomeDots').querySelectorAll('i').length, 4);
     assert.equal(el('#welcomeSteps').querySelectorAll('.guide-step')[0].classList.contains('current'), true);
     const envText = text(el('#welcomeEnv'));
+    assert.ok(el('#welcomeEnv .env-ready') && envText.includes('环境已就绪，直接粘贴视频链接就能用'), 'all-ready state shows calm ready banner');
+    const det = el('#welcomeEnv .env-details');
+    assert.ok(det && !det.hasAttribute('open'), 'technical component details collapsed by default when all ready');
     assert.ok(envText.includes('已内置'), 'should show bundled tag for built-in tools');
     assert.ok(envText.includes('无需安装 Python'), 'should explain portable needs no Python install');
     assert.ok(envText.includes('系统已安装'), 'should show installed WebView2 version');
@@ -324,6 +327,8 @@ await test('welcome guide has dependency/tools step with bundled vs missing stat
 
     T.state.boot = { ...oldBoot, ytdlp_ok: false, ffmpeg_ok: false, runtimes: [], webview2_version: '', portable: false, frozen: false };
     T.openWelcome();
+    assert.equal(el('#welcomeEnv .env-ready'), null, 'missing components must NOT show ready banner');
+    assert.equal(el('#welcomeEnv .env-details'), null, 'missing components shown directly without collapsing');
     const env2 = text(el('#welcomeEnv'));
     assert.ok(env2.includes('未检测到') && env2.includes('Python 3.12'), 'source/missing mode shows actionable install info');
     assert.ok(el('#welcomeEnv [data-env-act="webview2-dl"]') && el('#welcomeEnv [data-env-act="deno-dl"]'));

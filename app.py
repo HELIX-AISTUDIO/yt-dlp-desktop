@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.3.7"
+APP_VERSION = "1.3.8"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -134,20 +134,21 @@ YTDLP = _resolve_bin("yt-dlp.exe")
 FFMPEG = _resolve_bin("ffmpeg.exe")
 FFMPEG_DIR = (FFMPEG.parent if FFMPEG else (YTDLP.parent if YTDLP else ROOT))
 def _default_output_dir():
-    base = (_app_dir() / "downloads") if _BUNDLED else ((_find_root() or _app_dir()) / "downloads")
-    try:
-        base.mkdir(parents=True, exist_ok=True)
-        probe = base / ".write_test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-        return base
-    except Exception:  # noqa: BLE001
-        fb = Path.home() / "Downloads" / "yt-dlp"
+    """Default download folder for new users: system Downloads\\yt-dlp (fallback to app-local downloads)."""
+    candidates = [
+        Path.home() / "Downloads" / "yt-dlp",
+        (_app_dir() / "downloads") if _BUNDLED else ((_find_root() or _app_dir()) / "downloads"),
+    ]
+    for base in candidates:
         try:
-            fb.mkdir(parents=True, exist_ok=True)
+            base.mkdir(parents=True, exist_ok=True)
+            probe = base / ".write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return base
         except Exception:  # noqa: BLE001
-            pass
-        return fb
+            continue
+    return Path.home() / "Downloads" / "yt-dlp"
 
 
 DEFAULT_OUTPUT_DIR = _default_output_dir()

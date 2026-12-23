@@ -458,3 +458,135 @@ def test_update_ytdlp_verifies_hash_and_never_runs_unverified(dummy_api, api_env
     assert res["ok"] is True and res["updated"] is True
     assert target.read_bytes() == b"new-binary"
     assert target.with_name(target.name + ".backup").read_bytes() == b"old"
+
+
+def _import_tool(name):
+    import importlib.util
+    root = Path(__file__).resolve().parent.parent
+    path = root / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_find_makensis_prefers_root_with_stubs(tmp_path):
+    pba = _import_tool("prepare_build_assets")
+    rel = _import_tool("release")
+    nsis_root = tmp_path / "nsis-3.13"
+    (nsis_root / "Bin").mkdir(parents=True)
+    (nsis_root / "Stubs").mkdir()
+    (nsis_root / "Contrib" / "Language files").mkdir(parents=True)
+    root_exe = nsis_root / "makensis.exe"
+    bin_exe = nsis_root / "Bin" / "makensis.exe"
+    root_exe.write_bytes(b"MZ")
+    bin_exe.write_bytes(b"MZ")
+
+    assert pba.find_makensis(tmp_path) == root_exe
+    assert rel.find_nsis_makensis(tmp_path) == root_exe
+    assert rel._nsis_dir_for(bin_exe) == nsis_root.resolve()
+
+
+def test_release_build_installer_and_publish_payload_isolated(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import zipfile
+
+    rel = _import_tool("release")
+    nsis_root = tmp_path / "build_assets" / "nsis" / "nsis-3.13"
+    (nsis_root / "Stubs").mkdir(parents=True)
+    makensis = nsis_root / "makensis.exe"
+    makensis.write_bytes(b"MZ")
+
+    app_dir = tmp_path / "pack" / "yt-dlp-desktop"
+    (app_dir / "_internal" / "bin").mkdir(parents=True)
+    (app_dir / "_internal" / "web").mkdir(parents=True)
+    (app_dir / "yt-dlp.exe").write_bytes(b"launcher-exe")
+    (app_dir / "_internal" / "bin" / "yt-dlp.exe").write_bytes(b"core-binary")
+    (app_dir / "_internal" / "web" / "index.html").write_bytes(b"<html></html>")
+    (app_dir / "使用说明.txt").write_text("manual", encoding="utf-8")
+
+    (tmp_root := tmp_path / "src").mkdir()
+    (tmp_root / "installer").mkdir()
+    (tmp_root / "installer" / "yt-dlp-desktop.nsi").write_text("; test", encoding="utf-8")
+    (tmp_root / "app.py").write_text('APP_VERSION = "9.8.7"\n', encoding="utf-8")
+    (tmp_root / "version.json").write_text(json.dumps({"version": "9.8.7", "notes": ["测试更新点"]}), encoding="utf-8")
+    monkeypatch.setattr(rel, "ROOT", tmp_root)
+    monkeypatch.setattr(rel, "find_nsis_makensis", lambda: makensis)
+
+    calls = []
+    notes_seen = []
+    env_seen = []
+
+    def fake_run(cmd, **kw):
+        cmd = [str(x) for x in cmd]
+        calls.append(cmd)
+        if Path(cmd[0]).name.lower() == "makensis.exe":
+            if "env" in kw:
+                env_seen.append(kw["env"].get("NSISDIR"))
+            out_arg = next(a for a in cmd if a.startswith("/DOUTFILE="))
+            out_path = Path(out_arg.split("=", 1)[1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"S" * (11 * 1024 * 1024))
+            return SimpleNamespace(returncode=0, stdout="Compiled", stderr="")
+        if cmd[:3] == ["gh", "release", "create"]:
+            nf = cmd[cmd.index("--notes-file") + 1]
+            notes_seen.append(Path(nf).read_text(encoding="utf-8"))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(rel.subprocess, "run", fake_run)
+    out_dir = tmp_path / "dist_out"
+    monkeypatch.setattr(sys, "argv", [
+        "release.py", "--app-dir", str(app_dir), "--version", "9.8.7",
+        "--out-dir", str(out_dir), "--build-installer", "--publish", "--push-manifest",
+    ])
+    rc = rel.main()
+    assert rc == 0
+
+    upd = out_dir / "yt-dlp-desktop-update.zip"
+    full = out_dir / "yt-dlp-desktop-win64.zip"
+    setup = out_dir / "yt-dlp-desktop-setup-win64.exe"
+    for p in (upd, full, setup, out_dir / "version.json", out_dir / "SHA256SUMS.txt"):
+        assert p.is_file(), f"missing release output {p}"
+
+    man = json.loads((tmp_root / "version.json").read_text(encoding="utf-8"))
+    assert app._validate_manifest_fields(man) == "", "updater validation must stay valid with installer fields"
+    assert man["sha256"] == rel.sha256_of(upd) and man["update_size"] == upd.stat().st_size
+    assert man["installer_sha256"] == rel.sha256_of(setup) and man["installer_size"] == setup.stat().st_size
+    assert man["installer_sha256"] != man["sha256"], "installer sha must not overwrite update zip sha"
+    assert man["installer_url"].endswith("/v9.8.7/yt-dlp-desktop-setup-win64.exe")
+
+    with zipfile.ZipFile(upd) as z:
+        assert z.read("version.txt").decode().strip() == "9.8.7"
+        assert not any(n.startswith("_internal/bin/") for n in z.namelist()), "update zip still excludes bin"
+
+    sums = (out_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").strip().splitlines()
+    assert sums == [
+        f"{rel.sha256_of(setup)}  yt-dlp-desktop-setup-win64.exe",
+        f"{rel.sha256_of(upd)}  yt-dlp-desktop-update.zip",
+        f"{rel.sha256_of(full)}  yt-dlp-desktop-win64.zip",
+    ]
+    gh_cmd = next(c for c in calls if c[:3] == ["gh", "release", "create"])
+    for p in (upd, full, setup, out_dir / "version.json", out_dir / "SHA256SUMS.txt"):
+        assert str(p) in gh_cmd
+    assert len(notes_seen) == 1
+    assert "yt-dlp-desktop-setup-win64.exe" in notes_seen[0] and "无需管理员权限" in notes_seen[0]
+    assert "更多信息" in notes_seen[0] and "SHA256SUMS.txt" in notes_seen[0]
+    assert env_seen and env_seen[0] == str(nsis_root.resolve())
+    assert any(c[:2] == ["git", "push"] for c in calls), "push-manifest still runs after publish"
+
+
+def test_default_output_dir_prefers_user_downloads_with_fallback(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(app.Path, "home", classmethod(lambda cls: fake_home))
+    d1 = app._default_output_dir()
+    assert d1 == fake_home / "Downloads" / "yt-dlp" and d1.is_dir()
+
+    # If Downloads path cannot be created (a regular file blocks it), falls back cleanly.
+    bad_home = tmp_path / "blocked_home"
+    bad_home.mkdir()
+    (bad_home / "Downloads").write_text("file blocks directory", encoding="utf-8")
+    monkeypatch.setattr(app.Path, "home", classmethod(lambda cls: bad_home))
+    d2 = app._default_output_dir()
+    assert d2.is_dir() and d2 != bad_home / "Downloads" / "yt-dlp"

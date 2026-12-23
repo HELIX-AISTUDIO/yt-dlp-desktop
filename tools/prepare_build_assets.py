@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LOCK_PATH = ROOT / "tools" / "build_assets.lock.json"
 OUT_DIR = ROOT / "build_assets"
-REQUIRED = ("yt-dlp.exe", "deno.zip", "ffmpeg.zip")
+REQUIRED = ("yt-dlp.exe", "deno.zip", "ffmpeg.zip", "nsis.zip")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -134,6 +134,23 @@ def _safe_extract(zip_path: Path, dest: Path):
                 shutil.copyfileobj(src, out, length=1024 * 1024)
 
 
+def find_makensis(search_root: Path):
+    """Locate makensis.exe whose NSISDIR (with Stubs/Contrib) sits beside it, not inside Bin/."""
+    root = Path(search_root)
+    if not root.is_dir():
+        return None
+    candidates = sorted(root.rglob("makensis.exe"))
+    for p in candidates:
+        d = p.parent
+        if (d / "Stubs").is_dir() and (d / "Contrib" / "Language files").is_dir():
+            return p
+    for p in candidates:
+        d = p.parent.parent if p.parent.name.lower() == "bin" else p.parent
+        if (d / "Stubs").is_dir():
+            return p
+    return candidates[0] if candidates else None
+
+
 def prepare(out_dir: Path = OUT_DIR, lock_path: Path = LOCK_PATH):
     lock = load_lock(lock_path)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -143,11 +160,15 @@ def prepare(out_dir: Path = OUT_DIR, lock_path: Path = LOCK_PATH):
         download_verified(item["url"], dest, item["sha256"])
     _safe_extract(out_dir / "deno.zip", out_dir / "deno")
     _safe_extract(out_dir / "ffmpeg.zip", out_dir / "ffmpeg")
+    _safe_extract(out_dir / "nsis.zip", out_dir / "nsis")
     deno_exe = next((out_dir / "deno").rglob("deno.exe"), None)
     ff = next((out_dir / "ffmpeg").rglob("ffmpeg.exe"), None)
     fp = next((out_dir / "ffmpeg").rglob("ffprobe.exe"), None)
     if not deno_exe or not ff or not fp:
         raise RuntimeError("archive contents incomplete (need deno.exe / ffmpeg.exe / ffprobe.exe)")
+    makensis = find_makensis(out_dir / "nsis")
+    if not makensis or not (makensis.parent / "Contrib" / "Language files" / "SimpChinese.nlf").is_file():
+        raise RuntimeError("NSIS archive incomplete (need makensis.exe and SimpChinese.nlf)")
     shutil.copy2(deno_exe, out_dir / "deno.exe")
     shutil.copy2(ff, out_dir / "ffmpeg.exe")
     shutil.copy2(fp, out_dir / "ffprobe.exe")

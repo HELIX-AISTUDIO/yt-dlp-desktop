@@ -1,23 +1,26 @@
-yt-dlp 桌面版（Windows x64 便携版） v1.3.7
+yt-dlp 桌面版（Windows x64） v1.3.8
 =====================================
 
-【重要：先认准真正的桌面版】
-  · 根目录只保留明确的入口：
+【给第一次用的人：怎么装、怎么开始（推荐看这里）】
+  · 方式一：一键安装包（推荐，最省事）
+      1. 下载 yt-dlp-desktop-setup-win64.exe，双击运行。
+      2. 如果弹出蓝色「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」（个人开源软件没买代码签名证书，不捆绑任何插件）。
+      3. 安装界面一路点「下一步」即可：不需要管理员权限，默认装到当前用户目录 %LOCALAPPDATA%\Programs\yt-dlp-desktop，自动在桌面和开始菜单建好图标，最后点「完成」自动打开软件。
+      4. 卸载：在 Windows「设置 → 应用」里找到「yt-dlp 桌面版」点卸载（或用开始菜单里的「卸载 yt-dlp 桌面版」）。卸载只删除程序文件，不会删除你已下载的视频，也不会清空你的登录与设置。
+  · 方式二：绿色免安装包（yt-dlp-desktop-win64.zip）
+      1. 完整解压 zip，把整个 yt-dlp-desktop 文件夹放在任意位置（yt-dlp.exe 必须与 _internal 在一起，不要单独拖出 exe）。
+      2. 双击文件夹里的 yt-dlp.exe 启动。想放桌面可双击「创建桌面快捷方式.vbs」。
+  · 两种版本打开后的第一次引导：只要看到「✓ 环境已就绪，直接粘贴视频链接就能用」就说明不用安装任何其他东西（yt-dlp、FFmpeg、Deno 都已内置，不需要装 Python），点「下一步」到底即可粘贴链接下载。新用户下载的视频默认保存在系统「下载」文件夹下的 yt-dlp 子目录（例如 C:\Users\你的用户名\Downloads\yt-dlp），可在设置里随时更改。
+
+【重要：先认准真正的桌面版（根目录仓库布局）】
+  · 如果你拿到的是整个项目根目录而不是安装包/单独发布包，里面各目录含义：
       yt-dlp-desktop\    桌面版（启动器 yt-dlp-desktop\yt-dlp.exe，双击出现图形窗口）
       cli\               命令行版（cli\download.bat、cli\yt-dlp.exe、cli\ffmpeg.exe 等）
       VideoGrab\         项目源码（普通用户无需打开）
       使用说明.txt       本说明
   · 桌面版启动器是 yt-dlp-desktop\yt-dlp.exe（约 5.9MB）。cli\yt-dlp.exe 是 yt-dlp 命令行核心（约 23MB），没有图形界面，仅供 cli\download.bat 使用。
-  · 请保持 yt-dlp-desktop\ 与 _internal\、_internal\bin\ 同目录完整，不要单独移动 yt-dlp.exe。
-  · 旧的根目录快捷方式、重复 ffmpeg/ffprobe 与旧压缩包已移出根目录，不再散落。
-
-一、怎么用
-  1. 将整个 yt-dlp-desktop 文件夹放到任意位置（yt-dlp.exe 与 _internal 必须一起保留）。
-  2. 双击 yt-dlp-desktop\yt-dlp.exe 启动。
-  3. 粘贴视频链接 → 解析（可随时点「取消解析」中断）→ 选清晰度 → 下载。
-  想放到桌面：双击 yt-dlp-desktop\ 下的「创建桌面快捷方式.vbs」。
-  想固定任务栏：在 设置 → 系统集成 中点击「固定到任务栏」（软件不再自动修改任务栏或开始菜单，除非你主动点击）。
-  命令行用法：打开 cmd 进入 cli\ 后运行 download.bat --help（例如 cli\download.bat -c "https://..."）。
+  · 想固定任务栏：在 设置 → 系统集成 中点击「固定到任务栏」（软件不主动修改任务栏或开始菜单）。
+  · 命令行用法：打开 cmd 进入 cli\ 后运行 download.bat --help（例如 cli\download.bat -c "https://..."）。
 
 二、快捷操作与下载方式
   · 复制视频链接后切回本窗口，会在窗口可见且拥有焦点时提示「立即解析」（可在 设置 中关闭「前台自动识别剪贴板视频链接」）。
@@ -61,7 +64,7 @@ yt-dlp 桌面版（Windows x64 便携版） v1.3.7
 六、文件说明
   yt-dlp-desktop\       桌面版目录（yt-dlp.exe 启动器 + _internal\ + _internal\bin\ 核心 + 本说明 + 快捷方式脚本）
   cli\                  命令行版（yt-dlp.exe、download.bat、yt-dlp.conf、ffmpeg.exe、ffprobe.exe）
-  yt-dlp-desktop\downloads\  桌面版默认下载目录（启动时自动创建）
+  默认下载目录       新用户为系统「下载\yt-dlp」（如 %USERPROFILE%\Downloads\yt-dlp，自动创建；老用户沿用已保存目录）
   VideoGrab\            项目源码与测试（普通用户无需打开）
   yt-dlp-desktop-win64.zip   当前版本的完整发布压缩包
 

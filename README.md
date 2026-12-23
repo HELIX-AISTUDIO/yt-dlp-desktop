@@ -5,7 +5,7 @@
 > 仓库：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop
 > 最新版本下载（Releases）：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/latest
 
-当前源码版本：**v1.3.7**
+当前源码版本：**v1.3.8**
 
 ## 功能特性
 
@@ -43,7 +43,7 @@ tools/prepare_build_assets.py  按资产锁下载并校验 yt-dlp / ffmpeg / den
 tools/build_assets.lock.json   固定版本 + SHA-256 的构建资产锁
 tools/requirements-build.txt   带哈希锁定的构建/测试依赖
 tools/check_release.py     版本一致性检查（tag == APP_VERSION == version.json）
-tests/                     pytest 后端/安全/更新/任务测试（79 项）
+tests/                     pytest 后端/安全/更新/任务测试（82 项）
 tests/frontend.test.mjs    jsdom 前端 DOM/交互测试（17 项）
 package.json / package-lock.json  前端测试依赖（jsdom）
 .github/workflows/         GitHub Actions：推送 v* 标签自动构建并发布
@@ -68,7 +68,7 @@ npm run test:frontend
 ## 本地打包
 
 ```powershell
-# 下载并校验锁定版本的 yt-dlp / ffmpeg / deno
+# 下载并校验锁定版本的 yt-dlp / ffmpeg / deno / NSIS 安装器构建工具
 python tools/prepare_build_assets.py
 
 python -m PyInstaller --noconfirm --clean --onedir --windowed --name "yt-dlp" `
@@ -85,9 +85,11 @@ Copy-Item "dist/yt-dlp/*" $appDir -Recurse -Force
 Copy-Item "build_assets/yt-dlp.exe","build_assets/ffmpeg.exe","build_assets/ffprobe.exe","build_assets/deno.exe" "$appDir/_internal/bin/" -Force
 Copy-Item "使用说明.txt","创建桌面快捷方式.vbs" "$appDir/" -Force
 
-# 生成更新包 / 完整包与 version.json（不发布）
-python tools/release.py --app-dir pack/yt-dlp-desktop --version 1.3.7
+# 生成一键安装包 + 更新包 + 全量 zip + SHA256SUMS.txt 与 version.json（不发布）
+python tools/release.py --app-dir pack/yt-dlp-desktop --version 1.3.8 --build-installer
 ```
+
+安装包脚本位于 `installer/yt-dlp-desktop.nsi`（NSIS 3 MUI2，`RequestExecutionLevel user` 当前用户安装、免 UAC，默认装到 `%LOCALAPPDATA%\Programs\yt-dlp-desktop`；支持 `/S` 静默安装和 `/D=<路径>` 自定义目录；卸载不删除用户下载文件与 `%LOCALAPPDATA%\yt-dlp-desktop` 配置）。
 
 独立分发目录结构：
 
@@ -109,13 +111,13 @@ yt-dlp-desktop/
 
 ```json
 {
-  "version": "1.3.7",
+  "version": "1.3.8",
   "published_at": "2026-12-23",
   "notes": ["本次更新内容 1"],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.7/yt-dlp-desktop-update.zip",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-update.zip",
   "update_size": 20076902,
   "sha256": "<64 位十六进制 SHA-256>",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.7/yt-dlp-desktop-win64.zip",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.3.8/yt-dlp-desktop-win64.zip",
   "full_size": 164340745
 }
 ```
@@ -132,5 +134,5 @@ yt-dlp-desktop/
 ### 发布新版本
 
 1. 修改 `app.py` 的 `APP_VERSION` 与 `version.json` 的 `version` / `notes` / `published_at`。
-2. 提交并推送 `main`，然后打标签并推送（示例：`v1.3.7`）。
+2. 提交并推送 `main`，然后打标签并推送（示例：`v1.3.8`）。
 3. GitHub Actions 会安装 `tools/requirements-build.txt` 哈希锁定依赖，运行后端与前端测试，调用 `tools/prepare_build_assets.py` 校验下载资产，完成 PyInstaller 构建、复制说明与 vbs、检查包结构后调用 `tools/release.py --publish` 创建 Release（上传更新包、完整包、`version.json`）。源码树中的 `version.json` 使用未发布的占位校验字段（`sha256: ""`），避免与 CI 构建产物哈希不一致；tag 发布成功后工作流会自动把 **CI 实际产物计算出的** `version.json` 提交并推送回 `main`（本地 `--push-manifest` 手动发布同理，只在 Release 创建成功后 push）。
