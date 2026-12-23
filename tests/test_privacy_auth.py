@@ -162,6 +162,7 @@ def test_check_login_health_distinguishes_expired_and_network(dummy_api):
 
 
 def test_auto_login_filters_to_target_domain_and_cleans_probe(dummy_api, api_env, monkeypatch):
+    monkeypatch.setattr(app, "YTDLP", Path("yt-dlp.exe"))
     probe_file = api_env / "cookies.probe.tmp.txt"
     cookies = [
         _cookie("SESSDATA", "FAKE_BILI", domain=".bilibili.com"),
@@ -278,7 +279,7 @@ def test_reveal_file_uses_argv_list(dummy_api, tmp_path, monkeypatch):
     assert dummy_api.reveal_file(str(f)) is True
     assert seen and isinstance(seen[0], list)
     assert any(a.startswith("/select") for a in seen[0])
-    assert "\\r" not in " ".join(seen[0]) and "\\n" not in " ".join(seen[0])
+    assert all(chr(13) not in a and chr(10) not in a for a in seen[0])
 
 
 def test_clipboard_read_requires_user_initiated(dummy_api, monkeypatch):
