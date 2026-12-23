@@ -293,21 +293,11 @@ function logoImg(it, cls = '') {
   return `<img class="logo-img ${cls}" src="logos/${esc(src)}" alt="" draggable="false">`;
 }
 function renderSideStatus() {
-  const b = state.boot;
-  if (!b) return;
-  const rt = (b.runtimes || []).map((r) => r.name[0].toUpperCase() + r.name.slice(1)).join(' · ');
   const ls = loginState();
-  const rows = [
-    stRow(b.ytdlp_ok ? 'green' : 'red', 'yt-dlp', b.ytdlp_version || '缺失', b.ytdlp_ok ? '核心下载组件' : '未找到 yt-dlp 核心组件', 'settings'),
-    stRow(b.ffmpeg_ok ? 'green' : 'red', 'ffmpeg', b.ffmpeg_version || '缺失', '音视频合并与音频转换', 'settings'),
-    stRow(rt ? 'green' : 'amber', 'JS 运行时', rt || '未检测到', '用于求解 YouTube 签名挑战', 'settings'),
-    stRow(ls.active ? 'green' : 'gray', '登录态', ls.short, ls.detail, 'login'),
-  ];
-  $('#sideStatus').innerHTML = '<div class="group-label">状态</div>' + rows.join('');
-  $('#navSites').textContent = Number(b.extractors.working || 0).toLocaleString();
-  const fv = $('#footVer'); if (fv) fv.textContent = 'v' + (b.app.version || '');
-  renderAbout();
+  const el = $('#sideStatus');
+  if (el) el.innerHTML = '<div class="group-label">状态</div>' + stRow(ls.active ? 'green' : 'gray', '登录态', ls.short, ls.detail, 'login');
 }
+
 function renderAbout() { /* backend info hidden from UI */ }
 
 function renderLoginStatus() {
