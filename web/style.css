@@ -894,3 +894,12 @@ body[data-side="collapsed"] .side-foot { display: none; }
 .job-actions { flex-wrap: wrap; max-width: 178px; justify-content: flex-end; }
 .page-sub, .card-desc, .hero-note { display: none; }
 .job-card.paused { border-color: color-mix(in srgb, var(--warn) 26%, var(--line)); }
+
+/* v2.3.1: step-by-step onboarding */
+.welcome-progress { display: flex; gap: 6px; margin: 2px 0 12px; }
+.welcome-progress i { display: block; width: 18px; height: 4px; border-radius: 2px; background: var(--line-2); transition: width .22s var(--ease), background .2s; }
+.welcome-progress i.on { width: 30px; background: var(--btn-bg); }
+.welcome-steps { gap: 0; }
+.guide-step { display: none; }
+.guide-step.current { display: flex; animation: viewIn .24s var(--ease); }
+.welcome-actions .grow { flex: 1; }
