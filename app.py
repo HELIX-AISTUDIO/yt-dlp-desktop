@@ -418,6 +418,7 @@ DEFAULT_SETTINGS = {
     "embed_thumbnail": True,
     "auto_check_update": True,
     "update_skipped_version": "",
+    "onboarded": False,
 }
 
 
@@ -1811,6 +1812,7 @@ class Api:
         s["autostart"] = bool(s.get("autostart"))
         s["auto_check_update"] = bool(s.get("auto_check_update", True))
         s["update_skipped_version"] = str(s.get("update_skipped_version") or "")[:40]
+        s["onboarded"] = bool(s.get("onboarded"))
         s["proxy"] = (s.get("proxy") or "").strip()
         s["cookies_file"] = s.get("cookies_file") or ""
         s["cookie_snapshot"] = s.get("cookie_snapshot") or ""
