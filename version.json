@@ -7,12 +7,12 @@
     "测速更实用：未配置代理时也可直接检测直连 / TUN 模式下的国内与海外线路延迟，节点通不通一目了然"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.2/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 23587804,
+  "sha256": "f1cbc05c3f6571b949cabdf44a2d30d4b028acb6a0e260891b3d1f705dc1c7c5",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.2/yt-dlp-desktop-win64.zip",
-  "full_size": 0,
+  "full_size": 167867811,
   "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.2/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 0,
-  "installer_sha256": "",
+  "installer_size": 129261618,
+  "installer_sha256": "6c8b55e079ac7d4116303d8bde6af7992718dc5a465c5228526764afa7364169",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
