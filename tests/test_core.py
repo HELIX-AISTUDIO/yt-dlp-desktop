@@ -116,7 +116,7 @@ def test_expired_cookie_is_not_logged_in():
 
 
 def test_unchecked_platform_is_not_valid():
-    res = app.Api._platform_account(None, "抖音", [])
+    res = app.Api._platform_account(None, "Twitch", [])
     assert res["checked"] is False and res["valid"] is None
 
 

@@ -27,7 +27,7 @@ const mockApi = {
   start_downloads: async (items) => { calls.push(['start_downloads', items]); return { ok: true, ids: ['j1'] }; },
 };
 window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) }) };
-window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindCloseModal, bindConfirm, bindWelcome };');
+window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig };');
 const T = window.__test;
 T.state.boot = {
   app: { version: '1.3.9' },
@@ -832,7 +832,7 @@ await test('reveal_file returning {ok:false} or false shows warn toast', async (
   }
 });
 
-await test('CSP removes unsafe-inline from script-src, toast caps at 3, and CSS guards SVG/contrast/wizardFoot', () => {
+await test('CSP removes unsafe-inline from script-src AND style-src, zero inline style=, toast caps at 3, CSS guards', () => {
   const cspMeta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
   assert.ok(cspMeta);
   const content = cspMeta.getAttribute('content') || '';
@@ -841,7 +841,12 @@ await test('CSP removes unsafe-inline from script-src, toast caps at 3, and CSS 
   assert.ok(scriptMatch, 'CSP must define script-src');
   assert.ok(!scriptMatch[1].includes("'unsafe-inline'"), 'script-src must NOT allow unsafe-inline');
   assert.ok(scriptMatch[1].includes("'self'") && scriptMatch[1].includes('file:'));
-  assert.ok(styleMatch && styleMatch[1].includes("'unsafe-inline'"), 'style-src keeps unsafe-inline for dynamic bars/dots');
+  assert.ok(styleMatch, 'CSP must define style-src');
+  assert.ok(!styleMatch[1].includes("'unsafe-inline'"), 'style-src must NOT allow unsafe-inline');
+  assert.ok(styleMatch[1].includes("'self'") && styleMatch[1].includes('file:'));
+  assert.ok(!/\bstyle\s*=/i.test(html), 'web/index.html must contain zero inline style= attributes');
+  assert.ok(!/\bstyle\s*=/i.test(js), 'web/app.js must contain zero inline style= attributes');
+  assert.ok(!/setAttribute\(\s*['"]style['"]/i.test(js), 'web/app.js must not call setAttribute("style", ...)');
 
   // Toast concurrency cap: max 3 on screen, oldest removed
   clearToasts();
@@ -953,6 +958,200 @@ await test('R2 UX: danger confirm keeps primary+danger-solid, toasts above modal
     assert.ok(host.querySelector('.pl-thumb > svg'), 'fallback play svg must be injected after broken img removal');
   } finally {
     host.remove();
+  }
+});
+
+await test('v1.4.0: retrying job suppresses scary red fail toast until final failure', async () => {
+  const oldPoll = mockApi.poll;
+  try {
+    T.state.jobFilter = 'all';
+    T.state.jobQuery = '';
+    T.state.jobs = [];
+    T.state.jobsJson = '';
+    T.state.prevStatus = { rt1: 'running' };
+    clearToasts();
+
+    mockApi.poll = async () => ({
+      jobs: [{
+        id: 'rt1', status: 'error', retrying: true, percent: 0, title: 'retry-vid', uploader: 'up',
+        quality_label: '1080p', error: '网络超时', stage: '3 秒后自动重试（第 1 次）', detail: 'timeout',
+      }],
+    });
+    await T.pollOnce();
+    assert.equal(toastItems().filter((t) => t.cls.includes('err')).length, 0, 'retrying countdown must NOT pop red error toast');
+    const card = el('#jobList .job-card[data-id="rt1"]');
+    assert.ok(card && card.classList.contains('retrying'));
+    assert.equal(text(card.querySelector('.job-pct')), '重试中');
+
+    // Final failure (retrying: false) SHOULD pop red error toast
+    mockApi.poll = async () => ({
+      jobs: [{
+        id: 'rt1', status: 'error', retrying: false, percent: 0, title: 'retry-vid', uploader: 'up',
+        quality_label: '1080p', error: '网络超时', stage: '', detail: 'timeout',
+      }],
+    });
+    await T.pollOnce();
+    assert.ok(toastItems().some((t) => t.cls.includes('err') && t.text.includes('下载失败')), 'final error must show error toast');
+  } finally {
+    mockApi.poll = oldPoll;
+  }
+});
+
+await test('v1.4.0: incremental renderJobs reuses running card DOM node and #jobSearch filters live', () => {
+  T.bindJobTools();
+  T.state.jobFilter = 'all';
+  T.state.jobQuery = '';
+  el('#jobSearch').value = '';
+  T.state.jobs = [
+    { id: 'inc1', status: 'running', percent: 15, title: 'Alpha Video', uploader: 'Alice', quality_label: '1080p', speed: '2.0 MiB/s', eta: '00:20', downloaded: 1024, total: 10240, stage: '正在下载…', thumbnail: '' },
+    { id: 'inc2', status: 'done', percent: 100, title: 'Beta Song', uploader: 'Bob', quality_label: 'MP3', filepath: 'C:\\dl\\beta.mp3', thumbnail: '' },
+  ];
+  T.renderJobs();
+  const cardBefore = el('#jobList .job-card[data-id="inc1"]');
+  assert.ok(cardBefore);
+  assert.equal(cardBefore.querySelector('.bar-fill').style.width, '15%');
+
+  // High-frequency progress tick: DOM node MUST stay identical (no full innerHTML rebuild)
+  T.state.jobs[0] = { ...T.state.jobs[0], percent: 62, speed: '8.5 MiB/s', eta: '00:05', downloaded: 6200 };
+  T.renderJobs();
+  const cardAfter = el('#jobList .job-card[data-id="inc1"]');
+  assert.strictEqual(cardAfter, cardBefore, 'running card DOM node must be reused in-place on progress tick');
+  assert.equal(cardAfter.querySelector('.job-pct').textContent, '62%');
+  assert.equal(cardAfter.querySelector('.bar-fill').style.width, '62%');
+  assert.ok(cardAfter.querySelector('.job-meta').textContent.includes('8.5 MiB/s'));
+
+  // Search box filters jobs instantaneously
+  el('#jobSearch').value = 'beta';
+  el('#jobSearch').dispatchEvent(new window.Event('input'));
+  assert.equal(document.querySelectorAll('#jobList .job-card').length, 1);
+  assert.equal(el('#jobList .job-card').dataset.id, 'inc2');
+
+  el('#jobSearch').value = '';
+  el('#jobSearch').dispatchEvent(new window.Event('input'));
+  assert.equal(document.querySelectorAll('#jobList .job-card').length, 2);
+});
+
+await test('v1.4.0: play button calls open_file, copy detail copies text, live job shows stop_live', async () => {
+  const oldOpenFile = mockApi.open_file;
+  const oldStopLive = mockApi.stop_live_job;
+  const oldStartDl = mockApi.start_downloads;
+  const oldPoll = mockApi.poll;
+  const oldClip = window.navigator.clipboard;
+  const openedPaths = [];
+  const stoppedLive = [];
+  let copiedText = '';
+  mockApi.open_file = async (p) => { openedPaths.push(p); return { ok: true }; };
+  mockApi.stop_live_job = async (id) => { stoppedLive.push(id); return { ok: true }; };
+  mockApi.poll = async () => ({ jobs: T.state.jobs });
+  Object.defineProperty(window.navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: async (t) => { copiedText = t; } },
+  });
+  try {
+    T.bindDownload();
+    T.state.jobFilter = 'all';
+    T.state.jobQuery = '';
+    T.state.jobs = [
+      { id: 'live1', status: 'running', is_live: true, percent: 0, title: '直播间', uploader: '主播', quality_label: '1080p', speed: '1.5 MiB/s', thumbnail: '' },
+      { id: 'play1', status: 'done', percent: 100, title: '成片', uploader: 'UP', quality_label: '1080p', filepath: 'C:\\dl\\ok.mp4', thumbnail: '' },
+      { id: 'err1', status: 'error', retrying: false, percent: 0, title: '失败任务', uploader: 'UP', quality_label: '1080p', error: '失败', detail: 'ERROR: trace-xyz', thumbnail: '' },
+    ];
+    T.renderJobs();
+
+    // Live stop button
+    const stopBtn = el('#jobList [data-job-action="stop_live"]');
+    assert.ok(stopBtn && stopBtn.textContent.includes('停止并保存'));
+    stopBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(stoppedLive, ['live1']);
+
+    // Play button
+    const playBtn = el('#jobList [data-job-action="play"]');
+    assert.ok(playBtn && playBtn.textContent === '播放');
+    playBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(openedPaths, ['C:\\dl\\ok.mp4']);
+
+    // Copy detail button inside error job
+    const copyBtn = el('#jobList [data-copy-detail]');
+    assert.ok(copyBtn);
+    copyBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(copiedText, 'ERROR: trace-xyz');
+
+    // Queueing a live video forwards is_live: true
+    let queuedItems = null;
+    mockApi.start_downloads = async (items) => { queuedItems = items; return { ok: true, ids: ['lv9'] }; };
+    T.state.result = {
+      ok: true, kind: 'video', url: 'https://live.example/1', title: 'Live', uploader: 'H', thumbnail: '',
+      is_live: true, has_subtitles: false, extractor: 'BiliBili',
+      qualities: [{ label: '最佳画质', selector: 'bv*+ba/b', height: 1080 }],
+    };
+    T.state.parseOpts = { qualityIdx: 0, mode: 'video', subs: false, sections: '' };
+    await T.queueDownload();
+    assert.ok(queuedItems && queuedItems[0].is_live === true);
+  } finally {
+    mockApi.open_file = oldOpenFile;
+    mockApi.stop_live_job = oldStopLive;
+    mockApi.start_downloads = oldStartDl;
+    mockApi.poll = oldPoll;
+    Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: oldClip });
+  }
+});
+
+await test('v1.4.0: preferred mode & quality auto-select and detect_system_proxy UI', async () => {
+  const qs = [
+    { label: '4K', height: 2160, selector: 'q4k' },
+    { label: '1080p', height: 1080, selector: 'q1080' },
+    { label: '720p', height: 720, selector: 'q720' },
+  ];
+  assert.equal(T.pickPreferredQualityIdx(qs, 'best'), 0);
+  assert.equal(T.pickPreferredQualityIdx(qs, '1080'), 1);
+  assert.equal(T.pickPreferredQualityIdx(qs, '1440'), 1, '1440 prefers highest <= 1440 (1080p)');
+  assert.equal(T.pickPreferredQualityIdx(qs, '480'), 2, '480 falls back to nearest available (720p)');
+
+  const oldSettings = { ...T.state.settings };
+  const oldDetect = mockApi.detect_system_proxy;
+  const oldTestProxy = mockApi.test_proxy;
+  try {
+    T.state.settings = { ...oldSettings, preferred_mode: 'subs', preferred_quality: '720' };
+    assert.equal(T.resolvePreferredMode(true), 'subs');
+    assert.equal(T.resolvePreferredMode(false), 'video', 'preferred_mode=subs degrades safely to video when no subs');
+
+    mockApi.detect_system_proxy = async () => ({ ok: true, proxy: 'http://127.0.0.1:7897', message: '已检测到系统代理：http://127.0.0.1:7897' });
+    mockApi.test_proxy = async () => ({ ok: true, message: '国内可用 42 ms · 海外可用 180 ms' });
+    T.bindExtraSettings();
+    el('#btnDetectProxy').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(el('#setProxy').value, 'http://127.0.0.1:7897');
+
+    el('#btnTestProxy').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(text(el('#proxyResult')).includes('国内可用 42 ms') && text(el('#proxyResult')).includes('海外可用 180 ms'));
+  } finally {
+    T.state.settings = oldSettings;
+    mockApi.detect_system_proxy = oldDetect;
+    mockApi.test_proxy = oldTestProxy;
+  }
+});
+
+await test('v1.4.0: async env_status refreshes boot versions without blocking', async () => {
+  const oldEnvStatus = mockApi.env_status;
+  const oldBoot = { ...T.state.boot };
+  try {
+    T.state.boot.env_probing = true;
+    T.state.boot.ytdlp_version = '';
+    mockApi.env_status = async () => ({
+      ok: true, done: true, ytdlp_ok: true, ytdlp_version: '2026.12.24',
+      ffmpeg_ok: true, ffmpeg_version: '7.1', runtimes: [{ name: 'deno', path: 'C:\\deno.exe' }],
+    });
+    await T.pollEnvStatusAsync();
+    assert.equal(T.state.boot.env_probing, false);
+    assert.equal(T.state.boot.ytdlp_version, '2026.12.24');
+    assert.equal(T.state.boot.ffmpeg_version, '7.1');
+  } finally {
+    mockApi.env_status = oldEnvStatus;
+    T.state.boot = oldBoot;
   }
 });
 

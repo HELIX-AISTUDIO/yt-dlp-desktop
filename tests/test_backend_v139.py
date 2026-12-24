@@ -674,15 +674,15 @@ def test_b07_test_proxy_uses_stdin_config_no_secrets_in_argv(dummy_api, monkeypa
     secret_proxy = r'http://alice:P@ss"w\ord123@127.0.0.1:7890'
     res = dummy_api.test_proxy(secret_proxy)
     assert res["ok"] is True
-    assert len(seen) == 1
-    argv, kw = seen[0]
-    joined = " ".join(argv)
-    assert "--config" in argv and "-" in argv
-    assert "-x" not in argv
-    assert "alice" not in joined and "P@ss" not in joined and "127.0.0.1:7890" not in joined
-    assert isinstance(kw.get("input"), bytes)
-    cfg = kw["input"].decode("utf-8")
-    assert cfg == 'proxy = "http://alice:P@ss\\"w\\\\ord123@127.0.0.1:7890"\n'
+    assert len(seen) == 2
+    for argv, kw in seen:
+        joined = " ".join(argv)
+        assert "--config" in argv and "-" in argv
+        assert "-x" not in argv
+        assert "alice" not in joined and "P@ss" not in joined and "127.0.0.1:7890" not in joined
+        assert isinstance(kw.get("input"), bytes)
+        cfg = kw["input"].decode("utf-8")
+        assert cfg == 'proxy = "http://alice:P@ss\\"w\\\\ord123@127.0.0.1:7890"\n'
 
     # Rejects control chars / newlines / invalid schemes without spawning curl
     seen.clear()
