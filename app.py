@@ -33,6 +33,53 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
+from core.errors import (
+    ANSI_RE,
+    ERROR_HINTS,
+    LOGIN_ERROR_KEYS,
+    _HEADER_SECRET_RE,
+    _QUERY_SECRET_RE,
+    _RESERVED_WIN_RE,
+    _cleanup_partial_files,
+    _parse_sections_strict,
+    _redact_deep,
+    _redact_text,
+    _valid_proxy_url,
+    _validate_filename_template,
+    classify_error,
+    friendly_error,
+    is_login_error,
+    strip_ansi,
+    trim_detail,
+)
+from core.win32 import (
+    DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH,
+    MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH,
+    _GUID,
+    _MONITORINFO,
+    _RECT,
+    _clamp_window_geom,
+    _configure_user32_win64,
+    _get_monitor_work_areas as _win32_get_monitor_work_areas,
+    _get_system_proxy,
+    _normalize_system_proxy_entry,
+    _read_clipboard_text,
+    _set_download_sleep_guard,
+    _windows_downloads_dir,
+)
+from core.media import (
+    SAFE_MEDIA_OPEN_EXTS,
+    stop_live_process_gracefully,
+    validate_safe_media_path,
+)
+from core.auth import (
+    ONLINE_VERIFY_PLATFORMS,
+    check_platform_account,
+    http_get_probe,
+)
+
 APP_NAME = "yt-dlp"
 APP_VERSION = "1.3.9"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
@@ -47,7 +94,7 @@ MAX_WS_FRAME = 4 * 1024 * 1024
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+CREATE_NEW_PROCESS_GROUP = 0x00000200 if os.name == "nt" else 0
 
 BROWSERS = ["edge", "chrome", "firefox", "brave", "vivaldi", "opera"]
 BROWSER_LABELS = {
@@ -139,45 +186,6 @@ ROOT = _find_root() or _app_dir()
 YTDLP = _resolve_bin("yt-dlp.exe")
 FFMPEG = _resolve_bin("ffmpeg.exe")
 FFMPEG_DIR = (FFMPEG.parent if FFMPEG else (YTDLP.parent if YTDLP else ROOT))
-class _GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", ctypes.c_uint32),
-        ("Data2", ctypes.c_uint16),
-        ("Data3", ctypes.c_uint16),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-
-def _windows_downloads_dir() -> Path:
-    """Resolve the user's real Downloads folder via SHGetKnownFolderPath(FOLDERID_Downloads)."""
-    if os.name == "nt":
-        try:
-            shell32 = ctypes.windll.shell32
-            ole32 = ctypes.windll.ole32
-            # FOLDERID_Downloads = {374DE290-123F-4565-9164-39C4925E467B}
-            folder_id = _GUID(
-                0x374DE290, 0x123F, 0x4565,
-                (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B),
-            )
-            ptr = ctypes.c_void_p()
-            fn = shell32.SHGetKnownFolderPath
-            fn.argtypes = [ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-            fn.restype = ctypes.c_long
-            ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
-            ole32.CoTaskMemFree.restype = None
-            # KF_FLAG_DONT_VERIFY = 0x00004000 so redirected Downloads path still resolves before dir exists
-            hr = fn(ctypes.byref(folder_id), 0x00004000, None, ctypes.byref(ptr))
-            try:
-                if hr == 0 and ptr.value:
-                    val = ctypes.wstring_at(ptr.value).strip()
-                    if val:
-                        return Path(val)
-            finally:
-                if ptr.value:
-                    ole32.CoTaskMemFree(ptr)
-        except Exception:  # noqa: BLE001
-            pass
-    return Path.home() / "Downloads"
 
 
 def _default_output_dir() -> Path:
@@ -199,38 +207,6 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 SETTINGS_PATH = DATA_DIR / "settings.json"
 UI_STATE_PATH = DATA_DIR / "ui_state.json"
 LOG_PATH = DATA_DIR / "app.log"
-
-
-_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:[^=&\s\"']*?(?:token|sign|sig|key|auth|expire|credential|session|jwt|"
-    r"secret|password|passwd|pwd|vd_source|ssig|stoken|ticket|nonce|cookie)[^=&\s\"']*)=)[^&\s\"']+"
-)
-_HEADER_SECRET_RE = re.compile(
-    r"(?im)(\b(?:cookie|set-cookie|authorization|proxy-authorization|x-cookie|x-api-key)\s*[:=]\s*)[^\r\n]+"
-)
-_RESERVED_WIN_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.I)
-
-
-def _redact_text(text):
-    """Mask credentials, signed query parameters, auth headers and local usernames."""
-    t = str(text or "")
-    t = re.sub(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^:@/\s]+):([^@/\s]+)@", r"\1***:***@", t)
-    t = re.sub(r"(?<![A-Za-z0-9+.\-])([^\s:@/\"'<>]+):([^\s@/\"'<>]+)@(?=[A-Za-z0-9.\-]+(?::\d+)?(?=[/\s\"']|$))",
-               r"***:***@", t)
-    t = _QUERY_SECRET_RE.sub(r"\1***", t)
-    t = _HEADER_SECRET_RE.sub(r"\1***", t)
-    t = re.sub(r"(?i)([A-Z]:\\Users\\)([^\\/\s\"']+)", r"\1***", t)
-    return t
-
-
-def _redact_deep(obj):
-    if isinstance(obj, dict):
-        return {str(k): _redact_deep(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_redact_deep(v) for v in obj]
-    if isinstance(obj, str):
-        return _redact_text(obj)
-    return obj
 
 
 def _url_summary(url):
@@ -277,49 +253,6 @@ def _valid_ytdlp_update_url(url):
         and not u.query and not u.fragment
         and raw.startswith(YTDLP_UPDATE_URL_PREFIX)
     )
-
-
-def _validate_filename_template(template):
-    ft = str(template or "").strip()
-    if not ft or len(ft) > 120 or "%(" not in ft:
-        return False
-    if any(ch in ft for ch in ("/", "\\", ":", "\x00", "\r", "\n")):
-        return False
-    if ft.strip(" .") in ("", ".", ".."):
-        return False
-    root = re.split(r"%\(", ft, 1)[0].strip(" .")
-    if root and _RESERVED_WIN_RE.match(root):
-        return False
-    for seg in re.split(r"%\([^)]*\)[^%]*", ft):
-        lead = seg.strip(" .")
-        if lead and _RESERVED_WIN_RE.match(lead):
-            return False
-    return True
-
-
-def _parse_sections_strict(raw):
-    """Validate a clip range like 00:30-02:10 or 1:02:03-1:03:04; return normalized text or None."""
-    s = str(raw or "").strip()
-    if not s:
-        return ""
-    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*-\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
-    if not m:
-        return None
-    g = m.groups()
-
-    def _valid(a, b, c):
-        if int(b) >= 60:
-            return False
-        return c is None or int(c) < 60
-
-    def _sec(a, b, c):
-        return int(a) * 3600 + int(b) * 60 + int(c) if c is not None else int(a) * 60 + int(b)
-
-    if not _valid(g[0], g[1], g[2]) or not _valid(g[3], g[4], g[5]):
-        return None
-    if _sec(g[0], g[1], g[2]) >= _sec(g[3], g[4], g[5]):
-        return None
-    return re.sub(r"\s+", "", s)
 
 
 def _safe_extract_zip(zip_path, dest, max_total=MAX_ZIP_TOTAL, max_members=MAX_ZIP_MEMBERS,
@@ -379,16 +312,16 @@ def load_ui_state():
             data = json.loads(UI_STATE_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        log("load_ui_state failed:", str(e)[:80])
     return {}
 
 
 def save_ui_state(data):
     try:
         UI_STATE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        log("save_ui_state failed:", str(e)[:80])
 
 
 def log(*parts):
@@ -409,10 +342,6 @@ def log(*parts):
             f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] " + line + "\n")
     except Exception:
         pass
-
-
-def strip_ansi(text: str) -> str:
-    return ANSI_RE.sub("", text or "")
 
 
 def _child_env():
@@ -438,56 +367,6 @@ def _restrict_acl(path):
                        creationflags=CREATE_NO_WINDOW, timeout=10)
     except Exception:  # noqa: BLE001
         pass
-
-
-def _cleanup_partial_files(target, since=0, exclude_names=None):
-    """Remove only yt-dlp partial files for this run; NEVER delete the target file or sibling jobs."""
-    if not target:
-        return 0
-    try:
-        p = Path(str(target))
-    except Exception:  # noqa: BLE001
-        return 0
-    excluded = {str(x).lower() for x in (exclude_names or ()) if x}
-    candidates = []
-    try:
-        parent = p.parent
-        if parent.is_dir():
-            esc_name = glob.escape(p.name)
-            pats = [esc_name + ".part*", esc_name + ".ytdl*", esc_name + ".temp*"]
-            if p.suffix:
-                esc_stem = glob.escape(p.stem)
-                esc_suf = glob.escape(p.suffix)
-                # Match only yt-dlp split format streams (e.g. video.f140.m4a.part / video.f137.mp4.part)
-                # and temp mux files, NEVER broad `{stem}.*{suffix}.part*` which would hit sibling `video.hd.mp4.part`.
-                pats += [
-                    f"{esc_stem}.f[0-9]*.part*",
-                    f"{esc_stem}.f[0-9]*.ytdl*",
-                    f"{esc_stem}.f[0-9]*.temp*",
-                    f"{esc_stem}.temp{esc_suf}*",
-                ]
-            for pat in pats:
-                candidates.extend(parent.glob(pat))
-    except Exception:  # noqa: BLE001
-        pass
-    removed = 0
-    seen = set()
-    min_mtime = float(since or 0) - 2.0
-    target_low = str(p).lower()
-    for c in candidates:
-        try:
-            key = str(c).lower()
-            if key == target_low or key in seen or c.name.lower() in excluded:
-                continue
-            if min_mtime > 2 and c.stat().st_mtime < min_mtime:
-                continue
-            seen.add(key)
-            if c.is_file():
-                c.unlink(missing_ok=True)
-                removed += 1
-        except Exception:  # noqa: BLE001
-            pass
-    return removed
 
 
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -1006,6 +885,9 @@ DEFAULT_SETTINGS = {
     "cookie_snapshot": "",
     "login_origin": "",
     "proxy": "",
+    "use_system_proxy": False,
+    "preferred_mode": "video",
+    "preferred_quality": "best",
     "max_concurrent": 2,
     "fragments": 8,
     "subtitles": False,
@@ -1030,16 +912,6 @@ DEFAULT_SETTINGS = {
 }
 
 
-def _valid_proxy_url(raw):
-    text = str(raw or "")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
-        return False
-    p = text.strip()
-    if not p:
-        return True
-    return bool(re.match(r"^(https?|socks5h?)://[^\s]+$", p, re.I))
-
-
 def _normalize_settings(s):
     if s.get("theme") not in ("dark", "light"):
         s["theme"] = "light"
@@ -1048,6 +920,13 @@ def _normalize_settings(s):
     s["auto_retry"] = bool(s.get("auto_retry", True))
     s["embed_subs"] = bool(s.get("embed_subs", False))
     s["clipboard_watch"] = bool(s.get("clipboard_watch", True))
+    s["use_system_proxy"] = bool(s.get("use_system_proxy", False))
+    if s.get("preferred_mode") not in ("video", "audio", "subs", "thumb"):
+        s["preferred_mode"] = "video"
+    if str(s.get("preferred_quality") or "") not in ("best", "2160", "1440", "1080", "720", "480"):
+        s["preferred_quality"] = "best"
+    else:
+        s["preferred_quality"] = str(s.get("preferred_quality") or "best")
     raw_proxy = str(s.get("proxy") or "")
     s["proxy"] = raw_proxy.strip() if _valid_proxy_url(raw_proxy) else ""
     sl = str(s.get("sub_langs") or "").strip()[:80]
@@ -1155,139 +1034,6 @@ def save_settings_file(s):
         return False
 
 
-ERROR_HINTS = [
-    ("could not copy chrome cookie database",
-     "浏览器正在运行，Cookie 文件被占用：请关闭浏览器后重试，或改用 cookies.txt 方式。"),
-    ("failed to decrypt", "浏览器对 Cookie 做了加密保护，无法直接读取：请改用 cookies.txt 方式。"),
-    ("could not find chrome cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("could not find chromium cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("could not find edge cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("could not find brave cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("could not find opera cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("could not find vivaldi cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("could not find firefox cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("could not find firefox", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("cookies database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("cookie database", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("no cookies found", "没有在浏览器里找到 Cookie：请确认已经登录目标平台。"),
-    ("failed to get cookies", "读取浏览器 Cookie 失败：请关闭浏览器后重试，或改用 cookies.txt。"),
-    ("unsupported url", "该链接不受支持：yt-dlp 没有对应站点的解析器，页面中也没有可抓取的视频流。"),
-    ("drm", "该视频受 DRM 版权保护（如流媒体 VIP 正片），无法下载。"),
-    ("sign in to confirm", "这个内容需要登录后才能访问：点「一键登录」，按提示完成即可。"),
-    ("please sign in", "这个内容需要登录后才能访问：点「一键登录」，按提示完成即可。"),
-    ("login required", "这个内容需要登录后才能访问：点「一键登录」，按提示完成即可。"),
-    ("sign in if you", "这个内容需要登录后才能访问：点「一键登录」，按提示完成即可。"),
-    ("you need to log in", "这个内容需要登录后才能访问：点「一键登录」，按提示完成即可。"),
-    ("not a bot", "平台要求验证账号：点「一键登录」后再试，或更换网络。"),
-    ("private video", "这是私密内容，需要先登录有权限的账号：点「一键登录」后再试。"),
-    ("this video is private", "这是私密内容，需要先登录有权限的账号：点「一键登录」后再试。"),
-    ("not available in your country", "该内容存在地区限制，请在设置中配置代理后重试。"),
-    ("blocked it in your country", "该内容存在地区限制，请在设置中配置代理后重试。"),
-    ("this live event will begin", "直播尚未开始，暂时无法下载。"),
-    ("premieres in", "首映尚未开始，暂时无法下载。"),
-    ("http error 407", "代理认证失败（407）：请检查代理账号、密码与类型。"),
-    ("proxy authentication", "代理认证失败：请检查代理账号、密码与类型。"),
-    ("tunnel connection failed", "代理连接失败：请检查设置中的代理地址是否正确。"),
-    ("proxyerror", "代理连接失败：请检查设置中的代理地址是否正确。"),
-    ("unable to connect to proxy", "代理连接失败：请检查设置中的代理地址是否正确。"),
-    ("http error 429", "请求过于频繁（429），请稍后再试。"),
-    ("http error 412", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
-    ("precondition failed", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
-    ("no space left", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
-    ("disk full", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
-    ("not enough space", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
-    ("errno 28", "磁盘空间不足：请清理磁盘或到设置中更改保存位置。"),
-    ("video unavailable", "视频不存在、已删除或当前地区不可用。"),
-    ("requested format is not available", "所选清晰度不可用，请换一个清晰度或选择「最佳画质（自动）」。"),
-    ("http error 403", "服务器拒绝访问（403）：可能需要登录 Cookie，或该链接已失效。"),
-    ("http error 404", "资源不存在（404）：链接可能已失效。"),
-    ("unable to download webpage", "网络请求失败：请检查网络连接，或在设置中填写代理地址。"),
-    ("failed to resolve", "无法解析域名：请检查网络连接或代理设置。"),
-    ("getaddrinfo failed", "无法解析域名：请检查网络连接或代理设置。"),
-    ("timed out", "网络超时：请检查网络连接或在设置中填写代理地址。"),
-    ("timeout", "网络超时：请检查网络连接或在设置中填写代理地址。"),
-    ("connection refused", "连接被拒绝：请检查网络连接或代理设置。"),
-    ("connection reset", "连接被重置：请检查网络连接或代理设置。"),
-    ("connection aborted", "连接中断：请检查网络连接或代理设置。"),
-    ("is not a valid url", "链接格式无效，请输入完整的视频页面链接。"),
-]
-
-
-LOGIN_ERROR_KEYS = (
-    "sign in to confirm", "please sign in", "login required", "sign in if you", "you need to log in",
-    "not a bot", "private video", "this video is private", "members-only", "members only",
-    "could not copy chrome cookie database", "failed to decrypt",
-    "could not find chrome cookies database", "could not find chromium cookies database",
-    "could not find edge cookies database", "could not find brave cookies database",
-    "could not find opera cookies database", "could not find vivaldi cookies database",
-    "could not find firefox cookies database", "could not find firefox",
-    "no cookies found", "failed to get cookies", "cookie database", "cookies database",
-)
-
-
-def classify_error(text):
-    raw = strip_ansi(text or "")
-    low = raw.lower()
-    friendly = ""
-    for key, msg in ERROR_HINTS:
-        if key in low:
-            friendly = msg
-            break
-    if not friendly:
-        friendly = "解析/下载失败，请查看下方详情。"
-    kind, action = "other", ""
-    if any(k in low for k in ("drm", "protected by drm")):
-        kind, action = "drm", ""
-    elif any(k in low for k in ("not available in your country", "blocked it in your country",
-                                 "not available from your location")):
-        kind, action = "geo", "proxy"
-    elif any(k in low for k in ("proxyerror", "unable to connect to proxy", "http error 407",
-                                 "tunnel connection failed", "proxy authentication")):
-        kind, action = "proxy", "proxy"
-    elif any(k in low for k in ("http error 429", "too many requests", "rate limit", "rate-limit")):
-        kind, action = "rate", "retry"
-    elif any(k in low for k in ("http error 412", "precondition failed")):
-        kind, action = "network", "retry"
-    elif "unsupported url" in low:
-        kind, action = "unsupported", ""
-    elif any(k in low for k in ("no space left", "disk full", "not enough space", "errno 28")):
-        kind, action = "disk", "output"
-    elif any(k in low for k in ("this live event will begin", "premieres in", "is not yet available")):
-        kind, action = "live", "retry"
-    elif any(k in low for k in LOGIN_ERROR_KEYS):
-        kind, action = "login", "login"
-    elif any(k in low for k in ("http error 403", "http error 401")):
-        kind, action = "forbidden", "retry"
-    elif any(k in low for k in ("http error 404", "video unavailable", "removed by the uploader",
-                                 "has been removed", "does not exist")):
-        kind, action = "notfound", "retry"
-    elif any(k in low for k in ("requested format is not available", "no video formats found")):
-        kind, action = "format", "retry"
-    elif any(k in low for k in ("timed out", "timeout", "unable to download webpage", "failed to resolve",
-                                 "getaddrinfo", "connection refused", "connection reset", "connection aborted",
-                                 "http error 5", "network is unreachable")):
-        kind, action = "network", "retry"
-    return {"friendly": friendly, "detail": trim_detail(_redact_text(raw)), "kind": kind, "action": action}
-
-
-def friendly_error(text):
-    info = classify_error(text)
-    return info["friendly"], info["detail"]
-
-
-def is_login_error(text):
-    low = strip_ansi(text or "").lower()
-    return any(k in low for k in LOGIN_ERROR_KEYS)
-
-
-def trim_detail(text, limit=700):
-    t = strip_ansi(text or "").strip()
-    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
-    keep = [ln for ln in lines if ln.startswith(("ERROR", "WARNING"))]
-    out = "\n".join(keep[-4:]) if keep else "\n".join(lines[-5:])
-    return out[:limit]
-
-
 STAGE_NAMES = {
     "Merger": "正在合并音视频…",
     "ExtractAudio": "正在提取音频…",
@@ -1347,11 +1093,21 @@ class DownloadManager:
         self.order = []
         self.pending = deque()
         self.running = 0
+        self._sleep_guarded = False
         self._retry_timers = {}
         self.restored_count = 0
         self._persist_path = DATA_DIR / "jobs.json"
         self._load_history()
         threading.Thread(target=self._schedule_loop, daemon=True).start()
+
+    def _sync_sleep_guard_locked(self):
+        want = self.running > 0
+        if want != bool(getattr(self, "_sleep_guarded", False)):
+            self._sleep_guarded = want
+            try:
+                _set_download_sleep_guard(want)
+            except Exception as e:  # noqa: BLE001
+                log("sleep guard toggle failed:", repr(e))
 
     def _load_history(self):
         try:
@@ -1373,6 +1129,8 @@ class DownloadManager:
                 j.setdefault("attempts", 0)
                 j.setdefault("speed", "")
                 j.setdefault("eta", "")
+                j.setdefault("is_live", False)
+                j["retrying"] = False
                 self.jobs[j["id"]] = j
                 self.order.append(j["id"])
         except Exception as e:  # noqa: BLE001
@@ -1433,6 +1191,7 @@ class DownloadManager:
                     self.cv.wait(timeout=0.5)
                 jid = self.pending.popleft()
                 self.running += 1
+                self._sync_sleep_guard_locked()
             threading.Thread(target=self._run_job, args=(jid,), daemon=True).start()
 
     def add_job(self, spec, persist=True):
@@ -1469,6 +1228,7 @@ class DownloadManager:
             "sections": str(spec.get("sections") or "").strip()[:40],
             "extractor": str(spec.get("extractor") or "")[:100],
             "expected_bytes": est_size,
+            "is_live": bool(spec.get("is_live")),
             "status": "queued",
             "stage": "",
             "percent": 0.0,
@@ -1481,6 +1241,7 @@ class DownloadManager:
             "detail": "",
             "error_kind": "",
             "error_action": "",
+            "retrying": False,
             "attempts": int(spec.get("attempts") or 0),
             "created": time.time(),
         }
@@ -1509,8 +1270,26 @@ class DownloadManager:
             if j.get("status") in ("paused", "error", "canceled"):
                 return jid if self.resume_job(jid) else None
             spec = {k: j.get(k) for k in ("url", "title", "uploader", "thumbnail", "mode",
-                                          "selector", "quality_label", "subtitles", "sections", "extractor", "expected_bytes")}
+                                          "selector", "quality_label", "subtitles", "sections", "extractor", "expected_bytes", "is_live")}
         return self.add_job(spec)
+
+    def stop_live_job(self, jid):
+        """Gracefully stop an active live-stream recording while keeping the already-recorded playable file."""
+        proc = None
+        with self.cv:
+            job = self.jobs.get(jid)
+            if not job or job.get("status") != "running":
+                return False
+            job["_stop_live"] = True
+            job["stage"] = "正在停止并保存已录制内容…"
+            proc = job.get("_proc")
+        if proc is not None:
+            threading.Thread(
+                target=stop_live_process_gracefully,
+                args=(proc, 5.0, _terminate_process),
+                daemon=True,
+            ).start()
+        return True
 
     def cancel_job(self, jid):
         proc = None
@@ -1519,6 +1298,7 @@ class DownloadManager:
             if not job:
                 return
             self._cancel_retry_timer(jid)
+            job["retrying"] = False
             if job["status"] == "queued":
                 job["status"] = "canceled"
                 job["stage"] = ""
@@ -1610,6 +1390,7 @@ class DownloadManager:
             job["error_kind"] = ""
             job["error_action"] = ""
             job["detail"] = ""
+            job["retrying"] = False
             job["speed"] = ""
             job["eta"] = ""
             if was != "paused":
@@ -1620,6 +1401,7 @@ class DownloadManager:
                 job["attempts"] = 0
             job.pop("_cancel", None)
             job.pop("_pause", None)
+            job.pop("_stop_live", None)
             job.pop("_remove", None)
             job.pop("_auto", None)
             if jid not in self.pending:
@@ -1643,6 +1425,7 @@ class DownloadManager:
             job["error"] = ""
             job["error_kind"] = ""
             job["error_action"] = ""
+            job["retrying"] = False
             job["_auto"] = True
             if jid not in self.pending:
                 self.pending.appendleft(jid)
@@ -1722,12 +1505,32 @@ class DownloadManager:
                 pass
         return _cleanup_partial_files(target, since=job.get("started") or 0, exclude_names=exclude_names)
 
+    def _find_recorded_live_file(self, job):
+        for cand in (job.get("filepath"), job.get("_tmp_target")):
+            if not cand:
+                continue
+            try:
+                p = Path(str(cand))
+                if p.is_file() and p.stat().st_size > 0:
+                    return p
+                parent = p.parent
+                if parent.is_dir() and p.stem:
+                    esc = glob.escape(p.stem)
+                    for ext in (".ts", ".mp4", ".mkv", ".flv", ".m4a", ".mp3"):
+                        for hit in parent.glob(f"{esc}*{ext}"):
+                            if hit.is_file() and hit.stat().st_size > 0:
+                                return hit
+            except Exception as e:  # noqa: BLE001
+                log("find live recorded file failed:", str(e)[:80])
+        return None
+
     def _run_job(self, jid):
         with self.lock:
             job = self.jobs.get(jid)
         if not job:
             with self.cv:
                 self.running = max(0, self.running - 1)
+                self._sync_sleep_guard_locked()
                 self.cv.notify_all()
             return
         proc = None
@@ -1749,6 +1552,7 @@ class DownloadManager:
                     job["detail"] = f"output_dir={_redact_text(str(out_dir))}\nfree={free_b}\nrequired={need_b}"
                     job["error_kind"] = "disk"
                     job["error_action"] = "output"
+                    job["retrying"] = False
                     job["stage"] = ""
                     job["speed"] = ""
                     job["eta"] = ""
@@ -1762,25 +1566,35 @@ class DownloadManager:
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
                     return
+                is_live = bool(job.get("is_live"))
             log("RUN", subprocess.list2cmdline(cmd))
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
                     return
                 job["status"] = "running"
-                job["stage"] = "正在连接…"
+                job["retrying"] = False
+                job["stage"] = "正在连接直播流…" if is_live else "正在连接…"
                 job["started"] = time.time()
+            cflags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if is_live else CREATE_NO_WINDOW
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
-                creationflags=CREATE_NO_WINDOW, env=_child_env(),
+                creationflags=cflags, env=_child_env(),
             )
             _attach_proc_job(proc)
             with self.lock:
                 job["_proc"] = proc
                 need_stop = bool(job.get("_cancel") or job.get("_pause") or job.get("_remove")
                                  or job.get("status") != "running" or self.jobs.get(jid) is not job)
+                need_live_stop = bool(job.get("_stop_live"))
             if need_stop:
                 _terminate_process(proc)
+            elif need_live_stop:
+                threading.Thread(
+                    target=stop_live_process_gracefully,
+                    args=(proc, 5.0, _terminate_process),
+                    daemon=True,
+                ).start()
             tail = deque(maxlen=40)
             assert proc.stdout is not None
             for raw in iter(proc.stdout.readline, ""):
@@ -1810,8 +1624,10 @@ class DownloadManager:
                                 job["downloaded"] = dl
                             if tot:
                                 job["total"] = tot
-                            if job["stage"] != "正在下载…":
-                                job["stage"] = "正在下载…"
+                            if not job.get("_stop_live"):
+                                target_stage = "正在录制直播…" if job.get("is_live") else "正在下载…"
+                                if job["stage"] != target_stage:
+                                    job["stage"] = target_stage
                 elif line.startswith("@TMP|"):
                     parts = line.split("|")
                     if len(parts) >= 2:
@@ -1842,12 +1658,31 @@ class DownloadManager:
                     job["speed"] = ""
                     job["eta"] = ""
                     job["percent"] = 0.0
+                    job["retrying"] = False
                     self._cleanup_job_partials_locked(jid, job)
+                elif job.get("_stop_live"):
+                    job.pop("_stop_live", None)
+                    job["speed"] = ""
+                    job["eta"] = ""
+                    job["retrying"] = False
+                    recorded = self._find_recorded_live_file(job)
+                    if recorded is not None:
+                        job["status"] = "done"
+                        job["filepath"] = str(recorded)
+                        job["percent"] = 100.0
+                        job["stage"] = "直播录制已停止并保存"
+                        job["finished"] = time.time()
+                        notify = ("直播录制已保存", job.get("title") or "")
+                    else:
+                        job["status"] = "canceled"
+                        job["stage"] = "已停止录制（尚未写入有效视频内容）"
+                        job["percent"] = 0.0
                 elif job.get("_pause"):
                     job["status"] = "paused"
                     job["stage"] = "已暂停（可点击继续续传）"
                     job["speed"] = ""
                     job["eta"] = ""
+                    job["retrying"] = False
                     job.pop("_pause", None)
                 elif rc == 0:
                     job["status"] = "done"
@@ -1855,6 +1690,7 @@ class DownloadManager:
                     job["stage"] = ""
                     job["speed"] = ""
                     job["eta"] = ""
+                    job["retrying"] = False
                     job["finished"] = time.time()
                     notify = ("下载完成", job.get("title") or "")
                 else:
@@ -1873,10 +1709,12 @@ class DownloadManager:
                     if auto and cls["kind"] in ("network", "rate", "other") and attempts < 2:
                         retry_delay = 3 * (attempts + 1)
                         job["status"] = "error"
+                        job["retrying"] = True
                         job["error"] = cls["friendly"]
                         job["stage"] = f"{retry_delay} 秒后自动重试（第 {attempts + 1} 次）"
                     else:
                         job["status"] = "error"
+                        job["retrying"] = False
                         job["error"] = cls["friendly"]
                         job["stage"] = ""
                         self._cleanup_job_partials_locked(jid, job)
@@ -1898,12 +1736,13 @@ class DownloadManager:
             log("job exception:", repr(e))
             with self.lock:
                 job["status"] = "error"
+                job["retrying"] = False
                 job["error"] = "下载过程出现异常：" + str(e)
                 job["detail"] = _redact_text(repr(e))
                 job["error_kind"] = "other"
                 job["error_action"] = ""
                 job["stage"] = ""
-                if not job.get("_pause") and not job.get("_cancel"):
+                if not job.get("_pause") and not job.get("_cancel") and not job.get("_stop_live"):
                     self._cleanup_job_partials_locked(jid, job)
         finally:
             if proc is not None and proc.poll() is None:
@@ -1916,6 +1755,7 @@ class DownloadManager:
                     if jid in self.order:
                         self.order.remove(jid)
                 self.running = max(0, self.running - 1)
+                self._sync_sleep_guard_locked()
                 self._persist_locked()
                 self.cv.notify_all()
 
@@ -2490,44 +2330,6 @@ def _extract_supported_links(text, limit=30):
     return urls
 
 
-def _read_clipboard_text():
-    """Read CF_UNICODETEXT from the Windows clipboard (called only while the window is focused)."""
-    if os.name != "nt":
-        return ""
-    try:
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
-        user32.OpenClipboard.restype = ctypes.c_int
-        user32.CloseClipboard.restype = ctypes.c_int
-        user32.GetClipboardData.argtypes = [ctypes.c_uint]
-        user32.GetClipboardData.restype = ctypes.c_void_p
-        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-        kernel32.GlobalLock.restype = ctypes.c_void_p
-        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-        kernel32.GlobalUnlock.restype = ctypes.c_int
-        for _ in range(4):
-            if user32.OpenClipboard(None):
-                try:
-                    h = user32.GetClipboardData(13)  # CF_UNICODETEXT
-                    if not h:
-                        return ""
-                    ptr = kernel32.GlobalLock(h)
-                    if not ptr:
-                        return ""
-                    try:
-                        text = ctypes.wstring_at(ptr)
-                    finally:
-                        kernel32.GlobalUnlock(h)
-                    return (text or "")[:6000]
-                finally:
-                    user32.CloseClipboard()
-            time.sleep(0.06)
-    except Exception:  # noqa: BLE001
-        return ""
-    return ""
-
-
 # ============================================================
 # Windows shell integration: taskbar pin + autostart
 # ============================================================
@@ -3025,196 +2827,11 @@ def _pending_update_guard(api):
         log("pending update guard failed:", str(e)[:100])
 
 
-MIN_WINDOW_WIDTH = 1000
-MIN_WINDOW_HEIGHT = 640
-DEFAULT_WINDOW_WIDTH = 1260
-DEFAULT_WINDOW_HEIGHT = 860
 WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/"
 
 
-class _RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
-
-
-class _MONITORINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", ctypes.c_uint32),
-        ("rcMonitor", _RECT),
-        ("rcWork", _RECT),
-        ("dwFlags", ctypes.c_uint32),
-    ]
-
-
-def _configure_user32_win64(user32):
-    """Ensure 64-bit safe ctypes argtypes/restype on real Win32 user32 DLL (no-op for test mocks)."""
-    if user32 is None or _wintypes is None or not isinstance(user32, ctypes.CDLL):
-        return
-    wt = _wintypes
-    specs = {
-        "GetMonitorInfoW": ([ctypes.c_void_p, ctypes.c_void_p], wt.BOOL),
-        "EnumDisplayMonitors": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], wt.BOOL),
-        "SystemParametersInfoW": ([wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT], wt.BOOL),
-        "IsWindow": ([ctypes.c_void_p], wt.BOOL),
-        "IsWindowVisible": ([ctypes.c_void_p], wt.BOOL),
-        "IsIconic": ([ctypes.c_void_p], wt.BOOL),
-        "IsZoomed": ([ctypes.c_void_p], wt.BOOL),
-        "ShowWindow": ([ctypes.c_void_p, ctypes.c_int], wt.BOOL),
-        "SetForegroundWindow": ([ctypes.c_void_p], wt.BOOL),
-        "GetWindowTextLengthW": ([ctypes.c_void_p], ctypes.c_int),
-        "GetWindowTextW": ([ctypes.c_void_p, wt.LPWSTR, ctypes.c_int], ctypes.c_int),
-        "GetWindowThreadProcessId": ([ctypes.c_void_p, ctypes.POINTER(wt.DWORD)], wt.DWORD),
-        "GetForegroundWindow": ([], ctypes.c_void_p),
-        "EnumWindows": ([ctypes.c_void_p, ctypes.c_void_p], wt.BOOL),
-        "MessageBoxW": ([ctypes.c_void_p, wt.LPCWSTR, wt.LPCWSTR, wt.UINT], ctypes.c_int),
-    }
-    for name, (argtypes, restype) in specs.items():
-        try:
-            fn = getattr(user32, name, None)
-            if fn is not None and hasattr(fn, "argtypes"):
-                fn.argtypes = argtypes
-                fn.restype = restype
-        except Exception:  # noqa: BLE001
-            pass
-
-
 def _get_monitor_work_areas():
-    """Collect rcWork rectangles of all active monitors on Windows (primary first)."""
-    if os.name != "nt":
-        return []
-    monitors = []
-    try:
-        user32 = ctypes.windll.user32
-        _configure_user32_win64(user32)
-        MonitorEnumProc = ctypes.WINFUNCTYPE(
-            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_RECT), ctypes.c_void_p
-        )
-
-        def _cb(hmon, _hdc, _lprc, _lparam):
-            try:
-                mi = _MONITORINFO()
-                mi.cbSize = ctypes.sizeof(_MONITORINFO)
-                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                    rc = mi.rcWork
-                    if rc.right > rc.left and rc.bottom > rc.top:
-                        monitors.append({
-                            "left": int(rc.left),
-                            "top": int(rc.top),
-                            "right": int(rc.right),
-                            "bottom": int(rc.bottom),
-                            "primary": bool(mi.dwFlags & 1),
-                        })
-            except Exception:  # noqa: BLE001
-                pass
-            return 1
-
-        user32.EnumDisplayMonitors(None, None, MonitorEnumProc(_cb), 0)
-    except Exception as e:  # noqa: BLE001
-        log("EnumDisplayMonitors failed:", repr(e))
-    if not monitors:
-        try:
-            user32 = ctypes.windll.user32
-            rc = _RECT()
-            if user32.SystemParametersInfoW(48, 0, ctypes.byref(rc), 0) and rc.right > rc.left and rc.bottom > rc.top:
-                monitors.append({
-                    "left": int(rc.left), "top": int(rc.top),
-                    "right": int(rc.right), "bottom": int(rc.bottom), "primary": True,
-                })
-        except Exception:  # noqa: BLE001
-            pass
-    if not monitors:
-        try:
-            user32 = ctypes.windll.user32
-            sw, sh = int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
-            if sw > 0 and sh > 0:
-                monitors.append({"left": 0, "top": 0, "right": sw, "bottom": sh, "primary": True})
-        except Exception:  # noqa: BLE001
-            pass
-    monitors.sort(key=lambda m: 0 if m.get("primary") else 1)
-    return monitors
-
-
-def _clamp_window_geom(geom, monitors, default_w=DEFAULT_WINDOW_WIDTH, default_h=DEFAULT_WINDOW_HEIGHT,
-                       min_w=MIN_WINDOW_WIDTH, min_h=MIN_WINDOW_HEIGHT):
-    """Validate & clamp saved/default window geometry against monitor rcWork rectangles.
-
-    Supports negative coordinates on secondary monitors (e.g. left monitor), requires visible
-    intersection >= 240x160 and title bar top inside [rcWork.top, rcWork.bottom - 60], and falls
-    back to centered on the primary monitor's rcWork when invalid or absent.
-    """
-    norm = []
-    for idx, m in enumerate(monitors or []):
-        try:
-            if isinstance(m, dict):
-                left, top = int(m["left"]), int(m["top"])
-                right, bottom = int(m["right"]), int(m["bottom"])
-                pri = bool(m.get("primary", idx == 0))
-            elif isinstance(m, (tuple, list)) and len(m) >= 4:
-                left, top, right, bottom = int(m[0]), int(m[1]), int(m[2]), int(m[3])
-                pri = (idx == 0)
-            else:
-                continue
-            if right > left and bottom > top:
-                norm.append({"left": left, "top": top, "right": right, "bottom": bottom, "primary": pri})
-        except Exception:  # noqa: BLE001
-            continue
-
-    g = geom if isinstance(geom, dict) else {}
-    try:
-        gw = int(g.get("width") or 0)
-        gh = int(g.get("height") or 0)
-    except Exception:  # noqa: BLE001
-        gw, gh = 0, 0
-    if gw >= min_w and gh >= min_h:
-        cand_w, cand_h = min(gw, 5000), min(gh, 3500)
-    else:
-        cand_w, cand_h = int(default_w), int(default_h)
-
-    if not norm:
-        return {"width": cand_w, "height": cand_h, "x": None, "y": None}
-
-    primary = next((m for m in norm if m["primary"]), norm[0])
-
-    gx_raw, gy_raw = g.get("x"), g.get("y")
-    has_pos = gx_raw is not None and gy_raw is not None
-    gx = gy = None
-    if has_pos:
-        try:
-            gx, gy = int(gx_raw), int(gy_raw)
-        except Exception:  # noqa: BLE001
-            has_pos = False
-
-    if has_pos:
-        best = None
-        best_area = 0
-        for m in norm:
-            work_w = m["right"] - m["left"]
-            work_h = m["bottom"] - m["top"]
-            fit_w = min(cand_w, work_w)
-            fit_h = min(cand_h, work_h)
-            if not (m["top"] <= gy <= m["bottom"] - 60):
-                continue
-            inter_w = min(gx + fit_w, m["right"]) - max(gx, m["left"])
-            inter_h = min(gy + fit_h, m["bottom"]) - max(gy, m["top"])
-            if inter_w >= 240 and inter_h >= 160:
-                area = inter_w * inter_h
-                if area > best_area:
-                    best_area = area
-                    best = (fit_w, fit_h, gx, gy)
-        if best is not None:
-            return {"width": int(best[0]), "height": int(best[1]), "x": int(best[2]), "y": int(best[3])}
-
-    p_w = primary["right"] - primary["left"]
-    p_h = primary["bottom"] - primary["top"]
-    win_w = min(cand_w, p_w)
-    win_h = min(cand_h, p_h)
-    win_x = primary["left"] + max(0, (p_w - win_w) // 2)
-    win_y = primary["top"] + max(0, (p_h - win_h) // 2)
-    return {"width": int(win_w), "height": int(win_h), "x": int(win_x), "y": int(win_y)}
+    return _win32_get_monitor_work_areas(log_fn=log)
 
 
 def _show_webview2_dialog(title, message, offer_download=True):
@@ -3435,6 +3052,7 @@ def _cleanup_on_exit(api):
     for step_name, fn in (
         ("pause_all_for_exit", lambda: api._manager.pause_all_for_exit()),
         ("kill_all", lambda: api._manager.kill_all()),
+        ("release_sleep_guard", lambda: _set_download_sleep_guard(False)),
         ("embedded_login_cancel", lambda: api.embedded_login_cancel()),
         ("tray_stop", lambda: api._tray_stop()),
         ("clear_main_hwnd", _clear_main_hwnd),
@@ -3463,18 +3081,11 @@ class Api:
         self._parse_procs = {}
         self._parse_cancelled = set()
         self._settings = load_settings()
-        self._runtimes = detect_runtimes()
+        self._env_probe_lock = threading.Lock()
+        self._env_probe_done = False
+        self._runtimes = []
         self._ytdlp_version = ""
         self._ffmpeg_version = ""
-        if bool(YTDLP):
-            code, out = run_capture([str(YTDLP), "--version"], timeout=20)
-            self._ytdlp_version = strip_ansi(out).strip().splitlines()[-1].strip() if code == 0 and out.strip() else ""
-        ffmpeg = FFMPEG if (FFMPEG and FFMPEG.is_file()) else None
-        if ffmpeg:
-            code, out = run_capture([str(ffmpeg), "-version"], timeout=15)
-            first = strip_ansi(out).strip().splitlines()[0] if out.strip() else ""
-            m = re.search(r"ffmpeg version (\S+)", first)
-            self._ffmpeg_version = m.group(1).split("-")[0] if m else first[:30]
         self._platforms = self._load_platforms()
         self._extractors = self._load_extractors()
         self._manager = DownloadManager(self)
@@ -3486,7 +3097,54 @@ class Api:
         except Exception as e:  # noqa: BLE001
             log("migrate login profiles error:", str(e)[:100])
         _pending_update_guard(self)
+        threading.Thread(target=self._probe_env_versions, daemon=True).start()
         threading.Thread(target=self._delayed_cleanup, daemon=True).start()
+
+    def _probe_env_versions(self):
+        """Probe JS runtimes, yt-dlp and ffmpeg versions asynchronously so first paint is instant."""
+        runtimes = []
+        yt_ver = ""
+        ff_ver = ""
+        try:
+            runtimes = detect_runtimes()
+        except Exception as e:  # noqa: BLE001
+            log("detect_runtimes failed:", repr(e))
+        try:
+            if bool(YTDLP):
+                code, out = run_capture([str(YTDLP), "--version"], timeout=20)
+                yt_ver = strip_ansi(out).strip().splitlines()[-1].strip() if code == 0 and out.strip() else ""
+        except Exception as e:  # noqa: BLE001
+            log("probe yt-dlp version failed:", repr(e))
+        try:
+            ffmpeg = FFMPEG if (FFMPEG and FFMPEG.is_file()) else None
+            if ffmpeg:
+                code, out = run_capture([str(ffmpeg), "-version"], timeout=15)
+                first = strip_ansi(out).strip().splitlines()[0] if out.strip() else ""
+                m = re.search(r"ffmpeg version (\S+)", first)
+                ff_ver = m.group(1).split("-")[0] if m else first[:30]
+        except Exception as e:  # noqa: BLE001
+            log("probe ffmpeg version failed:", repr(e))
+        lock = getattr(self, "_env_probe_lock", None) or contextlib.nullcontext()
+        with lock:
+            self._runtimes = runtimes
+            if yt_ver:
+                self._ytdlp_version = yt_ver
+            if ff_ver:
+                self._ffmpeg_version = ff_ver
+            self._env_probe_done = True
+
+    def env_status(self):
+        lock = getattr(self, "_env_probe_lock", None) or contextlib.nullcontext()
+        with lock:
+            return {
+                "ok": True,
+                "done": bool(getattr(self, "_env_probe_done", True)),
+                "ytdlp_ok": bool(YTDLP),
+                "ytdlp_version": self._ytdlp_version,
+                "ffmpeg_ok": bool(FFMPEG and FFMPEG.is_file()),
+                "ffmpeg_version": self._ffmpeg_version,
+                "runtimes": list(self._runtimes or []),
+            }
 
     def _delayed_cleanup(self):
         try:
@@ -3583,6 +3241,21 @@ class Api:
         return groups
 
     # ---------- helpers ----------
+    def _effective_proxy(self, s=None):
+        s = s or self._settings
+        proxy = str(s.get("proxy") or "").strip()
+        if proxy:
+            return proxy
+        if s.get("use_system_proxy"):
+            return _get_system_proxy()
+        return ""
+
+    def detect_system_proxy(self):
+        proxy = _get_system_proxy()
+        if proxy:
+            return {"ok": True, "proxy": proxy, "message": f"已检测到系统代理：{proxy}"}
+        return {"ok": False, "proxy": "", "message": "未检测到正在启用的 Windows 系统代理"}
+
     def net_args(self, s=None):
         s = s or self._settings
         args = []
@@ -3595,10 +3268,10 @@ class Api:
                 args += ["--cookies-from-browser", s["browser"]]
         elif mode == "file" and s.get("cookies_file") and Path(s["cookies_file"]).is_file():
             args += ["--cookies", s["cookies_file"]]
-        proxy = (s.get("proxy") or "").strip()
+        proxy = self._effective_proxy(s)
         if proxy:
             args += ["--proxy", proxy]
-        for rt in self._runtimes:
+        for rt in list(self._runtimes or []):
             args += ["--js-runtimes", f"{rt['name']}:{rt['path']}"]
         args += ["--ffmpeg-location", str(FFMPEG_DIR)]
         return args
@@ -3660,6 +3333,8 @@ class Api:
             if not re.fullmatch(r"[A-Za-z0-9_.,:=<>\-\+\[\]/*() ]{1,300}", selector):
                 selector = "bv*+ba/b"
             args += ["-f", selector, "--merge-output-format", "mp4"]
+            if job.get("is_live"):
+                args += ["--hls-use-mpegts", "--no-part"]
             if sections:
                 args += ["--download-sections", "*" + sections, "--force-keyframes-at-cuts"]
             if job.get("subtitles", s.get("subtitles")):
@@ -3676,6 +3351,9 @@ class Api:
     def resume_job(self, job_id):
         return {"ok": bool(self._manager.resume_job(job_id))}
 
+    def stop_live_job(self, job_id):
+        return {"ok": bool(self._manager.stop_live_job(job_id))}
+
     def bulk_job_action(self, action):
         n = self._manager.bulk_action(str(action or ""))
         return {"ok": True, "count": int(n or 0)}
@@ -3687,12 +3365,12 @@ class Api:
 
     # ---------- network / settings utilities ----------
     def test_proxy(self, proxy=None):
-        raw_proxy = str(proxy if proxy is not None else (self._settings.get("proxy") or ""))
+        raw_proxy = str(proxy if proxy is not None else self._effective_proxy())
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_proxy):
             return {"ok": False, "message": "代理地址包含非法字符"}
         proxy = raw_proxy.strip()
         if not proxy:
-            return {"ok": False, "message": "未设置代理"}
+            return {"ok": False, "message": "未设置代理（也未检测到系统代理）"}
         if not re.match(r"^(https?|socks5h?)://[^\s]+$", proxy, re.I):
             return {"ok": False, "message": "代理格式不正确，示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"}
         curl = _curl_exe()
@@ -3700,22 +3378,53 @@ class Api:
             return {"ok": False, "message": "测试需要系统 curl，当前不可用"}
         escaped_proxy = proxy.replace("\\", "\\\\").replace('"', '\\"')
         cfg_bytes = f'proxy = "{escaped_proxy}"\n'.encode("utf-8")
-        endpoints = ("https://api.bilibili.com/x/web-interface/nav", "https://www.gstatic.com/generate_204")
-        last_err = ""
-        for endpoint in endpoints:
+        probes = (
+            ("cn", "国内", "https://api.bilibili.com/x/web-interface/nav"),
+            ("global", "海外", "https://www.gstatic.com/generate_204"),
+        )
+        results = {}
+
+        def _probe_one(key, label, endpoint):
             try:
                 t0 = time.time()
-                p = subprocess.run([curl, "-sS", "-o", os.devnull, "-w", "%{http_code}", "--config", "-",
-                                    "--connect-timeout", "6", "--max-time", "8", endpoint],
-                                   input=cfg_bytes, capture_output=True, timeout=12, creationflags=CREATE_NO_WINDOW)
+                p = subprocess.run(
+                    [curl, "-sS", "-o", os.devnull, "-w", "%{http_code}", "--config", "-",
+                     "--connect-timeout", "6", "--max-time", "8", endpoint],
+                    input=cfg_bytes, capture_output=True, timeout=12, creationflags=CREATE_NO_WINDOW,
+                )
                 code = (p.stdout or b"").decode("utf-8", "replace").strip()
-                cost = time.time() - t0
+                ms = int((time.time() - t0) * 1000)
                 if p.returncode == 0 and code in ("200", "204", "301", "302"):
-                    return {"ok": True, "message": f"代理可用 · {int(cost * 1000)} ms · {_url_host(endpoint)}"}
-                last_err = _redact_text((p.stderr or b"").decode("utf-8", "replace").strip())[:100]
+                    results[key] = {"ok": True, "label": label, "ms": ms, "host": _url_host(endpoint), "error": ""}
+                else:
+                    err = _redact_text((p.stderr or b"").decode("utf-8", "replace").strip())[:80]
+                    results[key] = {"ok": False, "label": label, "ms": ms, "host": _url_host(endpoint),
+                                    "error": err or f"HTTP {code or '无响应'}"}
             except Exception as e:  # noqa: BLE001
-                last_err = _redact_text(str(e))[:80]
-        return {"ok": False, "message": "代理连接失败" + (f"：{last_err}" if last_err else "")}
+                results[key] = {"ok": False, "label": label, "ms": 0, "host": _url_host(endpoint),
+                                "error": _redact_text(str(e))[:80]}
+
+        threads = [threading.Thread(target=_probe_one, args=item, daemon=True) for item in probes]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=14)
+
+        parts = []
+        any_ok = False
+        last_err = ""
+        for key, label, _ep in probes:
+            r = results.get(key) or {"ok": False, "label": label, "ms": 0, "error": "超时"}
+            if r["ok"]:
+                any_ok = True
+                parts.append(f"{label}可用 {r['ms']} ms")
+            else:
+                last_err = r.get("error") or ""
+                parts.append(f"{label}不通")
+        if any_ok:
+            return {"ok": True, "message": " · ".join(parts), "results": results}
+        return {"ok": False, "message": "代理连接失败（" + " · ".join(parts) + (f"：{last_err}" if last_err else "") + "）",
+                "results": results}
 
     def reset_settings(self):
         keep = ("cookie_mode", "browser", "cookies_file", "cookie_snapshot", "login_origin", "profiles", "active_profiles")
@@ -3882,22 +3591,14 @@ class Api:
         except Exception:  # noqa: BLE001
             return None
 
+    def _http_get_probe(self, url, cookie_header="", timeout=8, accept="application/json", extra_headers=None):
+        return http_get_probe(url, cookie_header=cookie_header, timeout=timeout,
+                              accept=accept, extra_headers=extra_headers)
+
     def _platform_account(self, platform_name, cookies):
-        if platform_name == "哔哩哔哩":
-            pairs = [f"{c['name']}={c['value']}" for c in cookies
-                     if _domain_matches(c.get("domain", ""), ["bilibili.com"])
-                     and c.get("name") in ("SESSDATA", "bili_jct", "DedeUserID")]
-            if not any(p.startswith("SESSDATA=") for p in pairs):
-                return {"checked": True, "valid": False, "account": "", "reason": "missing_key"}
-            data = self._http_get_json("https://api.bilibili.com/x/web-interface/nav", "; ".join(pairs))
-            if isinstance(data, dict):
-                d = data.get("data") or {}
-                if data.get("code") == 0 and d.get("isLogin"):
-                    return {"checked": True, "valid": True, "account": str(d.get("uname") or ""), "reason": ""}
-                if data.get("code") in (-101, -111):
-                    return {"checked": True, "valid": False, "account": "", "reason": "expired"}
-            return {"checked": False, "valid": None, "account": "", "reason": "network"}
-        return {"checked": False, "valid": None, "account": "", "reason": "unsupported"}
+        http_json = self._http_get_json if self is not None else None
+        probe = self._http_get_probe if self is not None else http_get_probe
+        return check_platform_account(platform_name, cookies, http_get_json=http_json, probe_fn=probe)
 
     def check_login_health(self):
         cookies = self._snapshot_cookies()
@@ -4211,7 +3912,9 @@ class Api:
             "ytdlp_version": self._ytdlp_version,
             "ffmpeg_ok": bool(FFMPEG and FFMPEG.is_file()),
             "ffmpeg_version": self._ffmpeg_version,
-            "runtimes": self._runtimes,
+            "runtimes": list(self._runtimes or []),
+            "env_probing": not bool(getattr(self, "_env_probe_done", True)),
+            "online_verify_platforms": list(ONLINE_VERIFY_PLATFORMS),
             "webview2_version": _webview2_runtime_version(),
             "settings": self._settings,
             "platforms": {"groups": self._platforms_with_counts()},
@@ -4448,16 +4151,8 @@ class Api:
         self._manager.cancel_job(job_id)
         return {"ok": True}
 
-    def retry_job(self, job_id):
-        jid = self._manager.retry_job(job_id)
-        return {"ok": bool(jid), "id": jid}
-
     def dismiss_job(self, job_id):
         self._manager.dismiss_job(job_id)
-        return {"ok": True}
-
-    def clear_finished(self):
-        self._manager.clear_finished()
         return {"ok": True}
 
     def save_settings(self, new_settings):
@@ -4512,6 +4207,7 @@ class Api:
             s["update_skipped_version"] = str(s.get("update_skipped_version") or "")[:40]
             s["onboarded"] = bool(s.get("onboarded"))
             s["proxy"] = str(s.get("proxy") or "").strip()
+            s["use_system_proxy"] = bool(s.get("use_system_proxy", False))
             s["cookies_file"] = s.get("cookies_file") or ""
             s["cookie_snapshot"] = s.get("cookie_snapshot") or ""
             if s.get("cookie_mode") == "none":
@@ -5317,6 +5013,17 @@ try {
             log("open_output_dir failed:", e)
             return False
 
+    def open_file(self, path):
+        ok, resolved, err = validate_safe_media_path(path)
+        if not ok or resolved is None:
+            return {"ok": False, "message": err or "无法直接打开该文件"}
+        try:
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+            return {"ok": True, "path": str(resolved)}
+        except Exception as e:  # noqa: BLE001
+            log("open_file failed:", repr(e))
+            return {"ok": False, "message": "无法调用默认播放器打开文件：" + _redact_text(str(e))[:80]}
+
     def reveal_file(self, path):
         try:
             raw = str(path or "")
@@ -6014,6 +5721,14 @@ try {
         except Exception:  # noqa: BLE001
             pass
         cur = str(self._ytdlp_version or "").strip().lstrip("vV")
+        if not cur and bool(YTDLP):
+            try:
+                code, out = run_capture([str(YTDLP), "--version"], timeout=15)
+                cur = strip_ansi(out).strip().splitlines()[-1].strip().lstrip("vV") if code == 0 and out.strip() else ""
+                if cur:
+                    self._ytdlp_version = cur
+            except Exception as e:  # noqa: BLE001
+                log("update_ytdlp sync version check failed:", str(e)[:80])
         latest, err = _latest_ytdlp_version()
         if not latest:
             return {"ok": False, "message": f"检查更新失败（无法获取版本信息）：{err}"}
@@ -6115,16 +5830,17 @@ try {
 
 
 JS_API_WHITELIST = (
-    "bootstrap", "save_last_page", "poll", "parse_url", "cancel_parse", "extract_batch_links",
-    "start_downloads", "pause_job", "resume_job", "cancel_job", "dismiss_job",
+    "bootstrap", "env_status", "save_last_page", "poll", "parse_url", "cancel_parse", "extract_batch_links",
+    "start_downloads", "pause_job", "resume_job", "stop_live_job", "cancel_job", "dismiss_job",
     "bulk_job_action", "save_settings", "choose_folder", "choose_cookies_file",
     "validate_cookies_file", "open_url", "logout", "set_autostart", "pin_taskbar", "check_update",
     "start_update", "update_poll", "apply_update", "clipboard_peek", "clipboard_dismiss",
     "clipboard_clear_ignored", "clipboard_read", "login_overview", "check_login_health",
     "login_profiles", "switch_profile", "delete_profile", "auto_login", "embedded_login_start",
     "embedded_login_poll", "embedded_login_finish", "embedded_login_cancel", "test_cookies",
-    "test_proxy", "cleanup_cache", "export_diagnostics", "export_settings", "import_settings",
-    "reset_settings", "close_action", "open_output_dir", "reveal_file", "update_ytdlp",
+    "detect_system_proxy", "test_proxy", "cleanup_cache", "export_diagnostics", "export_settings",
+    "import_settings", "reset_settings", "close_action", "open_output_dir", "open_file",
+    "reveal_file", "update_ytdlp",
 )
 
 
