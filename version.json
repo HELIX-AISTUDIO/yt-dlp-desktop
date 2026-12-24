@@ -13,12 +13,12 @@
     "新版本更新提醒更及时：自动检查更新支持复用你配置的代理或系统代理，切回软件时也会自动检查更新；如果当时正开着其他窗口，关闭后会立刻补弹更新提示，不再漏过新版本"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.0/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 21131496,
+  "sha256": "7261ddaba5e85951e8cb641cc61538f61980cbbcd4fc6b637b47ad3b25676132",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.0/yt-dlp-desktop-win64.zip",
-  "full_size": 0,
+  "full_size": 165401612,
   "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.0/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 0,
-  "installer_sha256": "",
+  "installer_size": 127324672,
+  "installer_sha256": "1fd48bc6b1fe9a71f9de3e7772879931e9f7df89ede2af5d11ae5ae405727d05",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
