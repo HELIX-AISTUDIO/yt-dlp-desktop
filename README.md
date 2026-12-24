@@ -5,13 +5,13 @@
 > 仓库：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop
 > 最新版本下载（Releases）：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/latest
 
-当前源码版本：**v1.4.0**
+当前源码版本：**v1.4.1**
 
 ## 功能特性
 
 - **支持 1600+ 站点与 50 个精选平台**：B 站、YouTube、抖音、小红书、微博、红果短剧、TikTok、X、Instagram、网易云音乐等；支持任意含 `mp4 / m3u8 / mpd` 视频流的通用解析。其中红果短剧支持官网与分享短链识别（含剪贴板与批量提取）、官网直达与专属说明；其正片采用签名加密流分发，不做绕过破解，详情页/分享页链接会明确提示官方观看与公开直链替代方式。
 - **快速上手内置依赖检查**：欢迎引导第 1 步实时展示随包内置的 yt-dlp / FFmpeg / Deno 与系统 WebView2 运行时状态，区分「已内置无需安装」与「按需官方下载」，提供核心在线更新、WebView2 官方下载与代理设置直达；说明浏览器仅按需用于 Cookie 导入。
-- **清晰度与模式可选**：解析后按实际 formats 列出分辨率 / 编码 / 格式 / 预估体积；支持视频、仅音频（MP3 / M4A 内嵌封面）、仅字幕（SRT）、仅封面（JPG）与片段截取（`00:30-02:10`，前后端双重校验）。
+- **清晰度与模式可选**：解析后按实际 formats 列出分辨率 / 编码 / 格式 / 预估体积；支持视频、仅音频（MP3 / M4A 内嵌封面）、仅字幕（SRT）、仅封面（JPG）与片段截取（`00:30-02:10`，前后端双重校验）。视频模式自动识别 `acodec=None` 的 HLS 分离音轨组并合并音轨，降级链中所有 `/` 兜底项均保证带音频（`+ba` 或渐进流 `best`）；成品落盘后通过 `ffprobe` 检测音轨，意外无声自动补拉音轨一次（失败恢复原文件并报错），源本身无音轨时明确标注「源无音轨」。
 - **应用内登录更安全**：登录窗口运行在独立 helper 子进程中，主窗口不开放 WebView2 调试端口；登录窗口关闭后进程树立即退出。账号档案使用 Windows DPAPI 加密保存，浏览器 Cookie 导入按目标平台域过滤，临时导出文件随机命名并强制清理。
 - **诚实的登录态展示**：区分「已保存（未验证）/ 已验证 / 已失效过期」；B 站、YouTube、微博、抖音、小红书 5 个平台支持在线校验，其他平台明确标注未验证；手动 `cookies.txt` 先校验 Netscape 7 列格式与平台域后才允许保存。
 - **剪贴板识别（仅前台）**：复制视频链接切回可见且聚焦的窗口会弹出「立即解析」提示；支持全局开关；多链接按 URL 集合哈希去重；X / Esc / 遮罩只关闭本次，`不再提示` 才持久忽略，可在设置中一键恢复。
@@ -43,7 +43,7 @@ tools/prepare_build_assets.py  按资产锁下载并校验 yt-dlp / ffmpeg / den
 tools/build_assets.lock.json   固定版本 + SHA-256 的构建资产锁
 tools/requirements-build.txt   带哈希锁定的构建/测试依赖
 tools/check_release.py     版本一致性检查（tag == APP_VERSION == version.json）
-tests/                     pytest 后端/安全/更新/任务测试（185 项）
+tests/                     pytest 后端/安全/更新/任务测试（192 项）
 tests/frontend.test.mjs    jsdom 前端 DOM/交互测试（38 项）
 package.json / package-lock.json  前端测试依赖（jsdom）
 .github/workflows/         GitHub Actions：推送 v* 标签自动构建并发布

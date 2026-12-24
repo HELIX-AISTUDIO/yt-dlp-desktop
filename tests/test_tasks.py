@@ -410,3 +410,228 @@ def test_cancel_does_not_delete_partials_shared_by_another_running_job(tmp_path,
     monkeypatch.setattr(app, "_terminate_process", lambda p, **k: None)
     app.DownloadManager._run_job(mgr, "c1")
     assert part.exists(), "shared partial owned by another running job must not be deleted"
+
+
+# ============================================================
+# Video audio integrity: build_qualities audio-group detection & auto-heal
+# ============================================================
+
+
+def _hf_like_formats():
+    # Mirrors real `yt-dlp -J` output for Higgsfield HLS: 3 video-only streams + 1 audio group with acodec=None.
+    return [
+        {"format_id": "group_audio-audio_3", "ext": "mp4", "vcodec": "none", "acodec": None,
+         "abr": None, "protocol": "m3u8_native", "tbr": None},
+        {"format_id": "1024", "ext": "mp4", "height": 480, "width": 846, "vcodec": "avc1.64001e",
+         "acodec": "none", "tbr": 1024.7, "vbr": 1024.7, "protocol": "m3u8_native"},
+        {"format_id": "2434", "ext": "mp4", "height": 720, "width": 1268, "vcodec": "avc1.64001f",
+         "acodec": "none", "tbr": 2434.7, "vbr": 2434.7, "protocol": "m3u8_native"},
+        {"format_id": "4379", "ext": "mp4", "height": 1072, "width": 1888, "vcodec": "avc1.640028",
+         "acodec": "none", "tbr": 4379.8, "vbr": 4379.8, "protocol": "m3u8_native"},
+    ]
+
+
+def test_build_qualities_hls_audio_group_none_acodec_never_drops_audio(dummy_api):
+    import re
+    qs = app.build_qualities({"formats": _hf_like_formats()})
+    assert [q["height"] for q in qs] == [1072, 720, 480]
+    expected_vid = {1072: "4379", 720: "2434", 480: "1024"}
+    for q in qs:
+        vid = expected_vid[q["height"]]
+        assert q["source_has_audio"] is True
+        assert "源无音轨" not in q["label"]
+        assert q["selector"].startswith(f"{vid}+group_audio-audio_3/"), q["selector"]
+        assert f"{vid}+ba/" in q["selector"], "must fall back to bestaudio before progressive/best"
+        assert f"/{vid}/" not in q["selector"], f"bare video-only fallback forbidden: {q['selector']}"
+        assert not q["selector"].endswith(f"/{vid}")
+        assert re.fullmatch(r"[A-Za-z0-9_.,:=<>\-\+\[\]/*() ]{1,300}", q["selector"])
+
+    cmd = app.Api.build_download_cmd(dummy_api, {
+        "url": "https://higgsfield.ai/test", "mode": "video", "selector": qs[0]["selector"],
+    })
+    assert cmd[cmd.index("-f") + 1] == qs[0]["selector"]
+
+
+def test_build_qualities_progressive_traditional_audio_and_silent_source():
+    # Progressive formats already carrying audio: do NOT append a second audio merge.
+    prog = [
+        {"format_id": "22", "ext": "mp4", "height": 720, "vcodec": "avc1.64001f", "acodec": "mp4a.40.2", "tbr": 800},
+        {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc1.640028", "acodec": "none", "tbr": 2000},
+        {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128},
+    ]
+    qs = app.build_qualities({"formats": prog})
+    assert qs[0]["height"] == 1080 and qs[0]["source_has_audio"] is True
+    assert qs[0]["selector"].startswith("137+140/137+ba/")
+    assert "/137/" not in qs[0]["selector"]
+    q720 = qs[1]
+    assert q720["selector"] == "22/best[height<=720]/best"
+    assert "源无音轨" not in q720["label"]
+
+    # Genuinely silent source (no audio in any format): allow pure video and label honestly.
+    silent_only = [
+        {"format_id": "v720", "ext": "mp4", "height": 720, "vcodec": "avc1.64001f", "acodec": "none", "tbr": 500},
+        {"format_id": "v360", "ext": "mp4", "height": 360, "vcodec": "avc1.64001e", "acodec": "none", "tbr": 250},
+    ]
+    qs_s = app.build_qualities({"formats": silent_only})
+    for q in qs_s:
+        assert q["source_has_audio"] is False
+        assert "源无音轨" in q["label"]
+        assert q["selector"] == f"{ 'v720' if q['height']==720 else 'v360' }/best[height<={q['height']}]/best"
+
+
+def test_media_audio_stream_present_parses_ffprobe_output(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"nonempty-bytes")
+    monkeypatch.setattr(app, "_find_ffprobe", lambda: "ffprobe")
+    outs = []
+
+    def fake_run(cmd, **kw):
+        return SimpleNamespace(returncode=outs.pop(0), stdout=outs.pop(0), stderr=b"")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    outs.extend([0, b"video\naudio\n"])
+    assert app._media_audio_stream_present(media) is True
+    outs.extend([0, b"video\n"])
+    assert app._media_audio_stream_present(media) is False, "video-only container must return False"
+    outs.extend([1, b""])
+    assert app._media_audio_stream_present(media) is None, "ffprobe failure must be inconclusive (None), never False"
+
+    called = []
+    monkeypatch.setattr(app.subprocess, "run", lambda *a, **k: called.append(1))
+    assert app._media_audio_stream_present(tmp_path / "missing.mp4") is None
+    assert called == []
+
+
+def _setup_fake_dl_manager(tmp_path, monkeypatch, out_file, pass_plan):
+    """pass_plan: list of (payload_bytes_or_None, rc). Simulates yt-dlp writing out_file per Popen call."""
+    import io
+    mgr = _bare_manager(tmp_path)
+    mgr.jobs["j1"] = {
+        "id": "j1", "url": "https://higgsfield.ai/zh/@u/projects/@id__test", "status": "queued",
+        "mode": "video", "subtitles": False, "title": "REACH", "percent": 0,
+        "selector": "4379/best[height<=1072]/best", "quality_label": "1072p · H.264 · MP4",
+    }
+    mgr.order.append("j1")
+    mgr.running = 1
+    calls = []
+    noticed = []
+
+    class FakeProc:
+        def __init__(self, text):
+            self.pid = 88000 + len(calls)
+            self.stdout = io.StringIO(text)
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kw):
+        idx = len(calls)
+        calls.append(list(cmd))
+        payload, rc = pass_plan[idx]
+        # Before a new yt-dlp run writes the target, previous file must have been moved away if --no-overwrites.
+        text = f"@TMP|{out_file}|mp4\n"
+        if payload is not None:
+            assert not out_file.exists(), f"pass {idx}: old target still present despite --no-overwrites!"
+            out_file.write_bytes(payload)
+            text += f"@FILE|{out_file}\n"
+        else:
+            text += "ERROR: simulated network failure\n"
+        p = FakeProc(text)
+        p.returncode = rc
+        return p
+
+    class FakeApi:
+        _settings = {"auto_retry": False, "output_dir": str(tmp_path)}
+
+        def build_download_cmd(self, job):
+            return [str(app.YTDLP or "yt-dlp"), "-f", job.get("selector") or "", "--", job["url"]]
+
+        def _tray_notify(self, title, msg):
+            noticed.append((title, msg))
+
+    mgr.api = FakeApi()
+    monkeypatch.setattr(app.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(app, "_attach_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_close_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_terminate_process", lambda p, **k: None)
+    monkeypatch.setattr(mgr, "_persist_locked", lambda: None)
+    return mgr, calls, noticed
+
+
+def test_run_job_auto_repairs_legacy_silent_selector(tmp_path, monkeypatch):
+    out_file = tmp_path / "REACH.mp4"
+    mgr, calls, noticed = _setup_fake_dl_manager(
+        tmp_path, monkeypatch, out_file,
+        [(b"SILENT-STREAM-ONLY", 0), (b"VIDEO-PLUS-AUDIO", 0)],
+    )
+    monkeypatch.setattr(app, "_media_audio_stream_present", lambda p: (
+        False if Path(p).read_bytes() == b"SILENT-STREAM-ONLY" else True
+    ) if p and Path(p).is_file() else None)
+
+    mgr._run_job("j1")
+    j = mgr.jobs["j1"]
+    assert len(calls) == 2, f"expected 1 initial run + 1 audio repair run, got {len(calls)}"
+    second_sel = calls[1][calls[1].index("-f") + 1]
+    assert "+ba" in second_sel and "height<=1072" in second_sel, second_sel
+    assert j["status"] == "done"
+    assert j["stage"] == "已自动补全音轨"
+    assert out_file.read_bytes() == b"VIDEO-PLUS-AUDIO"
+    assert not list(tmp_path.glob("*.noaudio.bak")), "silent backup must be removed after successful heal"
+    assert any("已补全音轨" in t for t, _ in noticed)
+
+
+def test_run_job_genuinely_silent_source_retries_once_and_marks_honestly(tmp_path, monkeypatch):
+    out_file = tmp_path / "silent.mp4"
+    mgr, calls, noticed = _setup_fake_dl_manager(
+        tmp_path, monkeypatch, out_file,
+        [(b"SILENT", 0), (b"STILL-SILENT", 0), (b"SHOULD-NEVER-REACH", 0)],
+    )
+    monkeypatch.setattr(app, "_media_audio_stream_present", lambda p: False if p and Path(p).is_file() else None)
+
+    mgr._run_job("j1")
+    j = mgr.jobs["j1"]
+    assert len(calls) == 2, "must never loop more than 2 attempts (1 initial + 1 repair)"
+    assert j["status"] == "done"
+    assert "无可用音轨" in j["stage"]
+    assert out_file.is_file(), "video file must still be kept for silent source"
+    assert not list(tmp_path.glob("*.noaudio.bak"))
+    assert any("源无音轨" in t for t, _ in noticed)
+
+
+def test_run_job_failed_audio_repair_restores_original_and_reports_error(tmp_path, monkeypatch):
+    out_file = tmp_path / "restore.mp4"
+    mgr, calls, _noticed = _setup_fake_dl_manager(
+        tmp_path, monkeypatch, out_file,
+        [(b"ORIGINAL-SILENT", 0), (None, 1)],
+    )
+    monkeypatch.setattr(app, "_media_audio_stream_present", lambda p: False if p and Path(p).is_file() else None)
+
+    mgr._run_job("j1")
+    j = mgr.jobs["j1"]
+    assert len(calls) == 2
+    assert j["status"] == "error", f"failed repair must not mark job done: {j['status']}"
+    assert out_file.read_bytes() == b"ORIGINAL-SILENT", "original file must be restored when repair fails"
+    assert not list(tmp_path.glob("*.noaudio.bak"))
+
+
+def test_run_job_normal_video_with_audio_does_not_re_download(tmp_path, monkeypatch):
+    out_file = tmp_path / "ok.mp4"
+    mgr, calls, _noticed = _setup_fake_dl_manager(
+        tmp_path, monkeypatch, out_file,
+        [(b"VIDEO-AND-AUDIO", 0)],
+    )
+    monkeypatch.setattr(app, "_media_audio_stream_present", lambda p: True)
+
+    mgr._run_job("j1")
+    j = mgr.jobs["j1"]
+    assert len(calls) == 1
+    assert j["status"] == "done" and j["stage"] == ""
+    assert out_file.read_bytes() == b"VIDEO-AND-AUDIO"

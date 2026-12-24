@@ -1,7 +1,9 @@
 {
-  "version": "1.4.0",
+  "version": "1.4.1",
   "published_at": "2026-12-24",
   "notes": [
+    "修复部分网站视频下载后没有声音：采用画面与声音分开发送流方式的网站，现在会自动合并音轨，不再只下到无声画面",
+    "意外无声自动补救：下载完成后若检测到成品没有声音，会自动补拉音轨重新合成一次；若原视频本身就没有声音，清晰度选项会明确标注「源无音轨」",
     "打开更快：软件启动时不再卡在检查依赖版本，主界面秒开即可直接粘贴链接",
     "下载完成后直接播放：已完成任务新增「播放」按钮，点击即可用系统默认播放器直接观看；报错详情区域新增「复制详情」按钮，反馈问题更方便",
     "记住常用下载偏好：设置中新增「默认下载模式」和「优先清晰度」，解析视频与合集时自动帮你选好最常下的模式和画质，不用每次手动切换",
@@ -12,13 +14,13 @@
     "多平台账号状态一键校验：「检查登录态」现已支持 B 站、YouTube、微博、抖音、小红书五大平台在线验证，登录有没有过期一查便知",
     "新版本更新提醒更及时：自动检查更新支持复用你配置的代理或系统代理，切回软件时也会自动检查更新；如果当时正开着其他窗口，关闭后会立刻补弹更新提示，不再漏过新版本"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.0/yt-dlp-desktop-update.zip",
-  "update_size": 21131496,
-  "sha256": "7261ddaba5e85951e8cb641cc61538f61980cbbcd4fc6b637b47ad3b25676132",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.0/yt-dlp-desktop-win64.zip",
-  "full_size": 165401612,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.0/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 127324672,
-  "installer_sha256": "1fd48bc6b1fe9a71f9de3e7772879931e9f7df89ede2af5d11ae5ae405727d05",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.1/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.1/yt-dlp-desktop-win64.zip",
+  "full_size": 0,
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.1/yt-dlp-desktop-setup-win64.exe",
+  "installer_size": 0,
+  "installer_sha256": "",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }

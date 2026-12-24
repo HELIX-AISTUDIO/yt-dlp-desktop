@@ -82,7 +82,7 @@ from core.auth import (
 )
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -796,10 +796,18 @@ def normalize_url(url):
 
 def build_qualities(info):
     formats = info.get("formats") or []
-    audio_only = [
-        f for f in formats
-        if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
-    ]
+
+    def has_audio_codec(f):
+        # yt-dlp uses 'none' for explicitly absent audio; None means unknown (common on HLS audio groups).
+        return f.get("acodec") != "none"
+
+    def is_audio_only(f):
+        vc = f.get("vcodec")
+        if not has_audio_codec(f):
+            return False
+        return vc == "none" or (vc is None and f.get("acodec") is not None)
+
+    audio_only = [f for f in formats if is_audio_only(f)]
     best_audio = None
     if audio_only:
         best_audio = max(
@@ -808,6 +816,10 @@ def build_qualities(info):
                            (a.get("filesize") or a.get("filesize_approx") or 0),
                            1 if a.get("ext") == "m4a" else 0),
         )
+    # Source has at least one audio-only stream or one progressive (audio+video) stream.
+    source_has_audio = bool(audio_only) or any(
+        has_audio_codec(f) and f.get("vcodec") not in (None, "none") for f in formats
+    )
 
     def size_of(f):
         return f.get("filesize") or f.get("filesize_approx") or 0
@@ -843,17 +855,26 @@ def build_qualities(info):
         fid_ok = bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", raw_fid))
         raw_aid = str((best_audio or {}).get("format_id") or "")
         aid_ok = bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", raw_aid))
-        has_audio = best.get("acodec") not in (None, "none")
+        has_audio = has_audio_codec(best)
         vsize = size_of(best)
         if not fid_ok:
-            selector = f"best[height<={h}]/best"
+            # 'best' only matches formats with both audio and video; use bv* only when source truly has no audio.
+            selector = (
+                f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+                if source_has_audio else f"bv*[height<={h}]/bv*"
+            )
             total = vsize
         elif has_audio:
             selector = f"{raw_fid}/best[height<={h}]/best"
             total = vsize
-        elif best_audio and aid_ok:
-            selector = f"{raw_fid}+{raw_aid}/{raw_fid}/best[height<={h}]/best"
-            total = (vsize + size_of(best_audio)) if vsize else 0
+        elif source_has_audio:
+            # Video-only format: EVERY '/' fallback must also carry audio (never bare {raw_fid}).
+            # 'best' in yt-dlp only matches progressive audio+video formats.
+            if best_audio and aid_ok:
+                selector = f"{raw_fid}+{raw_aid}/{raw_fid}+ba/best[height<={h}]/best"
+            else:
+                selector = f"{raw_fid}+ba/best[height<={h}]/best"
+            total = (vsize + size_of(best_audio)) if (best_audio and aid_ok and vsize) else vsize
         else:
             selector = f"{raw_fid}/best[height<={h}]/best"
             total = vsize
@@ -865,12 +886,15 @@ def build_qualities(info):
         parts = [f"{h}p{tag}", codec_label(best.get("vcodec")), (best.get("ext") or "").upper()]
         if total:
             parts.append("≈" + human_size(total))
+        if not source_has_audio:
+            parts.append("源无音轨")
         options.append({
             "id": f"h{h}",
             "label": " · ".join(p for p in parts if p),
             "height": h,
             "selector": selector,
             "size": int(total or 0),
+            "source_has_audio": source_has_audio,
         })
     return options
 
@@ -1083,6 +1107,56 @@ def _check_disk_space(out_dir, expected_bytes=0):
     except Exception as e:  # noqa: BLE001
         log("disk space check failed:", str(e)[:120])
         return True, 0, required
+
+
+def _find_ffprobe():
+    if FFMPEG_DIR:
+        cand = Path(FFMPEG_DIR) / ("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if cand.is_file():
+            return str(cand)
+    found = _resolve_bin("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    if found:
+        return str(found)
+    return shutil.which("ffprobe") or ""
+
+
+def _media_audio_stream_present(path):
+    """Return True (audio stream present), False (valid media with video and ZERO audio streams),
+    or None (cannot determine: missing file, ffprobe unavailable, probe failed)."""
+    try:
+        if not path:
+            return None
+        p = Path(str(path))
+        if not p.is_file() or p.stat().st_size <= 0:
+            return None
+        fp = _find_ffprobe()
+        if not fp:
+            return None
+        r = subprocess.run(
+            [fp, "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(p)],
+            capture_output=True, timeout=20, creationflags=CREATE_NO_WINDOW,
+        )
+        if r.returncode != 0:
+            return None
+        types = {ln.strip().lower() for ln in (r.stdout or b"").decode("utf-8", "replace").splitlines() if ln.strip()}
+        if "audio" in types:
+            return True
+        if "video" in types:
+            return False
+    except Exception as e:  # noqa: BLE001
+        log("audio stream probe failed:", str(e)[:100])
+    return None
+
+
+def _repair_video_selector(job):
+    """Audio-merging selector used by auto-heal when a downloaded video unexpectedly has no audio."""
+    sel = str(job.get("selector") or "")
+    q = str(job.get("quality_label") or "")
+    m = re.search(r"(\d{3,4})\s*p\b", q, re.I) or re.search(r"height<=\s*(\d{3,4})", sel, re.I)
+    h = int(m.group(1)) if m else 0
+    if 100 <= h <= 8640:
+        return f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+    return "bv*+ba/b"
 
 
 class DownloadManager:
@@ -1535,6 +1609,9 @@ class DownloadManager:
                 self.cv.notify_all()
             return
         proc = None
+        audio_bak = None
+        audio_bak_target = None
+        audio_state = ""
         try:
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
@@ -1563,93 +1640,149 @@ class DownloadManager:
                 except Exception:  # noqa: BLE001
                     pass
                 return
-            cmd = self.api.build_download_cmd(job)
-            with self.lock:
-                if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
-                    return
-                is_live = bool(job.get("is_live"))
-            log("RUN", subprocess.list2cmdline(cmd))
-            with self.lock:
-                if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
-                    return
-                job["status"] = "running"
-                job["retrying"] = False
-                job["stage"] = "正在连接直播流…" if is_live else "正在连接…"
-                job["started"] = time.time()
-            cflags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if is_live else CREATE_NO_WINDOW
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                text=True, encoding="utf-8", errors="replace", bufsize=1,
-                creationflags=cflags, env=_child_env(),
-            )
-            _attach_proc_job(proc)
-            with self.lock:
-                job["_proc"] = proc
-                need_stop = bool(job.get("_cancel") or job.get("_pause") or job.get("_remove")
-                                 or job.get("status") != "running" or self.jobs.get(jid) is not job)
-                need_live_stop = bool(job.get("_stop_live"))
-            if need_stop:
-                _terminate_process(proc)
-            elif need_live_stop:
-                threading.Thread(
-                    target=stop_live_process_gracefully,
-                    args=(proc, 5.0, _terminate_process),
-                    daemon=True,
-                ).start()
-            tail = deque(maxlen=40)
-            assert proc.stdout is not None
-            for raw in iter(proc.stdout.readline, ""):
-                with self.lock:
-                    stop_now = bool(job.get("_cancel") or job.get("_pause") or job.get("_remove"))
-                if stop_now:
-                    _terminate_process(proc)
-                    break
-                line = raw.rstrip("\r\n")
-                if not line:
-                    continue
-                tail.append(line)
-                if line.startswith("@PROG|"):
-                    parts = line.split("|")
-                    if len(parts) >= 7:
-                        pct = _to_float(parts[1])
-                        speed = parts[2].strip()
-                        eta = parts[3].strip()
-                        dl = _to_float(parts[4])
-                        tot = _to_float(parts[5]) or _to_float(parts[6])
-                        with self.lock:
-                            if pct is not None:
-                                job["percent"] = max(0.0, min(100.0, pct))
-                            job["speed"] = "" if speed in ("", "NA", "Unknown") else speed
-                            job["eta"] = "" if eta in ("", "NA", "Unknown") else eta
-                            if dl:
-                                job["downloaded"] = dl
-                            if tot:
-                                job["total"] = tot
-                            if not job.get("_stop_live"):
-                                target_stage = "正在录制直播…" if job.get("is_live") else "正在下载…"
-                                if job["stage"] != target_stage:
-                                    job["stage"] = target_stage
-                elif line.startswith("@TMP|"):
-                    parts = line.split("|")
-                    if len(parts) >= 2:
-                        # yt-dlp %(filename)s already includes the file extension.
-                        base = parts[1].strip()
-                        if base and base != "NA":
-                            with self.lock:
-                                job["_tmp_target"] = base
-                elif line.startswith("@FILE|"):
-                    p = line.split("|", 1)[1].strip()
+            for attempt_no in range(2):
+                if attempt_no > 0:
                     with self.lock:
-                        job["filepath"] = p
-                else:
-                    m = re.match(r"^\[(Merger|ExtractAudio|VideoConvertor|FixupM3u8|EmbedThumbnail|Metadata|SubtitlesConvertor|ModifyChapters|SplitChapters)\]\s*", line)
-                    if m:
+                        if self.jobs.get(jid) is not job or job.get("_remove") or job.get("_cancel") or job.get("_pause"):
+                            break
+                        job["selector"] = _repair_video_selector(job)
+                        job["percent"] = 0.0
+                        job["downloaded"] = 0
+                        job["status"] = "queued"
+                        job["stage"] = "正在补拉音轨…"
+                        self._persist_locked()
+                cmd = self.api.build_download_cmd(job)
+                with self.lock:
+                    ok_status = (job.get("status") == "queued") if attempt_no == 0 else (job.get("status") in ("queued", "running"))
+                    if self.jobs.get(jid) is not job or not ok_status or job.get("_remove") or job.get("_cancel"):
+                        return
+                    is_live = bool(job.get("is_live"))
+                log("RUN", subprocess.list2cmdline(cmd))
+                with self.lock:
+                    ok_status2 = (job.get("status") == "queued") if attempt_no == 0 else (job.get("status") in ("queued", "running"))
+                    if self.jobs.get(jid) is not job or not ok_status2 or job.get("_remove") or job.get("_cancel"):
+                        return
+                    job["status"] = "running"
+                    job["retrying"] = False
+                    job["stage"] = "正在录制直播…" if is_live else ("正在补拉音轨…" if attempt_no else "正在连接…")
+                    job["started"] = time.time()
+                cflags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if is_live else CREATE_NO_WINDOW
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
+                    creationflags=cflags, env=_child_env(),
+                )
+                _attach_proc_job(proc)
+                with self.lock:
+                    job["_proc"] = proc
+                    need_stop = bool(job.get("_cancel") or job.get("_pause") or job.get("_remove")
+                                     or job.get("status") != "running" or self.jobs.get(jid) is not job)
+                    need_live_stop = bool(job.get("_stop_live"))
+                if need_stop:
+                    _terminate_process(proc)
+                elif need_live_stop:
+                    threading.Thread(
+                        target=stop_live_process_gracefully,
+                        args=(proc, 5.0, _terminate_process),
+                        daemon=True,
+                    ).start()
+                tail = deque(maxlen=40)
+                assert proc.stdout is not None
+                for raw in iter(proc.stdout.readline, ""):
+                    with self.lock:
+                        stop_now = bool(job.get("_cancel") or job.get("_pause") or job.get("_remove"))
+                    if stop_now:
+                        _terminate_process(proc)
+                        break
+                    line = raw.rstrip("\r\n")
+                    if not line:
+                        continue
+                    tail.append(line)
+                    if line.startswith("@PROG|"):
+                        parts = line.split("|")
+                        if len(parts) >= 7:
+                            pct = _to_float(parts[1])
+                            speed = parts[2].strip()
+                            eta = parts[3].strip()
+                            dl = _to_float(parts[4])
+                            tot = _to_float(parts[5]) or _to_float(parts[6])
+                            with self.lock:
+                                if pct is not None:
+                                    job["percent"] = max(0.0, min(100.0, pct))
+                                job["speed"] = "" if speed in ("", "NA", "Unknown") else speed
+                                job["eta"] = "" if eta in ("", "NA", "Unknown") else eta
+                                if dl:
+                                    job["downloaded"] = dl
+                                if tot:
+                                    job["total"] = tot
+                                if not job.get("_stop_live"):
+                                    target_stage = "正在录制直播…" if job.get("is_live") else ("正在补拉音轨…" if attempt_no else "正在下载…")
+                                    if job["stage"] != target_stage:
+                                        job["stage"] = target_stage
+                    elif line.startswith("@TMP|"):
+                        parts = line.split("|")
+                        if len(parts) >= 2:
+                            # yt-dlp %(filename)s already includes the file extension.
+                            base = parts[1].strip()
+                            if base and base != "NA":
+                                with self.lock:
+                                    job["_tmp_target"] = base
+                    elif line.startswith("@FILE|"):
+                        p = line.split("|", 1)[1].strip()
                         with self.lock:
-                            job["stage"] = STAGE_NAMES.get(m.group(1), "正在处理…")
-                            job["percent"] = 100.0
-                            job["speed"] = ""
-                            job["eta"] = ""
-            rc = proc.wait()
+                            job["filepath"] = p
+                    else:
+                        m = re.match(r"^\[(Merger|ExtractAudio|VideoConvertor|FixupM3u8|EmbedThumbnail|Metadata|SubtitlesConvertor|ModifyChapters|SplitChapters)\]\s*", line)
+                        if m:
+                            with self.lock:
+                                job["stage"] = STAGE_NAMES.get(m.group(1), "正在处理…")
+                                job["percent"] = 100.0
+                                job["speed"] = ""
+                                job["eta"] = ""
+                rc = proc.wait()
+                if (
+                    rc == 0 and not is_live and job.get("mode") == "video"
+                    and not (job.get("_cancel") or job.get("_pause") or job.get("_remove") or job.get("_stop_live"))
+                ):
+                    with self.lock:
+                        out_file = str(job.get("filepath") or job.get("_tmp_target") or "")
+                    has_audio = _media_audio_stream_present(out_file)
+                    if has_audio is False and attempt_no == 0 and out_file and Path(out_file).is_file():
+                        try:
+                            src_p = Path(out_file)
+                            bak_p = src_p.with_name(src_p.name + ".noaudio.bak")
+                            if bak_p.exists():
+                                bak_p.unlink()
+                            os.replace(src_p, bak_p)
+                            audio_bak = bak_p
+                            audio_bak_target = str(src_p)
+                        except Exception as e:  # noqa: BLE001
+                            log("stage silent file for audio repair failed:", str(e)[:100])
+                            audio_bak = None
+                            audio_bak_target = None
+                            break
+                        with self.lock:
+                            job.pop("_tmp_target", None)
+                            job["filepath"] = ""
+                            self._persist_locked()
+                        log("video output had no audio stream, auto-repairing with audio merge selector:", jid)
+                        _close_proc_job(proc)
+                        proc = None
+                        continue
+                    if attempt_no == 1:
+                        if audio_bak is not None:
+                            try:
+                                if audio_bak.exists():
+                                    audio_bak.unlink()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            audio_bak = None
+                            audio_bak_target = None
+                        if has_audio is False:
+                            audio_state = "silent_source"
+                        elif has_audio is True:
+                            audio_state = "healed"
+                break
             notify = None
             retry_delay = 0
             with self.lock:
@@ -1693,7 +1826,14 @@ class DownloadManager:
                     job["eta"] = ""
                     job["retrying"] = False
                     job["finished"] = time.time()
-                    notify = ("下载完成", job.get("title") or "")
+                    if audio_state == "healed":
+                        job["stage"] = "已自动补全音轨"
+                        notify = ("下载完成（已补全音轨）", job.get("title") or "")
+                    elif audio_state == "silent_source":
+                        job["stage"] = "源无可用音轨（已保存画面）"
+                        notify = ("下载完成（源无音轨）", job.get("title") or "")
+                    else:
+                        notify = ("下载完成", job.get("title") or "")
                 else:
                     cls = classify_error("\n".join(tail))
                     detail = cls["detail"] or "\n".join(list(tail)[-8:])[:700]
@@ -1746,6 +1886,15 @@ class DownloadManager:
                 if not job.get("_pause") and not job.get("_cancel") and not job.get("_stop_live"):
                     self._cleanup_job_partials_locked(jid, job)
         finally:
+            if audio_bak is not None:
+                try:
+                    if audio_bak.exists() and audio_bak_target:
+                        target_p = Path(str(audio_bak_target))
+                        if target_p.exists():
+                            target_p.unlink()
+                        os.replace(audio_bak, target_p)
+                except Exception as e:  # noqa: BLE001
+                    log("restore pre-repair video failed:", str(e)[:100])
             if proc is not None and proc.poll() is None:
                 _terminate_process(proc)
             _close_proc_job(proc)
