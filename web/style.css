@@ -560,7 +560,7 @@ body[data-theme="light"] .skel::after { background: linear-gradient(90deg, trans
 .opt-disabled input { cursor: not-allowed; }
 .seg button:disabled { opacity: .38; cursor: not-allowed; }
 .field.wide { grid-column: 1 / -1; }
-.field > span { font-size: 12.5px; color: var(--muted); font-weight: 500; }
+.field > span, .field > label { font-size: 12.5px; color: var(--muted); font-weight: 500; }
 
 .kv { display: grid; grid-template-columns: 110px 1fr; row-gap: 9px; column-gap: 12px; font-size: 12.5px; margin-bottom: 14px; }
 .kv .k { color: var(--faint); }
@@ -1006,3 +1006,31 @@ body[data-side="collapsed"] .side-foot { display: none; }
 .env-details { margin-top: 8px; font-size: 12px; color: var(--muted); }
 .env-details summary { cursor: pointer; user-select: none; padding: 4px 0; }
 .env-details summary:hover { color: var(--text-2); }
+
+/* v1.4.0: strict CSP zero-inline helpers, job search, copy detail, calm retrying */
+.boot-fallback { position: fixed; inset: 0; display: grid; place-items: center; background: #141414; color: #8f8f8f; font-size: 13px; z-index: 9999; }
+.boot-error { padding: 24px; color: #f07272; font-size: 13px; }
+.login-disclaimer { margin-top: 8px; line-height: 1.6; }
+.close-card { max-width: 460px; }
+.p-dot-warn { --c: var(--warn); }
+.p-dot-ok { --c: var(--ok); }
+.section-input { width: 140px; }
+.check-tall { height: 36px; }
+.min-w-0 { min-width: 0; }
+.clamp-1 { -webkit-line-clamp: 1; }
+.wz-actions-center { justify-content: center; margin-top: 6px; }
+.mt-12 { margin-top: 12px; }
+.batch-list { max-height: 360px; }
+.bar > div.bar-fill { width: 0%; }
+.jobs-toolbar-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.job-search-wrap { display: flex; align-items: center; }
+.job-search { height: 30px; width: 170px; padding: 0 10px; font-size: 12.5px; }
+.job-card.retrying { border-color: color-mix(in srgb, var(--warn) 34%, var(--line)); }
+.job-card.retrying .job-pct { color: var(--warn-text); }
+.job-card.retrying .job-meta { color: var(--warn-text); }
+.detail-bar { display: flex; justify-content: flex-end; margin: 6px 0 4px; }
+.btn-copy-detail { height: 24px; padding: 0 9px; font-size: 11.5px; }
+.input-row { flex-wrap: wrap; }
+@media (max-width: 960px) {
+  .job-search { width: 140px; }
+}

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: https: data:; connect-src 'self' file:; object-src 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: https: data:; connect-src 'self' file:; object-src 'none'; base-uri 'none'">
 <title>yt-dlp</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -152,11 +152,16 @@
         <div class="section-side"><span class="job-summary" id="jobSummary"></span></div>
       </div>
       <div class="jobs-toolbar">
-        <div class="seg seg-sm" id="jobFilterSeg">
-          <button type="button" data-jfilter="all" class="active">全部</button>
-          <button type="button" data-jfilter="active">进行中</button>
-          <button type="button" data-jfilter="done">已完成</button>
-          <button type="button" data-jfilter="failed">失败</button>
+        <div class="jobs-toolbar-left">
+          <div class="seg seg-sm" id="jobFilterSeg">
+            <button type="button" data-jfilter="all" class="active">全部</button>
+            <button type="button" data-jfilter="active">进行中</button>
+            <button type="button" data-jfilter="done">已完成</button>
+            <button type="button" data-jfilter="failed">失败</button>
+          </div>
+          <div class="job-search-wrap">
+            <input id="jobSearch" class="input job-search" type="search" placeholder="搜索任务…" spellcheck="false" autocomplete="off" aria-label="搜索下载任务">
+          </div>
         </div>
         <div class="jobs-bulk">
           <button type="button" class="btn ghost sm" data-bulk="pause_all">暂停</button>
@@ -229,13 +234,31 @@
             <button class="btn ghost" id="btnTestCookies">测试 Cookie 文件</button>
             <span class="hint-inline" id="loginHealth"></span>
           </div>
-          <div class="hint-inline" style="margin-top:8px;line-height:1.6">“已保存”只表示识别到 Cookie 文件；只有在线校验通过的 B 站账号会显示“已验证”。应用内登录仅在登录窗口打开期间使用本机调试接口读取所选平台 Cookie，登录结束即关闭。</div>
+          <div class="hint-inline login-disclaimer">“已保存”只表示识别到 Cookie 文件；点击「检查登录态」可在线校验 B 站、YouTube、微博、抖音、小红书账号是否有效（通过后显示“已验证”）。应用内登录仅在登录窗口打开期间使用本机调试接口读取所选平台 Cookie，登录结束即关闭。</div>
           <div id="loginProfiles" class="login-profiles"></div>
         </div>
 
         <div class="card">
           <div class="card-title">下载偏好</div>
           <div class="form-grid">
+            <label class="field"><span>默认下载模式</span>
+              <select id="setPreferredMode" class="input">
+                <option value="video">视频（默认）</option>
+                <option value="audio">仅音频</option>
+                <option value="subs">仅字幕</option>
+                <option value="thumb">仅封面</option>
+              </select>
+            </label>
+            <label class="field"><span>优先清晰度</span>
+              <select id="setPreferredQuality" class="input">
+                <option value="best">最高可用画质（默认）</option>
+                <option value="2160">4K（2160p）</option>
+                <option value="1440">2K（1440p）</option>
+                <option value="1080">1080p</option>
+                <option value="720">720p</option>
+                <option value="480">480p（省流量）</option>
+              </select>
+            </label>
             <label class="field"><span>同时下载</span>
               <select id="setMaxConcurrent" class="input">
                 <option value="1">1 个</option>
@@ -279,13 +302,15 @@
             <label class="field wide"><span>文件名模板（仅文件名，不含路径/..，需含 %( 占位符）</span>
               <input id="setFilename" class="input" placeholder="%(uploader).40B - %(title).150B.%(ext)s" spellcheck="false" autocomplete="off">
             </label>
-            <label class="field wide"><span>代理（http / socks5 可选，代理密码仅保存在本机且不会随设置导出）</span>
+            <div class="field wide"><label for="setProxy">代理（http / socks5 可选，代理密码仅保存在本机且不会随设置导出）</label>
               <div class="input-row">
                 <input id="setProxy" class="input" placeholder="http://127.0.0.1:7890" spellcheck="false" autocomplete="off">
-                <button type="button" class="btn ghost sm" id="btnTestProxy">测试</button>
+                <button type="button" class="btn ghost sm" id="btnDetectProxy">读取系统代理</button>
+                <button type="button" class="btn ghost sm" id="btnTestProxy">测速</button>
                 <span class="hint-inline" id="proxyResult"></span>
               </div>
-            </label>
+            </div>
+            <label class="check"><input type="checkbox" id="setUseSystemProxy"><span>未手填代理时自动跟随 Windows 系统代理</span></label>
             <label class="check"><input type="checkbox" id="setSubtitles"><span>下载字幕</span></label>
             <label class="check"><input type="checkbox" id="setEmbedSubs"><span>字幕内嵌（需同时下载字幕）</span></label>
             <label class="check"><input type="checkbox" id="setEmbedThumb"><span>音频内嵌封面</span></label>
@@ -328,7 +353,7 @@
             </div>
             <div class="upd-notes hidden" id="appUpdateNotes"></div>
             <div class="upd-progress hidden" id="appUpdateProgress">
-              <div class="bar"><div class="bar-fill" id="appUpdateBar" style="width:0%"></div></div>
+              <div class="bar"><div class="bar-fill" id="appUpdateBar"></div></div>
               <div class="upd-sub" id="appUpdateMsg"></div>
             </div>
           </div>
@@ -377,7 +402,7 @@
 
 <!-- ==================== 关窗确认 ==================== -->
 <div id="closeModal" class="modal clip-modal hidden" aria-hidden="true">
-  <div class="clip-card" role="dialog" aria-modal="true" aria-label="下载还在进行" style="max-width:460px">
+  <div class="clip-card close-card" role="dialog" aria-modal="true" aria-label="下载还在进行">
     <div class="clip-head">
       <div class="clip-title">下载还在进行</div>
       <button class="icon-ghost" id="btnCloseX" title="取消">
@@ -439,7 +464,7 @@
       <div class="upd-pub" id="updPub"></div>
       <ul class="upd-list" id="updNotes"></ul>
       <div class="upd-progress hidden" id="updModalProgress">
-        <div class="bar"><div class="bar-fill" id="updModalBar" style="width:0%"></div></div>
+        <div class="bar"><div class="bar-fill" id="updModalBar"></div></div>
         <div class="upd-sub" id="updModalMsg"></div>
       </div>
     </div>

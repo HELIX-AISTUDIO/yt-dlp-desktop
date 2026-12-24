@@ -28,6 +28,7 @@ const state = {
   batchOpts: { quality: 'auto', mode: 'video', subs: false, sections: '' },
   speedHist: {},
   jobFilter: 'all',
+  jobQuery: '',
   updateInfo: null,
   updateChecking: false,
   updatePhase: 'idle',
@@ -243,6 +244,101 @@ function safeLogo(s) {
   const v = String(s || '').trim();
   return /^[\w.-]+\.(png|svg|webp)$/i.test(v) ? v : '';
 }
+function applyDynamicStyles(root = document) {
+  if (!root || !root.querySelectorAll) return;
+  root.querySelectorAll('[data-dot-color]').forEach((el) => {
+    const c = el.dataset.dotColor;
+    if (c) el.style.setProperty('--c', c);
+  });
+  root.querySelectorAll('[data-bar-pct]').forEach((el) => {
+    const v = Number(el.dataset.barPct);
+    if (Number.isFinite(v)) el.style.width = Math.max(0, Math.min(100, v)) + '%';
+  });
+  root.querySelectorAll('[data-spark-h]').forEach((el) => {
+    const h = Number(el.dataset.sparkH);
+    if (Number.isFinite(h)) el.style.height = Math.max(2, Math.min(20, h)) + 'px';
+  });
+}
+async function copyTextToClipboard(text) {
+  const val = String(text || '');
+  if (!val) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(val);
+      return true;
+    }
+  } catch (_) { /* fallback below */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.setAttribute('readonly', 'readonly');
+    ta.className = 'sr-copy-area';
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = !!(document.execCommand && document.execCommand('copy'));
+    ta.remove();
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
+function detailBlockHtml(cls, summaryLabel, detailText, extraAttr = '') {
+  return `<details class="${cls}"${extraAttr}><summary>${esc(summaryLabel)}</summary><div class="detail-bar"><button type="button" class="btn ghost sm btn-copy-detail" data-copy-detail="1">复制详情</button></div><pre>${esc(detailText)}</pre></details>`;
+}
+function resolvePreferredMode(hasSubs) {
+  const raw = String((state.settings && state.settings.preferred_mode) || 'video');
+  const mode = ['video', 'audio', 'subs', 'thumb'].includes(raw) ? raw : 'video';
+  if (mode === 'subs' && hasSubs === false) return 'video';
+  return mode;
+}
+function pickPreferredQualityIdx(qualities, pref) {
+  if (!Array.isArray(qualities) || !qualities.length) return 0;
+  const p = String(pref || (state.settings && state.settings.preferred_quality) || 'best');
+  if (p === 'best') return 0;
+  const target = Number(p);
+  if (!Number.isFinite(target) || target <= 0) return 0;
+  const exact = qualities.findIndex((x) => Number(x && x.height) === target);
+  if (exact >= 0) return exact;
+  let bestLeIdx = -1;
+  let bestLeH = -1;
+  qualities.forEach((x, idx) => {
+    const h = Number(x && x.height) || 0;
+    if (h > 0 && h <= target && h > bestLeH) { bestLeH = h; bestLeIdx = idx; }
+  });
+  if (bestLeIdx >= 0) return bestLeIdx;
+  let nearIdx = 0;
+  let nearDiff = Infinity;
+  qualities.forEach((x, idx) => {
+    const h = Number(x && x.height) || 0;
+    if (h > 0) {
+      const d = Math.abs(h - target);
+      if (d < nearDiff) { nearDiff = d; nearIdx = idx; }
+    }
+  });
+  return nearIdx;
+}
+function pickBatchQualityId(pref) {
+  const p = String(pref || (state.settings && state.settings.preferred_quality) || 'best');
+  if (p === '1080') return 'h1080';
+  if (p === '720') return 'h720';
+  if (p === '480') return 'h480';
+  return 'auto';
+}
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('[data-copy-detail]') : null;
+  if (!btn) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const det = btn.closest('details');
+  const pre = det ? det.querySelector('pre') : null;
+  const txt = pre ? pre.textContent : '';
+  if (!txt) { toast('没有可复制的详情', 'warn'); return; }
+  const ok = await copyTextToClipboard(txt);
+  toast(ok ? '已复制详情到剪贴板' : '复制失败，请手动选中复制', ok ? 'ok' : 'warn');
+});
 document.addEventListener('error', (e) => {
   const t = e.target;
   if (t && t.tagName === 'IMG' && t.dataset.thumbErr === '1') {
@@ -302,17 +398,36 @@ window.addEventListener('DOMContentLoaded', () => {
     if (tries > 24) {
       clearInterval(timer);
       if (!booted && !window.pywebview) {
-        document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;display:grid;place-items:center;background:#141414;color:#8f8f8f;font-size:13px;z-index:9999">未能连接到桌面后端，请通过 yt-dlp 桌面程序启动。</div>');
+        document.body.insertAdjacentHTML('beforeend', '<div class="boot-fallback">未能连接到桌面后端，请通过 yt-dlp 桌面程序启动。</div>');
       }
     }
   }, 250);
 });
 
+async function pollEnvStatusAsync() {
+  if (!state.boot || !state.boot.env_probing) return;
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 350));
+    if (!state.boot) return;
+    let st = null;
+    try { st = await api('env_status'); } catch (_) { st = null; }
+    if (!st || !st.ok) break;
+    if (st.ytdlp_version) state.boot.ytdlp_version = st.ytdlp_version;
+    if (st.ffmpeg_version) state.boot.ffmpeg_version = st.ffmpeg_version;
+    if (Array.isArray(st.runtimes)) state.boot.runtimes = st.runtimes;
+    state.boot.ytdlp_ok = !!st.ytdlp_ok;
+    state.boot.ffmpeg_ok = !!st.ffmpeg_ok;
+    state.boot.env_probing = !st.done;
+    if (welcomeOpen) renderWelcomeEnv();
+    if (st.done) break;
+  }
+}
+
 async function boot() {
   try {
     state.boot = await api('bootstrap');
   } catch (e) {
-    document.body.insertAdjacentHTML('beforeend', `<div style="padding:24px;color:#f07272;font-size:13px">初始化失败：${esc(e)}</div>`);
+    document.body.insertAdjacentHTML('beforeend', `<div class="boot-error">初始化失败：${esc(e)}</div>`);
     return;
   }
   state.settings = state.boot.settings || {};
@@ -359,6 +474,7 @@ async function boot() {
   }
   pollOnce();
   setInterval(pollOnce, 500);
+  if (state.boot.env_probing) pollEnvStatusAsync();
   if (Number(state.boot.interrupted_jobs || 0) > 0) {
     setTimeout(() => toast(`上次退出时有 ${state.boot.interrupted_jobs} 个任务已暂停，点击对应任务的「继续」可恢复下载`, 'warn'), 600);
   }
@@ -534,7 +650,7 @@ function loginState() {
 }
 function logoImg(it, cls = '') {
   const src = safeLogo(it && it.logo);
-  if (!src) return `<span class="p-dot" style="--c:${safeColor(it && it.color)}"></span>`;
+  if (!src) return `<span class="p-dot" data-dot-color="${safeColor(it && it.color)}"></span>`;
   return `<img class="logo-img ${cls}" src="logos/${esc(src)}" alt="" draggable="false">`;
 }
 function renderSideStatus() {
@@ -571,9 +687,13 @@ function renderQuickPlatforms() {
     const it = all.find((x) => x.name === name);
     if (!it) return '';
     const label = it.name === '哔哩哔哩' ? 'B站' : it.name.replace('（Twitter）', '');
-    return `<button type="button" class="hint-chip" data-quick="${esc(it.name)}" title="查看 ${esc(it.name)} 支持情况"><span class="p-dot" style="--c:${esc(it.color)}"></span><span>${esc(label)}</span></button>`;
+    return `<button type="button" class="hint-chip" data-quick="${esc(it.name)}" title="查看 ${esc(it.name)} 支持情况"><span class="p-dot" data-dot-color="${safeColor(it.color)}"></span><span>${esc(label)}</span></button>`;
   }).join('');
-  $('#quickPlatforms').innerHTML = chips;
+  const qp = $('#quickPlatforms');
+  if (qp) {
+    qp.innerHTML = chips;
+    applyDynamicStyles(qp);
+  }
   $$('#quickPlatforms [data-quick]').forEach((el) => {
     el.onclick = () => {
       switchPage('platforms');
@@ -620,7 +740,7 @@ function showParseError(res) {
   }
   const summaryLabel = action === 'hongguo' ? '说明与替代方式' : '查看技术详情';
   box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>${btns.join('')}</div>` +
-    (detail ? `<details class="alert-detail"${action === 'hongguo' ? ' open' : ''}><summary>${summaryLabel}</summary><pre>${esc(detail)}</pre></details>` : '');
+    (detail ? detailBlockHtml('alert-detail', summaryLabel, detail, action === 'hongguo' ? ' open' : '') : '');
   box.classList.remove('hidden');
   const b = $('#btnErrLogin'); if (b) b.onclick = () => openLoginWizard();
   const hg = box.querySelector('[data-err-action="hongguo-site"]');
@@ -685,7 +805,9 @@ async function doParse() {
       state.result = res;
       state.selected = new Set();
       if (res.kind === 'playlist') res.entries.forEach((_, i) => state.selected.add(i));
-      state.parseOpts = { qualityIdx: 0, mode: 'video', subs: !!state.settings.subtitles, sections: '' };
+      const prefMode = resolvePreferredMode(res.kind === 'video' ? res.has_subtitles !== false : true);
+      const prefQIdx = pickPreferredQualityIdx(res.qualities || [], state.settings.preferred_quality);
+      state.parseOpts = { qualityIdx: prefQIdx, mode: prefMode, subs: !!state.settings.subtitles, sections: '' };
       renderResult();
       const area = $('#resultArea');
       if (area && area.scrollIntoView) area.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -713,9 +835,11 @@ function renderResult() {
   if (!res) { area.innerHTML = ''; return; }
   if (res.kind === 'video') {
     area.innerHTML = videoResultHtml(res);
+    applyDynamicStyles(area);
     bindVideoEvents();
   } else {
     area.innerHTML = playlistResultHtml(res);
+    applyDynamicStyles(area);
     bindPlaylistEvents();
   }
 }
@@ -748,7 +872,7 @@ function videoResultHtml(res) {
       </div>
       <h2 class="result-title" title="${esc(res.title)}">${esc(res.title)}</h2>
       <div class="result-meta">${meta.join('')}</div>
-      ${res.login_hint ? `<div class="login-hint"><span class="p-dot" style="--c:var(--warn)"></span><span>${res.login_platform ? `未登录 ${esc(res.login_platform)}` : '未登录'} · 可解锁更高清</span><button type="button" class="link-btn" id="btnGotoLogin">一键登录</button></div>` : ''}
+      ${res.login_hint ? `<div class="login-hint"><span class="p-dot p-dot-warn"></span><span>${res.login_platform ? `未登录 ${esc(res.login_platform)}` : '未登录'} · 可解锁更高清</span><button type="button" class="link-btn" id="btnGotoLogin">一键登录</button></div>` : ''}
       <div class="opt-row">
         <div class="opt-group">
           <span class="opt-label">下载模式</span>
@@ -765,14 +889,14 @@ function videoResultHtml(res) {
         </div>
         <div class="opt-group ${mode === 'audio' || mode === 'video' ? '' : 'hidden'}" id="sectionGroup">
           <span class="opt-label">片段</span>
-          <input class="input" id="sectionInput" placeholder="00:30-02:10" value="${esc(state.parseOpts.sections || '')}" spellcheck="false" style="width:140px">
+          <input class="input section-input" id="sectionInput" placeholder="00:30-02:10" value="${esc(state.parseOpts.sections || '')}" spellcheck="false">
           <span class="field-err hidden" id="sectionErr"></span>
         </div>
         <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="subsGroup">
           <span class="opt-label">字幕</span>
           ${hasSubs
-            ? `<label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕</span></label>`
-            : '<label class="check opt-disabled" style="height:36px" title="该视频没有可用字幕"><input type="checkbox" disabled><span>无可用字幕</span></label>'}
+            ? `<label class="check check-tall"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕</span></label>`
+            : '<label class="check check-tall opt-disabled" title="该视频没有可用字幕"><input type="checkbox" disabled><span>无可用字幕</span></label>'}
         </div>
         <div class="opt-group ${mode === 'audio' ? '' : 'hidden'}" id="audioHintGroup">
           <span class="opt-label">音频格式</span>
@@ -870,14 +994,14 @@ function playlistResultHtml(res) {
   return `
   <div class="card result-card playlist-card" id="playlistCard">
     <div class="pl-head">
-      <div style="min-width:0">
+      <div class="min-w-0">
         <div class="badges">
           <span class="badge badge-plat">${logoImg(plat)}<span>${esc(plat.name)}</span></span>
           <span class="badge">合集 / 播放列表</span>
           <span class="badge">共 ${esc(res.total || res.count)} 个${res.truncated ? ` · 列出前 ${res.count} 个` : ''}</span>
           ${res.uploader ? `<span class="badge">${esc(res.uploader)}</span>` : ''}
         </div>
-        <h2 class="result-title" style="-webkit-line-clamp:1" title="${esc(res.title)}">${esc(res.title)}</h2>
+        <h2 class="result-title clamp-1" title="${esc(res.title)}">${esc(res.title)}</h2>
       </div>
     </div>
     <div class="opt-row">
@@ -896,7 +1020,7 @@ function playlistResultHtml(res) {
       </div>
       <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="subsGroup">
         <span class="opt-label">字幕</span>
-        <label class="check" style="height:36px"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕</span></label>
+        <label class="check check-tall"><input type="checkbox" id="subsChk" ${state.parseOpts.subs ? 'checked' : ''}><span>同时下载字幕</span></label>
       </div>
       <div class="result-action">
         <button type="button" class="btn ghost sm" id="btnSelAll">全选</button>
@@ -998,6 +1122,7 @@ async function queueDownload() {
     items.push({
       url: res.url, title: res.title, uploader: res.uploader, thumbnail: res.thumbnail,
       mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs && hasSubs, has_subtitles: hasSubs, sections, extractor: res.extractor,
+      is_live: !!res.is_live,
     });
   } else {
     const sel = Array.from(state.selected).sort((a, b) => a - b);
@@ -1042,13 +1167,14 @@ async function pollOnce() {
       const prev = state.prevStatus;
       const next = {};
       jobs.forEach((j) => {
-        next[j.id] = j.status;
+        const eff = (j.status === 'error' && j.retrying) ? 'retrying' : j.status;
+        next[j.id] = eff;
         const before = prev[j.id];
-        if (before && before !== j.status) {
-          if (j.status === 'done') {
+        if (before && before !== eff) {
+          if (eff === 'done') {
             const t = String(j.title || '');
             toast('下载完成：' + (t.length > 26 ? t.slice(0, 26) + '…' : t), 'ok');
-          } else if (j.status === 'error') {
+          } else if (eff === 'error') {
             toast('下载失败：' + (j.error || '未知错误'), 'err');
           }
         }
@@ -1084,38 +1210,97 @@ function updateBulkButtons(jobs) {
   $$('.jobs-bulk [data-bulk]').forEach((b) => { b.disabled = !map[b.dataset.bulk]; });
 }
 
+function cardStructSig(job) {
+  const st = job.status || '';
+  const nonRunStage = st === 'running' ? '' : (job.stage || '');
+  return [
+    job.id || '',
+    st,
+    job.retrying ? '1' : '0',
+    job.is_live ? '1' : '0',
+    job.error_action || '',
+    job.detail ? '1' : '0',
+    job.error || '',
+    job.filepath || '',
+    job.title || '',
+    job.quality_label || '',
+    job.uploader || '',
+    nonRunStage,
+  ].join('|');
+}
+
+function jobSubText(job) {
+  const st = job.status;
+  let sub = [job.quality_label, job.uploader].filter(Boolean).join(' · ');
+  if (st === 'running') sub = [sub, job.stage || (job.is_live ? '正在录制直播…' : '下载中…')].filter(Boolean).join(' · ');
+  else if (st === 'queued') sub += ' · 排队中';
+  else if (st === 'paused') sub = [sub, job.stage || '已暂停（可点击继续续传）'].filter(Boolean).join(' · ');
+  else if (st === 'done') sub = [sub, job.stage || '已完成'].filter(Boolean).join(' · ');
+  else if (st === 'canceled') sub = [sub, job.stage || '已取消'].filter(Boolean).join(' · ');
+  return sub;
+}
+
+function jobMetaHtml(job) {
+  const st = job.status;
+  const meta = [];
+  if (st === 'running') {
+    if (job.speed) meta.push(`<span>速度 ${esc(job.speed)}${sparkHtml((state.speedHist || {})[job.id] || [])}</span>`);
+    if (job.eta) meta.push(`<span>剩余 ${esc(job.eta)}</span>`);
+    if (job.total) meta.push(`<span>${humanBytes(job.downloaded || 0)} / ${humanBytes(job.total)}</span>`);
+    else if (job.downloaded) meta.push(`<span>已下载 ${humanBytes(job.downloaded)}</span>`);
+  } else if (st === 'done') {
+    const base = job.filepath ? String(job.filepath).split(/[\\/]/).pop() : '';
+    meta.push(`<span title="${esc(job.filepath || '')}">已保存：${esc(base || '文件已生成')}</span>`);
+  } else if (st === 'error') {
+    const errText = job.error || '下载失败';
+    if (job.stage) meta.push(`<span>${esc(errText)} · ${esc(job.stage)}</span>`);
+    else meta.push(`<span>${esc(errText)}</span>`);
+  } else if (st === 'queued') {
+    meta.push('<span>等待空闲下载通道…</span>');
+  }
+  return meta.join('');
+}
+
+function patchRunningCard(card, job) {
+  const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+  const pctEl = card.querySelector('.job-pct');
+  if (pctEl) pctEl.textContent = job.is_live && pct <= 0 ? '录制中' : (pct.toFixed(0) + '%');
+  const subEl = card.querySelector('.job-sub');
+  if (subEl) subEl.textContent = jobSubText(job);
+  const barEl = card.querySelector('.bar-fill');
+  if (barEl) {
+    barEl.dataset.barPct = String(pct);
+    barEl.style.width = pct + '%';
+  }
+  const metaEl = card.querySelector('.job-meta');
+  if (metaEl) {
+    metaEl.innerHTML = jobMetaHtml(job);
+    applyDynamicStyles(metaEl);
+  }
+}
+
 function renderJobs() {
   const box = $('#jobList');
   if (!box) return;
-  const openDetails = new Set();
-  $$('#jobList .job-detail[open]').forEach((d) => {
-    const card = d.closest('.job-card');
-    if (card && card.dataset.id) openDetails.add(card.dataset.id);
-  });
-  let focusInfo = null;
-  const ae = document.activeElement;
-  if (ae && box.contains(ae)) {
-    if (ae.dataset && ae.dataset.jobAction && ae.dataset.id) {
-      focusInfo = { type: 'action', id: ae.dataset.id, action: ae.dataset.jobAction };
-    } else {
-      const sum = ae.closest ? ae.closest('.job-detail > summary') : null;
-      const card = sum ? sum.closest('.job-card') : null;
-      if (sum && card && card.dataset && card.dataset.id) {
-        focusInfo = { type: 'summary', id: card.dataset.id };
-      }
-    }
-  }
   const jobs = state.jobs || [];
   const filter = state.jobFilter || 'all';
-  const matchFilter = (x) => filter === 'all' ? true
-    : filter === 'active' ? ['running', 'queued', 'paused'].includes(x.status)
-    : filter === 'done' ? x.status === 'done'
-    : x.status === 'error';
+  const query = String(state.jobQuery || '').trim().toLowerCase();
+  const matchFilter = (x) => {
+    const okF = filter === 'all' ? true
+      : filter === 'active' ? ['running', 'queued', 'paused'].includes(x.status)
+      : filter === 'done' ? x.status === 'done'
+      : x.status === 'error';
+    if (!okF) return false;
+    if (!query) return true;
+    const hay = [x.title, x.uploader, x.filepath, x.quality_label, x.extractor].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(query);
+  };
   const shown = jobs.filter(matchFilter);
   const countEl = $('#jobCount');
   if (countEl) {
-    countEl.textContent = String(filter === 'all' ? jobs.length : shown.length);
-    countEl.title = filter === 'all' ? `共 ${jobs.length} 个任务` : `当前筛选 ${shown.length} 个 · 共 ${jobs.length} 个`;
+    const filtered = filter !== 'all' || !!query;
+    countEl.textContent = String(filtered ? shown.length : jobs.length);
+    countEl.title = filtered ? `当前显示 ${shown.length} 个 · 共 ${jobs.length} 个` : `共 ${jobs.length} 个任务`;
   }
   const nav = $('#navJobs'); if (nav) nav.textContent = jobs.length ? String(jobs.length) : '';
   updateBulkButtons(jobs);
@@ -1140,10 +1325,48 @@ function renderJobs() {
     return;
   }
   if (!shown.length) {
-    box.innerHTML = '<div class="empty-inline">当前筛选下没有任务</div>';
+    box.innerHTML = `<div class="empty-inline">${query ? `没有找到包含「${esc(state.jobQuery)}」的任务` : '当前筛选下没有任务'}</div>`;
     return;
   }
+
+  // Incremental in-place DOM patch when card list & structural state are unchanged
+  const existingCards = Array.from(box.children).filter((el) => el.classList && el.classList.contains('job-card'));
+  if (existingCards.length === shown.length && existingCards.length === box.children.length) {
+    let sameStructure = true;
+    for (let i = 0; i < shown.length; i++) {
+      if (existingCards[i].dataset.id !== shown[i].id || existingCards[i].dataset.structSig !== cardStructSig(shown[i])) {
+        sameStructure = false;
+        break;
+      }
+    }
+    if (sameStructure) {
+      for (let i = 0; i < shown.length; i++) {
+        if (shown[i].status === 'running') patchRunningCard(existingCards[i], shown[i]);
+      }
+      return;
+    }
+  }
+
+  const openDetails = new Set();
+  $$('#jobList .job-detail[open]').forEach((d) => {
+    const card = d.closest('.job-card');
+    if (card && card.dataset.id) openDetails.add(card.dataset.id);
+  });
+  let focusInfo = null;
+  const ae = document.activeElement;
+  if (ae && box.contains(ae)) {
+    if (ae.dataset && ae.dataset.jobAction && ae.dataset.id) {
+      focusInfo = { type: 'action', id: ae.dataset.id, action: ae.dataset.jobAction };
+    } else {
+      const sum = ae.closest ? ae.closest('.job-detail > summary') : null;
+      const card = sum ? sum.closest('.job-card') : null;
+      if (sum && card && card.dataset && card.dataset.id) {
+        focusInfo = { type: 'summary', id: card.dataset.id };
+      }
+    }
+  }
   box.innerHTML = shown.map(jobHtml).join('');
+  applyDynamicStyles(box);
   openDetails.forEach((jid) => {
     const card = $$('#jobList .job-card').find((c) => c.dataset.id === jid);
     if (!card) return;
@@ -1164,40 +1387,23 @@ function renderJobs() {
 
 function jobHtml(job) {
   const st = job.status;
+  const retrying = st === 'error' && (!!job.retrying || (job.stage || '').includes('秒后自动重试'));
   const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
   let pctText = '—';
-  if (st === 'running') pctText = pct.toFixed(0) + '%';
+  if (st === 'running') pctText = job.is_live && pct <= 0 ? '录制中' : (pct.toFixed(0) + '%');
   else if (st === 'done') pctText = '100%';
   else if (st === 'queued') pctText = '…';
   else if (st === 'paused') pctText = '暂停';
-  else if (st === 'error') pctText = '失败';
+  else if (st === 'error') pctText = retrying ? '重试中' : '失败';
   else if (st === 'canceled') pctText = '已取消';
-  let sub = [job.quality_label, job.uploader].filter(Boolean).join(' · ');
-  if (st === 'running') sub = [sub, job.stage || '下载中…'].filter(Boolean).join(' · ');
-  else if (st === 'queued') sub += ' · 排队中';
-  else if (st === 'paused') sub = [sub, job.stage || '已暂停（可点击继续续传）'].filter(Boolean).join(' · ');
-  else if (st === 'done') sub += ' · 已完成';
-  else if (st === 'canceled') sub += ' · 已取消';
-
-  const meta = [];
-  if (st === 'running') {
-    if (job.speed) meta.push(`<span>速度 ${esc(job.speed)}${sparkHtml((state.speedHist || {})[job.id] || [])}</span>`);
-    if (job.eta) meta.push(`<span>剩余 ${esc(job.eta)}</span>`);
-    if (job.total) meta.push(`<span>${humanBytes(job.downloaded || 0)} / ${humanBytes(job.total)}</span>`);
-    else if (job.downloaded) meta.push(`<span>已下载 ${humanBytes(job.downloaded)}</span>`);
-  } else if (st === 'done') {
-    const base = job.filepath ? String(job.filepath).split(/[\\/]/).pop() : '';
-    meta.push(`<span title="${esc(job.filepath || '')}">已保存：${esc(base || '文件已生成')}</span>`);
-  } else if (st === 'error') {
-    const errText = job.error || '下载失败';
-    if (job.stage) meta.push(`<span>${esc(errText)} · ${esc(job.stage)}</span>`);
-    else meta.push(`<span>${esc(errText)}</span>`);
-  } else if (st === 'queued') {
-    meta.push('<span>等待空闲下载通道…</span>');
-  }
+  const sub = jobSubText(job);
+  const metaHtml = jobMetaHtml(job);
 
   const actions = [];
-  if (st === 'running' || st === 'queued') {
+  if (st === 'running' && job.is_live) {
+    actions.push(`<button type="button" class="btn primary sm" data-job-action="stop_live" data-id="${esc(job.id)}">停止并保存</button>`);
+    actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">取消</button>`);
+  } else if (st === 'running' || st === 'queued') {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="pause" data-id="${esc(job.id)}">暂停</button>`);
     actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">取消</button>`);
   }
@@ -1206,10 +1412,13 @@ function jobHtml(job) {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="dismiss" data-id="${esc(job.id)}">移除</button>`);
   }
   if (st === 'done') {
+    if (job.filepath) {
+      actions.push(`<button type="button" class="btn primary sm" data-job-action="play" data-id="${esc(job.id)}" data-path="${esc(job.filepath)}">播放</button>`);
+    }
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="reveal" data-id="${esc(job.id)}" data-path="${esc(job.filepath || '')}">打开文件夹</button>`);
   }
   if (st === 'error') {
-    if ((job.stage || '').includes('秒后自动重试')) {
+    if (retrying) {
       actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">停止重试</button>`);
     }
     if (job.error_action === 'login') actions.push(`<button type="button" class="btn ghost sm" data-job-action="login" data-id="${esc(job.id)}">去登录</button>`);
@@ -1222,11 +1431,12 @@ function jobHtml(job) {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="dismiss" data-id="${esc(job.id)}">移除</button>`);
   }
   const detail = (st === 'error' && job.detail)
-    ? `<details class="job-detail"><summary>查看技术详情</summary><pre>${esc(job.detail)}</pre></details>`
+    ? detailBlockHtml('job-detail', '查看技术详情', job.detail)
     : '';
   const barPct = st === 'done' ? 100 : (st === 'running' || st === 'paused') ? pct : 0;
+  const sig = cardStructSig(job);
   return `
-  <div class="job-card ${esc(st)}" data-id="${esc(job.id)}">
+  <div class="job-card ${esc(st)}${retrying ? ' retrying' : ''}" data-id="${esc(job.id)}" data-struct-sig="${esc(sig)}">
     <div class="job-thumb">${safeThumb(job.thumbnail) ? `<img src="${esc(safeThumb(job.thumbnail))}" data-thumb-err="1" alt="">` : ICON.play}</div>
     <div class="job-main">
       <div class="job-top">
@@ -1234,8 +1444,8 @@ function jobHtml(job) {
         <div class="job-pct">${pctText}</div>
       </div>
       <div class="job-sub">${esc(sub)}</div>
-      <div class="bar"><div class="bar-fill" style="width:${barPct}%"></div></div>
-      <div class="job-meta">${meta.join('')}</div>
+      <div class="bar"><div class="bar-fill" data-bar-pct="${barPct}"></div></div>
+      <div class="job-meta">${metaHtml}</div>
       ${detail}
     </div>
     <div class="job-actions">${actions.join('')}</div>
@@ -1287,7 +1497,10 @@ function bindDownload() {
     const next = state.settings.theme === 'dark' ? 'light' : 'dark';
     await setSetting('theme', next, { silent: true });
   };
-  $('#jobList').addEventListener('click', async (ev) => {
+  const jl = $('#jobList');
+  if (jl && !jl._boundJobClick) {
+    jl._boundJobClick = true;
+    jl.addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-job-action]');
     if (!btn) return;
     const id = btn.dataset.id;
@@ -1299,12 +1512,21 @@ function bindDownload() {
       } else if (action === 'pause') {
         const r = await api('pause_job', id);
         if (r && typeof r === 'object' && r.ok === false) toast(r.message || r.error || '暂停任务失败', 'err');
+      } else if (action === 'stop_live') {
+        const r = await api('stop_live_job', id);
+        if (r && typeof r === 'object' && r.ok === false) toast(r.message || r.error || '停止直播录制失败', 'err');
+        else toast('正在停止直播录制并保存已录内容…', 'info');
       } else if (action === 'resume') {
         const r = await api('resume_job', id);
         if (r && typeof r === 'object' && r.ok === false) toast(r.message || r.error || '继续任务失败', 'err');
       } else if (action === 'dismiss') {
         const r = await api('dismiss_job', id);
         if (r && typeof r === 'object' && r.ok === false) toast(r.message || r.error || '移除任务失败', 'err');
+      } else if (action === 'play') {
+        const res = await api('open_file', btn.dataset.path || '');
+        if (!res || res.ok === false) {
+          toast((res && res.message) || '无法打开文件，请使用「打开文件夹」查看', 'warn');
+        }
       } else if (action === 'reveal') {
         const res = await api('reveal_file', btn.dataset.path || '');
         if (res === false || (res && typeof res === 'object' && res.ok === false)) {
@@ -1321,7 +1543,8 @@ function bindDownload() {
       toast('操作失败：' + e, 'err');
     }
     pollOnce();
-  });
+    });
+  }
 }
 
 /* ============================================================
@@ -1354,12 +1577,15 @@ function applySettingsToUI() {
   const setVal = (id, v) => { const el = $(id); if (el) el.value = v; };
   const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
   setVal('#setOutputDir', s.output_dir || '');
+  setVal('#setPreferredMode', s.preferred_mode || 'video');
+  setVal('#setPreferredQuality', String(s.preferred_quality || 'best'));
   setVal('#setMaxConcurrent', String(s.max_concurrent || 2));
   setVal('#setFragments', String(s.fragments || 8));
   setVal('#setAudioFormat', s.audio_format || 'mp3');
   setVal('#setTheme', s.theme === 'dark' ? 'dark' : 'light');
   setVal('#setProxy', s.proxy || '');
   const pr = $('#setProxy'); if (pr) pr.classList.remove('invalid');
+  setChk('#setUseSystemProxy', !!s.use_system_proxy);
   setVal('#setRateLimit', s.rate_limit || '');
   setVal('#setSubLangs', s.sub_langs || 'zh.*,en.*');
   setVal('#setFilename', s.filename_template || '');
@@ -1526,6 +1752,7 @@ function renderWizard() {
       <p class="wz-desc">选择要登录的平台</p>
       ${ls.active ? `<div class="wz-note info">当前已启用登录态：<b>${esc(ls.title.replace('已登录 · ', ''))}</b>。重新登录一次可以刷新登录状态。</div>` : ''}
       <div class="wz-grid">${targets.map((it) => `<button type="button" class="wz-plat ${isLoggedInPlatform(it.name) ? 'on' : ''}" data-plat="${esc(it.name)}"><span class="wz-plat-logo">${logoImg(it)}</span><span class="wz-plat-name">${esc(it.name)}</span>${isLoggedInPlatform(it.name) ? '<span class="wz-on" title="已登录"></span>' : ''}</button>`).join('')}</div>`;
+    applyDynamicStyles(body);
     foot.innerHTML = wizFootDefault();
     $$('#wizardBody .wz-plat').forEach((b) => {
       b.onclick = () => startEmbeddedLogin(b.dataset.plat);
@@ -1663,9 +1890,9 @@ function renderWizard() {
         <div class="ok-badge">${ICON.check}</div>
         <div class="wz-title">${r.unverified ? 'cookies.txt 已读取（未在线验证）' : '登录成功'}</div>
         <p class="wz-desc">${esc(r.message || '登录成功')}</p>
-        ${src ? `<div class="wz-src"><span class="p-dot" style="--c:var(--ok)"></span>${esc(src)}${esc(cookieTxt)}</div>` : ''}
+        ${src ? `<div class="wz-src"><span class="p-dot p-dot-ok"></span>${esc(src)}${esc(cookieTxt)}</div>` : ''}
         <div class="wz-hint">登录态只保存在本机；退出浏览器或重启软件后依然有效，随时可以在「设置」里退出登录。</div>
-        <div class="wz-actions" style="justify-content:center;margin-top:6px"><button type="button" class="btn primary" id="wzDone">完成</button></div>
+        <div class="wz-actions wz-actions-center"><button type="button" class="btn primary" id="wzDone">完成</button></div>
       </div>`;
     $('#wzDone').onclick = () => finishWizardAndRefresh();
     return;
@@ -2047,7 +2274,9 @@ function renderPlatforms() {
     html.push(`<div class="group-title">${esc(g.name)}<span class="group-count">${items.length} 个${q ? '匹配' : ''}</span></div>`);
     html.push(`<div class="plat-grid">${items.map(platCardHtml).join('')}</div>`);
   });
-  $('#platformGroups').innerHTML = html.join('') || `<div class="card"><div class="empty-state">没有找到匹配「${esc(state.platformFilter)}」的平台</div></div>`;
+  const pg = $('#platformGroups');
+  pg.innerHTML = html.join('') || `<div class="card"><div class="empty-state">没有找到匹配「${esc(state.platformFilter)}」的平台</div></div>`;
+  applyDynamicStyles(pg);
   $$('#platformGroups [data-open-url]').forEach((b) => {
     b.onclick = () => { if (b.dataset.openUrl) api('open_url', b.dataset.openUrl); };
   });
@@ -2186,7 +2415,12 @@ async function runBatchFromText(text) {
   }
   $('#parseError').classList.add('hidden');
   state.result = null; renderResult();
-  state.batchOpts = { quality: 'auto', mode: 'video', subs: !!state.settings.subtitles, sections: '' };
+  state.batchOpts = {
+    quality: pickBatchQualityId(state.settings.preferred_quality),
+    mode: resolvePreferredMode(true),
+    subs: !!state.settings.subtitles,
+    sections: '',
+  };
   state.batch = {
     items: r.urls.map((u) => ({ url: u, status: 'pending', data: null, error: '', detail: '', errorKind: '', checked: false, token: '' })),
     busy: true, canceled: false, total: r.urls.length, truncated: !!r.truncated, grandTotal: Number(r.total) || r.urls.length,
@@ -2349,7 +2583,7 @@ function renderBatch(rebuildControls = false) {
       const detailText = String(it.detail || '').trim();
       sub = formatBatchErrorText(it.error, detailText);
       if (detailText) {
-        detailHtml = `<details class="batch-err-detail" data-bidx="${i}"><summary>查看技术详情</summary><pre>${esc(detailText)}</pre></details>`;
+        detailHtml = detailBlockHtml('batch-err-detail', '查看技术详情', detailText, ` data-bidx="${i}"`);
       }
       if (it.kind === 'playlist') {
         rowActions = `<div class="pl-row-actions"><button type="button" class="btn ghost sm" data-batch-open="${i}">单条打开</button></div>`;
@@ -2397,7 +2631,7 @@ function renderBatch(rebuildControls = false) {
         <button type="button" class="btn ghost sm" id="btnBatchClose" ${b.busy ? 'disabled' : ''}>清空</button>
       </div>
     </div>
-    <div class="opt-row" style="margin-top:12px">
+    <div class="opt-row mt-12">
       <div class="opt-group">
         <span class="opt-label">下载模式</span>
         <select class="input" id="batchMode">
@@ -2413,19 +2647,19 @@ function renderBatch(rebuildControls = false) {
       </div>
       <div class="opt-group ${bo.mode === 'video' || bo.mode === 'audio' ? '' : 'hidden'}" id="batchSectionGroup">
         <span class="opt-label">片段</span>
-        <input class="input" id="batchSection" placeholder="00:30-02:10" value="${esc(bo.sections || '')}" spellcheck="false" style="width:140px">
+        <input class="input section-input" id="batchSection" placeholder="00:30-02:10" value="${esc(bo.sections || '')}" spellcheck="false">
         <span class="field-err hidden" id="batchSectionErr"></span>
       </div>
       <div class="opt-group ${bo.mode === 'video' ? '' : 'hidden'}" id="batchSubsGroup">
         <span class="opt-label">字幕</span>
-        <label class="check" style="height:36px"><input type="checkbox" id="batchSubs" ${bo.subs ? 'checked' : ''}><span>同时下载字幕</span></label>
+        <label class="check check-tall"><input type="checkbox" id="batchSubs" ${bo.subs ? 'checked' : ''}><span>同时下载字幕</span></label>
       </div>
       <div class="result-action">
         <button type="button" class="btn primary big" id="btnBatchDownload" ${dlUi.disabled ? 'disabled' : ''}${dlUi.title ? ` title="${esc(dlUi.title)}"` : ''}>${esc(dlUi.label)}</button>
       </div>
     </div>
     <div class="batch-subs-hint ${dlUi.hint ? '' : 'hidden'}" id="batchSubsHint">${esc(dlUi.hint)}</div>
-    <div class="pl-list" id="batchList" style="max-height:360px">${rows}</div>
+    <div class="pl-list batch-list" id="batchList">${rows}</div>
   </div>`;
   if (partial && existingCard) {
     // Keep the existing opt-row DOM nodes (and their focus/caret/open dropdowns) untouched.
@@ -2961,15 +3195,28 @@ function bindUpdateUI() {
    ============================================================ */
 function bindJobTools() {
   const seg = $('#jobFilterSeg');
-  if (seg) seg.addEventListener('click', (e) => {
-    const b = e.target.closest('button');
-    if (!b) return;
-    state.jobFilter = b.dataset.jfilter || 'all';
-    $$('#jobFilterSeg button').forEach((x) => x.classList.toggle('active', x === b));
-    renderJobs();
-  });
+  if (seg && !seg._boundFilter) {
+    seg._boundFilter = true;
+    seg.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      state.jobFilter = b.dataset.jfilter || 'all';
+      $$('#jobFilterSeg button').forEach((x) => x.classList.toggle('active', x === b));
+      renderJobs();
+    });
+  }
+  const js = $('#jobSearch');
+  if (js && !js._boundSearch) {
+    js._boundSearch = true;
+    js.addEventListener('input', () => {
+      state.jobQuery = js.value || '';
+      renderJobs();
+    });
+  }
   const bar = document.querySelector('.jobs-toolbar');
-  if (bar) bar.addEventListener('click', async (e) => {
+  if (bar && !bar._boundBulk) {
+    bar._boundBulk = true;
+    bar.addEventListener('click', async (e) => {
     const b = e.target.closest('[data-bulk]');
     if (!b || b.disabled) return;
     let r = null;
@@ -2983,7 +3230,8 @@ function bindJobTools() {
     const label = { pause_all: '已暂停', resume_all: '已继续', retry_failed: '已重新排队', clear_failed: '已清除失败任务', clear_canceled: '已清除已取消任务', clear_finished: '已清除完成任务' }[b.dataset.bulk] || '已处理';
     if (n) toast(`${label} ${n} 个`, 'ok');
     pollOnce();
-  });
+    });
+  }
 }
 
 /* ---------- in-app confirmation dialog ---------- */
@@ -3176,6 +3424,8 @@ function bindExtraSettings() {
     const el = $(id);
     if (el) el.onchange = () => setSetting(key, el.value || fallback || '', { silent: false });
   };
+  setSelChange('#setPreferredMode', 'preferred_mode', 'video');
+  setSelChange('#setPreferredQuality', 'preferred_quality', 'best');
   setSelChange('#setRateLimit', 'rate_limit', '');
   const ft = $('#setFilename');
   if (ft) ft.onchange = () => setSetting('filename_template', ft.value.trim() || '%(uploader).40B - %(title).150B.%(ext)s', { silent: false });
@@ -3185,15 +3435,32 @@ function bindExtraSettings() {
     const el = $(id);
     if (el) el.onchange = () => setSetting(key, el.checked, { silent: false });
   };
+  chk('#setUseSystemProxy', 'use_system_proxy');
   chk('#setAutoRetry', 'auto_retry');
   chk('#setEmbedSubs', 'embed_subs');
+  const dp = $('#btnDetectProxy');
+  if (dp) dp.onclick = async () => {
+    const out = $('#proxyResult');
+    let r = null;
+    try { r = await api('detect_system_proxy'); } catch (e) { r = { ok: false, message: '读取失败：' + e }; }
+    if (r && r.ok && r.proxy) {
+      const inp = $('#setProxy');
+      if (inp) { inp.value = r.proxy; inp.classList.remove('invalid'); }
+      const saved = await setSetting('proxy', r.proxy, { silent: true });
+      if (out) { out.className = 'hint-inline ok'; out.textContent = r.message || ('已填入 ' + r.proxy); }
+      if (saved) toast('已读取并填入系统代理', 'ok');
+    } else {
+      if (out) { out.className = 'hint-inline'; out.textContent = (r && r.message) || '未检测到系统代理'; }
+      toast((r && r.message) || '未检测到正在启用的 Windows 系统代理', 'warn');
+    }
+  };
   const tp = $('#btnTestProxy');
   if (tp) tp.onclick = async () => {
     const out = $('#proxyResult');
-    if (out) { out.className = 'hint-inline'; out.textContent = '测试中…'; }
+    if (out) { out.className = 'hint-inline'; out.textContent = '双路测速中…'; }
     let r = null;
     const draft = (($('#setProxy') || {}).value || '').trim();
-    try { r = await api('test_proxy', draft); } catch (e) { r = null; }
+    try { r = await api('test_proxy', draft ? draft : null); } catch (e) { r = null; }
     if (out) {
       out.className = 'hint-inline ' + (r && r.ok ? 'ok' : 'err');
       out.textContent = (r && r.message) || '测试失败';
@@ -3309,7 +3576,7 @@ function parseSpeedText(s) {
 function sparkHtml(arr) {
   if (!arr || arr.length < 2) return '';
   const max = Math.max.apply(null, arr.concat([1]));
-  const bars = arr.slice(-22).map((v) => `<i style="height:${Math.max(2, Math.round((v / max) * 14))}px"></i>`).join('');
+  const bars = arr.slice(-22).map((v) => `<i data-spark-h="${Math.max(2, Math.round((v / max) * 14))}"></i>`).join('');
   return `<span class="spark" title="最近下载速度趋势">${bars}</span>`;
 }
 
