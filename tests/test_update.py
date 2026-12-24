@@ -593,3 +593,236 @@ def test_default_output_dir_prefers_user_downloads_with_fallback(tmp_path, monke
     monkeypatch.setattr(app, "_windows_downloads_dir", lambda: bad_home / "Downloads")
     d2 = app._default_output_dir()
     assert d2 != bad_home / "Downloads" / "yt-dlp" and d2.name == "downloads"
+
+
+# ============================================================
+# v1.4.0: Update check / download reuse configured or system proxy with direct fallback
+# ============================================================
+
+
+def test_update_proxy_candidates_order_dedup_and_validation(dummy_api, monkeypatch):
+    monkeypatch.setattr(app, "_get_system_proxy", lambda: "http://127.0.0.1:7897")
+    dummy_api._settings.update({"proxy": "http://127.0.0.1:7890", "use_system_proxy": False})
+    assert dummy_api._update_proxy_candidates() == [
+        "http://127.0.0.1:7890", "http://127.0.0.1:7897", "",
+    ]
+
+    dummy_api._settings["proxy"] = "http://127.0.0.1:7897"
+    assert dummy_api._update_proxy_candidates() == ["http://127.0.0.1:7897", ""]
+
+    # No explicit proxy & use_system_proxy False: still reuses active Windows system proxy before direct.
+    dummy_api._settings["proxy"] = ""
+    assert dummy_api._update_proxy_candidates() == ["http://127.0.0.1:7897", ""]
+
+    monkeypatch.setattr(app, "_get_system_proxy", lambda: "")
+    dummy_api._settings["proxy"] = "not a valid proxy"
+    assert dummy_api._update_proxy_candidates() == [""]
+
+
+def test_check_update_reuses_proxy_then_falls_back_direct_and_restores_ctx(dummy_api, monkeypatch):
+    dummy_api._settings["proxy"] = "http://user:secretpw@127.0.0.1:7890"
+    monkeypatch.setattr(app, "_get_system_proxy", lambda: "")
+    seen = []
+
+    def fake_manifest():
+        p = app._active_update_proxy()
+        seen.append(p)
+        if p:
+            return None, "proxy unreachable"
+        return _manifest(), "direct-src"
+
+    monkeypatch.setattr(app, "_fetch_update_manifest", fake_manifest)
+    res = dummy_api.check_update(True)
+    assert res["ok"] is True and res["has_update"] is True and res["source"] == "direct-src"
+    assert seen == ["http://user:secretpw@127.0.0.1:7890", ""]
+    assert app._active_update_proxy() == "", "proxy context must be reset after check_update"
+
+
+def test_check_update_success_via_proxy_does_not_retry_direct(dummy_api, monkeypatch):
+    dummy_api._settings["proxy"] = "http://127.0.0.1:7890"
+    monkeypatch.setattr(app, "_get_system_proxy", lambda: "")
+    seen = []
+
+    def fake_manifest():
+        seen.append(app._active_update_proxy())
+        return _manifest(), "proxy-src"
+
+    monkeypatch.setattr(app, "_fetch_update_manifest", fake_manifest)
+    res = dummy_api.check_update(False)
+    assert res["ok"] is True and res["source"] == "proxy-src"
+    assert seen == ["http://127.0.0.1:7890"]
+    assert app._active_update_proxy() == ""
+
+
+def test_update_worker_download_falls_back_from_proxy_to_direct(dummy_api, api_env, monkeypatch):
+    import hashlib
+    dummy_api._settings["proxy"] = "http://127.0.0.1:7890"
+    monkeypatch.setattr(app, "_get_system_proxy", lambda: "")
+    data = _zip_bytes("9.9.0")
+    sha = hashlib.sha256(data).hexdigest()
+    man = _manifest(update_size=len(data), sha256=sha)
+    attempts = []
+
+    def fake_dl(url, progress=None, timeout=480, expected_size=0):
+        p = app._active_update_proxy()
+        attempts.append(p)
+        if p:
+            raise RuntimeError("proxy tunnel failed")
+        if progress:
+            progress(len(data), len(data))
+        return data
+
+    monkeypatch.setattr(app, "_http_download", fake_dl)
+    monkeypatch.setattr(app, "_fetch_update_manifest", lambda: (man, "test"))
+    app.Api._update_worker(dummy_api)
+    assert dummy_api._update_state["phase"] == "ready", dummy_api._update_state
+    assert attempts == ["http://127.0.0.1:7890", ""]
+    assert app._active_update_proxy() == ""
+
+
+def test_update_worker_download_all_fail_keeps_error_message_and_redacts(dummy_api, api_env, monkeypatch):
+    dummy_api._settings["proxy"] = "http://bob:SuperSecret@127.0.0.1:7890"
+    monkeypatch.setattr(app, "_get_system_proxy", lambda: "")
+
+    def fail_dl(url, progress=None, timeout=480, expected_size=0):
+        raise RuntimeError("tunnel failed via http://bob:SuperSecret@127.0.0.1:7890")
+
+    monkeypatch.setattr(app, "_http_download", fail_dl)
+    monkeypatch.setattr(app, "_fetch_update_manifest", lambda: (_manifest(), "test"))
+    app.Api._update_worker(dummy_api)
+    st = dummy_api._update_state
+    assert st["phase"] == "error"
+    assert st["message"].startswith("下载更新包失败：")
+    assert "SuperSecret" not in st["message"]
+
+
+def test_update_worker_manifest_fetch_falls_back_to_direct_when_uncached(dummy_api, api_env, monkeypatch):
+    import hashlib
+    dummy_api._settings["proxy"] = "http://127.0.0.1:7890"
+    monkeypatch.setattr(app, "_get_system_proxy", lambda: "")
+    data = _zip_bytes("9.9.0")
+    man = _manifest(update_size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    seen = []
+
+    def fake_manifest():
+        p = app._active_update_proxy()
+        seen.append(p)
+        if p:
+            return None, "proxy failed"
+        return man, "direct"
+
+    monkeypatch.setattr(app, "_fetch_update_manifest", fake_manifest)
+    monkeypatch.setattr(app, "_http_download", lambda url, progress=None, timeout=480, expected_size=0: data)
+    app.Api._update_worker(dummy_api)
+    assert dummy_api._update_state["phase"] == "ready", dummy_api._update_state
+    assert seen == ["http://127.0.0.1:7890", ""]
+    assert app._active_update_proxy() == ""
+
+
+def test_curl_and_probe_pass_proxy_via_stdin_config_not_argv(monkeypatch):
+    from types import SimpleNamespace
+    valid_url = f"https://github.com/{app.UPDATE_REPO}/releases/download/v9.9.0/yt-dlp-desktop-update.zip"
+    proxy = "http://bob:TopSecret99@127.0.0.1:7890"
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((list(cmd), dict(kw)))
+        out = b"302" if "-I" in cmd else b'{"ok":1}'
+        return SimpleNamespace(returncode=0, stdout=out, stderr=b"")
+
+    monkeypatch.setattr(app, "_curl_exe", lambda: "curl.exe")
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+
+    # Direct call without scope: no --config, no stdin payload.
+    assert app._curl_bytes("https://example.test/a", timeout=7) == b'{"ok":1}'
+    cmd0, kw0 = calls[-1]
+    assert "--config" not in cmd0 and "input" not in kw0
+
+    with app._update_proxy_scope(proxy):
+        assert app._active_update_proxy() == proxy
+        assert app._curl_bytes("https://example.test/a", timeout=7) == b'{"ok":1}'
+        cmd1, kw1 = calls[-1]
+        assert "--config" in cmd1 and "-" in cmd1
+        assert b"proxy = " in kw1.get("input", b"") and b"TopSecret99" in kw1["input"]
+        assert all("TopSecret99" not in a and "bob" not in a for a in cmd1), "proxy creds must never appear on argv"
+
+        assert app._probe_update_url_reachable(valid_url) is True
+        cmd2, kw2 = calls[-1]
+        assert "-I" in cmd2 and "-L" not in cmd2 and "--config" in cmd2
+        assert b"TopSecret99" in kw2.get("input", b"")
+        assert all("TopSecret99" not in a and "bob" not in a for a in cmd2)
+
+    # Context restored -> subsequent direct fetch does not inherit proxy.
+    assert app._active_update_proxy() == ""
+    app._curl_bytes("https://example.test/a", timeout=7)
+    cmd3, kw3 = calls[-1]
+    assert "--config" not in cmd3 and "input" not in kw3
+
+
+def test_urllib_bytes_uses_proxy_handler_for_http_and_skips_urllib_for_socks(monkeypatch):
+    opener_calls = []
+    urlopen_calls = []
+
+    class _FakeResp:
+        status = 200
+        headers = {}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): return b"payload"
+
+    class _FakeOpener:
+        def open(self, req, timeout=4): return _FakeResp()
+
+    def fake_build(*handlers):
+        opener_calls.append(handlers)
+        return _FakeOpener()
+
+    monkeypatch.setattr(app.urllib.request, "build_opener", fake_build)
+    monkeypatch.setattr(app.urllib.request, "urlopen", lambda req, timeout=4: (urlopen_calls.append(req) or _FakeResp()))
+
+    with app._update_proxy_scope("http://127.0.0.1:7890"):
+        assert app._urllib_bytes("https://example.test/m") == b"payload"
+        assert len(opener_calls) == 1
+        ph = opener_calls[0][0]
+        assert getattr(ph, "proxies", {}).get("https") == "http://127.0.0.1:7890"
+        assert urlopen_calls == []
+
+    # socks5 proxy cannot be handled by urllib ProxyHandler -> falls back to urlopen (curl already handles socks5).
+    with app._update_proxy_scope("socks5://127.0.0.1:1080"):
+        assert app._urllib_bytes("https://example.test/m") == b"payload"
+        assert len(urlopen_calls) == 1
+
+
+def test_http_download_urllib_fallback_honors_proxy_and_direct(api_env, monkeypatch):
+    monkeypatch.setattr(app, "_curl_exe", lambda: "")
+    valid_url = f"https://github.com/{app.UPDATE_REPO}/releases/download/v9.9.0/yt-dlp-desktop-update.zip"
+    payload = b"PK\x03\x04fake-update-zip-bytes"
+    seen = []
+
+    class _Resp:
+        headers = {"Content-Length": str(len(payload))}
+        def __init__(self): self.off = 0
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n):
+            chunk = payload[self.off:self.off + n]
+            self.off += len(chunk)
+            return chunk
+
+    class _Opener:
+        def open(self, req, timeout=25):
+            seen.append(("proxy-opener", req.full_url, timeout))
+            return _Resp()
+
+    monkeypatch.setattr(app.urllib.request, "build_opener", lambda *h: (seen.append(("build_opener", len(h))) or _Opener()))
+    monkeypatch.setattr(app.urllib.request, "urlopen", lambda req, timeout=25: (seen.append(("urlopen", req.full_url, timeout)) or _Resp()))
+
+    with app._update_proxy_scope("http://127.0.0.1:7890"):
+        got = app._http_download(valid_url, timeout=10, expected_size=len(payload))
+        assert got == payload
+    assert any(item[0] == "proxy-opener" for item in seen)
+
+    seen.clear()
+    got2 = app._http_download(valid_url, timeout=10, expected_size=len(payload))
+    assert got2 == payload
+    assert seen == [("urlopen", valid_url, 25)], f"direct download must use urlopen, got {seen}"

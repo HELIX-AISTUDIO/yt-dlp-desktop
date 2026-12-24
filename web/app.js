@@ -35,6 +35,9 @@ const state = {
   updateState: null,
   updPoll: null,
   updModalOpen: false,
+  lastUpdateCheckAt: 0,
+  pendingUpdateModal: null,
+  autoNotifiedVersion: '',
 };
 
 const modalStack = [];
@@ -150,6 +153,9 @@ function popModal(m) {
   m.style.zIndex = '';
   syncModalStackZ();
   restoreModalFocus(m);
+  if (modalStack.length === 0 && typeof flushPendingUpdateModal === 'function') {
+    flushPendingUpdateModal();
+  }
 }
 
 const SUPPORTED_VIDEO_HOSTS = [
@@ -381,7 +387,7 @@ function toastThrottled(msg, type) {
    ============================================================ */
 let booted = false;
 function tryBoot() {
-  if (booted) return;
+  if (booted || state.boot) return;
   if (window.pywebview && window.pywebview.api) {
     booted = true;
     boot();
@@ -420,6 +426,14 @@ async function pollEnvStatusAsync() {
     state.boot.env_probing = !st.done;
     if (welcomeOpen) renderWelcomeEnv();
     if (st.done) break;
+  }
+}
+
+function maybeCheckUpdateOnResume() {
+  if (state.settings.auto_check_update === false || state.updateChecking || updatePhaseActive()) return;
+  if (document.visibilityState === 'hidden') return;
+  if (Date.now() - Number(state.lastUpdateCheckAt || 0) >= 15 * 60 * 1000) {
+    checkAppUpdate(false);
   }
 }
 
@@ -467,11 +481,16 @@ async function boot() {
     setTimeout(() => { if (!anyModalOpen()) openWelcome(); }, 950);
   }
   if (state.settings.auto_check_update !== false) {
+    state.lastUpdateCheckAt = Date.now();
     setTimeout(() => { checkAppUpdate(false); }, 2000);
-    setInterval(() => {
-      if (state.settings.auto_check_update !== false && !anyModalOpen() && !updatePhaseActive()) checkAppUpdate(false);
-    }, 6 * 3600 * 1000);
   }
+  setInterval(() => {
+    if (state.settings.auto_check_update !== false && !state.updateChecking && !updatePhaseActive()) checkAppUpdate(false);
+  }, 30 * 60 * 1000);
+  window.addEventListener('focus', maybeCheckUpdateOnResume);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') maybeCheckUpdateOnResume();
+  });
   pollOnce();
   setInterval(pollOnce, 500);
   if (state.boot.env_probing) pollEnvStatusAsync();
@@ -3028,12 +3047,40 @@ function renderUpdateSection() {
 
 function openUpdateModal(info) {
   if (info) state.updateInfo = info;
+  const eff = info || state.updateInfo;
+  state.pendingUpdateModal = null;
+  if (eff && eff.latest) state.autoNotifiedVersion = eff.latest;
   state.updModalOpen = true;
   const title = $('#updModalTitle');
-  if (title) title.textContent = `发现新版本 v${(info && info.latest) || ''}`;
-  renderUpdateModalBody(info || state.updateInfo);
+  if (title) title.textContent = `发现新版本 v${(eff && eff.latest) || ''}`;
+  renderUpdateModalBody(eff);
   const m = $('#updateModal');
   pushModal(m, $('#btnUpdNow'));
+}
+
+let pendingUpdateTimer = null;
+function flushPendingUpdateModal() {
+  const pending = state.pendingUpdateModal;
+  if (!pending) return;
+  const ver = String(pending.latest || '');
+  if (!pending.has_update || !ver || state.settings.update_skipped_version === ver || state.autoNotifiedVersion === ver) {
+    state.pendingUpdateModal = null;
+    return;
+  }
+  if (anyModalOpen() || updatePhaseActive() || pendingUpdateTimer) return;
+  pendingUpdateTimer = setTimeout(() => {
+    pendingUpdateTimer = null;
+    const p = state.pendingUpdateModal;
+    if (!p || !p.has_update) return;
+    const pv = String(p.latest || '');
+    if (!pv || state.settings.update_skipped_version === pv || state.autoNotifiedVersion === pv) {
+      state.pendingUpdateModal = null;
+      return;
+    }
+    if (anyModalOpen() || updatePhaseActive()) return;
+    state.pendingUpdateModal = null;
+    openUpdateModal(p);
+  }, 350);
 }
 
 function closeUpdateModal(permanent) {
@@ -3051,6 +3098,7 @@ function closeUpdateModal(permanent) {
 async function checkAppUpdate(manual) {
   if (state.updateChecking || updatePhaseActive()) return;
   state.updateChecking = true;
+  state.lastUpdateCheckAt = Date.now();
   renderUpdateSection();
   let res = null;
   try { res = await api('check_update', !!manual); } catch (e) { res = { ok: false, message: '检查更新失败：' + e }; }
@@ -3061,7 +3109,19 @@ async function checkAppUpdate(manual) {
     renderUpdateSection();
     if (manual) toast(res.has_update ? `发现新版本 v${res.latest}` : `已是最新版本 v${res.current}`, 'ok');
     const skipped = state.settings.update_skipped_version === res.latest;
-    if (res.has_update && (manual || (!skipped && !anyModalOpen()))) openUpdateModal(res);
+    const alreadyNotified = !!(res.latest && state.autoNotifiedVersion === res.latest);
+    if (res.has_update) {
+      if (manual) {
+        openUpdateModal(res);
+      } else if (!skipped && !alreadyNotified) {
+        if (!anyModalOpen()) openUpdateModal(res);
+        else state.pendingUpdateModal = res;
+      } else if (skipped) {
+        state.pendingUpdateModal = null;
+      }
+    } else {
+      state.pendingUpdateModal = null;
+    }
   } else {
     state.updateInfo = res;
     renderUpdateSection();

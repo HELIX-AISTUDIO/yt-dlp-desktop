@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import ctypes
 try:
     import ctypes.wintypes as _wintypes
@@ -2465,21 +2466,51 @@ def _is_primary_manifest_url(url):
     return str(url or "").strip() == f"https://github.com/{UPDATE_REPO}/releases/latest/download/version.json"
 
 
+_UPDATE_PROXY_CTX = contextvars.ContextVar("yt_dlp_update_proxy", default="")
+
+
+@contextlib.contextmanager
+def _update_proxy_scope(proxy):
+    token = _UPDATE_PROXY_CTX.set(str(proxy or "").strip())
+    try:
+        yield
+    finally:
+        _UPDATE_PROXY_CTX.reset(token)
+
+
+def _active_update_proxy():
+    p = str(_UPDATE_PROXY_CTX.get() or "").strip()
+    return p if p and _valid_proxy_url(p) else ""
+
+
+def _curl_proxy_cfg_bytes(proxy):
+    escaped = str(proxy or "").strip().replace("\\", "\\\\").replace('"', '\\"')
+    return f'proxy = "{escaped}"\nnoproxy = ""\n'.encode("utf-8")
+
+
+def _urllib_proxy_handler(proxy):
+    if proxy and re.match(r"^https?://", proxy, re.I):
+        return urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    return None
+
+
 def _probe_update_url_reachable(url, timeout=5):
     """Lightweight HEAD reachability check for update_url without following external redirects.
     Returns True (2xx/3xx confirmed), False (explicit 404/410 missing asset), or None (network inconclusive)."""
     if not _valid_update_url(url):
         return False
+    proxy = _active_update_proxy()
     curl = _curl_exe()
     if curl:
         try:
-            p = subprocess.run(
-                [curl, "-sS", "-I", "--proto", "=https",
-                 "--connect-timeout", "3", "--max-time", str(max(3, min(timeout, 6))),
-                 "-o", os.devnull, "-w", "%{http_code}",
-                 "-A", f"yt-dlp-desktop/{APP_VERSION}", url],
-                capture_output=True, timeout=timeout + 4, creationflags=CREATE_NO_WINDOW,
-            )
+            cmd = [curl, "-sS", "-I", "--proto", "=https",
+                   "--connect-timeout", "3", "--max-time", str(max(3, min(timeout, 6)))]
+            run_kw = {"capture_output": True, "timeout": timeout + 4, "creationflags": CREATE_NO_WINDOW}
+            if proxy:
+                cmd += ["--config", "-"]
+                run_kw["input"] = _curl_proxy_cfg_bytes(proxy)
+            cmd += ["-o", os.devnull, "-w", "%{http_code}", "-A", f"yt-dlp-desktop/{APP_VERSION}", url]
+            p = subprocess.run(cmd, **run_kw)
             code_txt = (p.stdout or b"").decode("ascii", "ignore").strip()
             if code_txt.isdigit():
                 code = int(code_txt)
@@ -2494,7 +2525,11 @@ def _probe_update_url_reachable(url, timeout=5):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
 
-        opener = urllib.request.build_opener(_NoRedirect)
+        handlers = [_NoRedirect]
+        ph = _urllib_proxy_handler(proxy)
+        if ph is not None:
+            handlers.append(ph)
+        opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(url, method="HEAD", headers={
             "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
             "Cache-Control": "no-cache",
@@ -2532,13 +2567,16 @@ def _curl_bytes(url, timeout=8, max_bytes=512 * 1024):
     curl = _curl_exe()
     if not curl:
         return b""
+    proxy = _active_update_proxy()
     try:
-        p = subprocess.run(
-            [curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https",
-             "--connect-timeout", "4", "--max-time", str(max(4, min(timeout, 8))),
-             "-A", f"yt-dlp-desktop/{APP_VERSION}", url],
-            capture_output=True, timeout=timeout + 6, creationflags=CREATE_NO_WINDOW,
-        )
+        cmd = [curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+               "--connect-timeout", "4", "--max-time", str(max(4, min(timeout, 8)))]
+        run_kw = {"capture_output": True, "timeout": timeout + 6, "creationflags": CREATE_NO_WINDOW}
+        if proxy:
+            cmd += ["--config", "-"]
+            run_kw["input"] = _curl_proxy_cfg_bytes(proxy)
+        cmd += ["-A", f"yt-dlp-desktop/{APP_VERSION}", url]
+        p = subprocess.run(cmd, **run_kw)
         if p.returncode == 0 and p.stdout and len(p.stdout) <= max_bytes:
             return p.stdout
     except Exception as e:  # noqa: BLE001
@@ -2549,13 +2587,20 @@ def _curl_bytes(url, timeout=8, max_bytes=512 * 1024):
 def _urllib_bytes(url, timeout=4, max_bytes=512 * 1024):
     if not str(url or "").startswith("https://"):
         return b""
+    proxy = _active_update_proxy()
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
             "Cache-Control": "no-cache", "Pragma": "no-cache",
         })
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read(max_bytes + 1)
+        ph = _urllib_proxy_handler(proxy)
+        if ph is not None:
+            opener = urllib.request.build_opener(ph)
+            with opener.open(req, timeout=timeout) as r:
+                raw = r.read(max_bytes + 1)
+        else:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read(max_bytes + 1)
         return raw if len(raw) <= max_bytes else b""
     except Exception as e:  # noqa: BLE001
         log("urllib fetch failed:", str(e)[:90])
@@ -2631,18 +2676,30 @@ def _http_download(url, progress=None, timeout=600, max_bytes=160 * 1024 * 1024,
     """Download the update zip. Prefers system curl.exe with size polling; urllib fallback."""
     if not _valid_update_url(url):
         raise RuntimeError("非受信更新地址")
+    proxy = _active_update_proxy()
     tmp_dir = DATA_DIR / "updates"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp = tmp_dir / f"_download-{uuid.uuid4().hex}.tmp"
     curl = _curl_exe()
     if curl:
         try:
-            proc = subprocess.Popen(
-                [curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https",
-                 "--connect-timeout", "10", "--max-time", str(timeout), "--retry", "2",
-                 "-A", f"yt-dlp-desktop/{APP_VERSION}", "-o", str(tmp), url],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
-            )
+            cmd = [curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                   "--connect-timeout", "10", "--max-time", str(timeout), "--retry", "2"]
+            popen_kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                        "creationflags": CREATE_NO_WINDOW}
+            cfg_bytes = None
+            if proxy:
+                cmd += ["--config", "-"]
+                popen_kw["stdin"] = subprocess.PIPE
+                cfg_bytes = _curl_proxy_cfg_bytes(proxy)
+            cmd += ["-A", f"yt-dlp-desktop/{APP_VERSION}", "-o", str(tmp), url]
+            proc = subprocess.Popen(cmd, **popen_kw)
+            if cfg_bytes is not None and getattr(proc, "stdin", None) is not None:
+                try:
+                    proc.stdin.write(cfg_bytes)
+                    proc.stdin.close()
+                except Exception:  # noqa: BLE001
+                    pass
             t0 = time.time()
             last_size = -1
             too_big = False
@@ -2686,7 +2743,10 @@ def _http_download(url, progress=None, timeout=600, max_bytes=160 * 1024 * 1024,
         "User-Agent": f"yt-dlp-desktop/{APP_VERSION}",
         "Cache-Control": "no-cache",
     })
-    with urllib.request.urlopen(req, timeout=25) as r:
+    ph = _urllib_proxy_handler(proxy)
+    resp = (urllib.request.build_opener(ph).open(req, timeout=25) if ph is not None
+            else urllib.request.urlopen(req, timeout=25))
+    with resp as r:
         total = int(r.headers.get("Content-Length") or 0) or int(expected_size or 0)
         chunks = []
         got = 0
@@ -3249,6 +3309,23 @@ class Api:
         if s.get("use_system_proxy"):
             return _get_system_proxy()
         return ""
+
+    def _update_proxy_candidates(self):
+        """Ordered proxies for update checks/downloads: configured -> system -> direct('')."""
+        out = []
+        try:
+            eff = str(self._effective_proxy() or "").strip()
+        except Exception:  # noqa: BLE001
+            eff = ""
+        try:
+            sys_p = str(_get_system_proxy() or "").strip()
+        except Exception:  # noqa: BLE001
+            sys_p = ""
+        for p in (eff, sys_p):
+            if p and _valid_proxy_url(p) and p not in out:
+                out.append(p)
+        out.append("")
+        return out
 
     def detect_system_proxy(self):
         proxy = _get_system_proxy()
@@ -4288,7 +4365,14 @@ class Api:
 
     # ---------- cloud self-update ----------
     def check_update(self, manual=False):
-        info, src = _fetch_update_manifest()
+        info, src = None, "network unavailable"
+        for proxy in self._update_proxy_candidates():
+            with _update_proxy_scope(proxy):
+                info, src = _fetch_update_manifest()
+            if info:
+                if proxy:
+                    log("update manifest fetched via proxy:", _url_host(proxy) or "proxy")
+                break
         if not info:
             log("check_update failed:", src)
             with self._update_lock:
@@ -4342,7 +4426,11 @@ class Api:
     def _update_worker(self, info=None):
         try:
             if info is None:
-                info, _src = _fetch_update_manifest()
+                for proxy in self._update_proxy_candidates():
+                    with _update_proxy_scope(proxy):
+                        info, _src = _fetch_update_manifest()
+                    if info:
+                        break
             if not info:
                 self._set_update(phase="error", message="检查更新失败：网络不可用、仓库暂未发布版本或清单校验失败。")
                 return
@@ -4378,13 +4466,23 @@ class Api:
                               percent=min(99, int(got * 100 / max(1, tot))))
                     self._update_state = st
 
-            try:
-                data = _http_download(url, progress=_prog, timeout=480, expected_size=total_hint)
-            except Exception as e:  # noqa: BLE001
-                self._set_update(phase="error", message="下载更新包失败：" + _redact_text(str(e))[:100])
-                return
+            data = None
+            last_dl_err = None
+            for proxy in self._update_proxy_candidates():
+                try:
+                    with _update_proxy_scope(proxy):
+                        data = _http_download(url, progress=_prog, timeout=480, expected_size=total_hint)
+                except Exception as e:  # noqa: BLE001
+                    last_dl_err = e
+                    data = None
+                    continue
+                if data:
+                    break
             if not data:
-                self._set_update(phase="error", message="下载更新包失败（内容为空）。")
+                if last_dl_err is not None:
+                    self._set_update(phase="error", message="下载更新包失败：" + _redact_text(str(last_dl_err))[:100])
+                else:
+                    self._set_update(phase="error", message="下载更新包失败（内容为空）。")
                 return
             self._set_update(phase="verifying", version=latest, percent=100, message="正在校验更新包…")
             if len(data) != total_hint:

@@ -5,7 +5,7 @@
 > 仓库：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop
 > 最新版本下载（Releases）：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/latest
 
-当前源码版本：**v1.3.9**
+当前源码版本：**v1.4.0**
 
 ## 功能特性
 
@@ -13,12 +13,12 @@
 - **快速上手内置依赖检查**：欢迎引导第 1 步实时展示随包内置的 yt-dlp / FFmpeg / Deno 与系统 WebView2 运行时状态，区分「已内置无需安装」与「按需官方下载」，提供核心在线更新、WebView2 官方下载与代理设置直达；说明浏览器仅按需用于 Cookie 导入。
 - **清晰度与模式可选**：解析后按实际 formats 列出分辨率 / 编码 / 格式 / 预估体积；支持视频、仅音频（MP3 / M4A 内嵌封面）、仅字幕（SRT）、仅封面（JPG）与片段截取（`00:30-02:10`，前后端双重校验）。
 - **应用内登录更安全**：登录窗口运行在独立 helper 子进程中，主窗口不开放 WebView2 调试端口；登录窗口关闭后进程树立即退出。账号档案使用 Windows DPAPI 加密保存，浏览器 Cookie 导入按目标平台域过滤，临时导出文件随机命名并强制清理。
-- **诚实的登录态展示**：区分「已保存（未验证）/ 已验证 / 已失效过期」；目前仅 B 站在线校验，其他平台明确标注未验证；手动 `cookies.txt` 先校验 Netscape 7 列格式与平台域后才允许保存。
+- **诚实的登录态展示**：区分「已保存（未验证）/ 已验证 / 已失效过期」；B 站、YouTube、微博、抖音、小红书 5 个平台支持在线校验，其他平台明确标注未验证；手动 `cookies.txt` 先校验 Netscape 7 列格式与平台域后才允许保存。
 - **剪贴板识别（仅前台）**：复制视频链接切回可见且聚焦的窗口会弹出「立即解析」提示；支持全局开关；多链接按 URL 集合哈希去重；X / Esc / 遮罩只关闭本次，`不再提示` 才持久忽略，可在设置中一键恢复。
 - **批量解析下载**：粘贴整页文本或拖拽 `.txt / .m3u` 到窗口任意位置（单文件 ≤5MB，总文本 ≤2MB，最多解析前 30 条）；支持停止解析、视频/音频/字幕/封面模式、清晰度、片段与字幕；合集条目可「单条打开」且不会清空批量结果。
 - **可靠的任务队列**：并发 1–4、分片并发 4–32、实时速度/进度/阶段；解析与下载均支持取消并终止整个进程树（Windows Job Object 含 `KILL_ON_JOB_CLOSE` 主程序强杀兜底 + taskkill 回退）；取消会清理 `.part/.ytdl/.part-Frag*` 半成品；暂停/退出保留临时文件以便续传；重启提示中断任务，点击「继续」恢复；自动重试可停止。
 - **保存设置事务化**：写盘成功后才提交内存，失败返回明确错误并保留旧值；文件名模板禁止路径分隔符、`..`、盘符和 Windows 保留名。
-- **云端自动更新（fail-closed）**：仅接受 HTTPS 清单，`sha256` 必须为 64 位十六进制；`update_url` 限定 GitHub Releases 前缀；版本号严格校验并防止路径穿越；解压限制成员数量/大小/总大小；强制校验包内 `version.txt`、`_internal` 结构；`update_ytdlp` 先获取官方 `SHA2-256SUMS` 校验哈希再执行与替换，失败保留备份。
+- **云端自动更新（fail-closed）**：仅接受 HTTPS 清单，`sha256` 必须为 64 位十六进制；`update_url` 限定 GitHub Releases 前缀；版本号严格校验并防止路径穿越；解压限制成员数量/大小/总大小；强制校验包内 `version.txt`、`_internal` 结构；`update_ytdlp` 先获取官方 `SHA2-256SUMS` 校验哈希再执行与替换，失败保留备份。自动检查更新支持 30 分钟轮询与切回前台（>15 分钟）补查，被其他弹窗遮挡时延后补弹（同版本单次运行只自动弹一次）；检查清单与下载更新包复用已配置/系统代理并自动回退直连。
 - **隐私保护**：日志脱敏覆盖代理账密、Cookie/Authorization、签名参数、本机用户名路径；诊断包 `info.json` 递归脱敏并最小化；设置导出不包含代理凭据、Cookie 路径与账号档案；设置/Cookie/账号/任务文件写后收紧为当前用户 + SYSTEM 的显式 DACL。
 - **打包与交付**：根目录仅保留 `yt-dlp-desktop/`（桌面版）、`cli/`（命令行版）、`VideoGrab/`（源码）与说明；构建资产通过 `tools/build_assets.lock.json` 固定版本与 SHA-256；发布包排除 `downloads/` 等运行产物；按说明提供使用说明与快捷方式脚本。
 
@@ -43,8 +43,8 @@ tools/prepare_build_assets.py  按资产锁下载并校验 yt-dlp / ffmpeg / den
 tools/build_assets.lock.json   固定版本 + SHA-256 的构建资产锁
 tools/requirements-build.txt   带哈希锁定的构建/测试依赖
 tools/check_release.py     版本一致性检查（tag == APP_VERSION == version.json）
-tests/                     pytest 后端/安全/更新/任务测试（82 项）
-tests/frontend.test.mjs    jsdom 前端 DOM/交互测试（17 项）
+tests/                     pytest 后端/安全/更新/任务测试（185 项）
+tests/frontend.test.mjs    jsdom 前端 DOM/交互测试（38 项）
 package.json / package-lock.json  前端测试依赖（jsdom）
 .github/workflows/         GitHub Actions：推送 v* 标签自动构建并发布
 使用说明.txt               最终用户说明文档

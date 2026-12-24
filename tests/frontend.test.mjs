@@ -27,7 +27,7 @@ const mockApi = {
   start_downloads: async (items) => { calls.push(['start_downloads', items]); return { ok: true, ids: ['j1'] }; },
 };
 window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) }) };
-window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig };');
+window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig, tryBoot, flushPendingUpdateModal, maybeCheckUpdateOnResume };');
 const T = window.__test;
 T.state.boot = {
   app: { version: '1.3.9' },
@@ -1152,6 +1152,167 @@ await test('v1.4.0: async env_status refreshes boot versions without blocking', 
   } finally {
     mockApi.env_status = oldEnvStatus;
     T.state.boot = oldBoot;
+  }
+});
+
+await test('v1.4.0: auto update queues behind open modal, flushes on close, dedups per version & honors skip', async () => {
+  const oldCheck = mockApi.check_update;
+  const oldSettings = { ...T.state.settings };
+  const oldAutoNotified = T.state.autoNotifiedVersion;
+  const oldUpdateInfo = T.state.updateInfo;
+  try {
+    T.state.pendingUpdateModal = null;
+    T.state.updatePhase = 'idle';
+    T.state.updateChecking = false;
+    T.closeUpdateModal(false);
+    T.state.settings = { ...oldSettings, auto_check_update: true, update_skipped_version: '', onboarded: false };
+    T.state.autoNotifiedVersion = '';
+    mockApi.check_update = async () => ({ ok: true, has_update: true, current: '1.3.9', latest: '8.8.8', notes: ['n'] });
+
+    T.openWelcome();
+    const stackLen = T.modalStack.length;
+    await T.checkAppUpdate(false);
+    assert.equal(el('#updateModal').classList.contains('hidden'), true, 'must not stack updateModal over welcomeModal');
+    assert.equal(T.modalStack.length, stackLen, 'modalStack must not grow while modal is open');
+    assert.ok(T.state.pendingUpdateModal && T.state.pendingUpdateModal.latest === '8.8.8', 'update is queued as pending');
+
+    T.closeWelcome(false);
+    await new Promise((r) => setTimeout(r, 430));
+    assert.equal(T.state.updModalOpen, true, 'pending updateModal pops after blocking modal closes');
+    assert.equal(el('#updateModal').classList.contains('hidden'), false);
+    assert.equal(T.state.autoNotifiedVersion, '8.8.8');
+    assert.equal(T.state.pendingUpdateModal, null);
+
+    // Closing with "later" then another auto check must NOT nag the same version again in this session.
+    T.closeUpdateModal(false);
+    await T.checkAppUpdate(false);
+    assert.equal(T.state.updModalOpen, false, 'already-notified version must not auto-pop again');
+    // Manual check still opens it.
+    await T.checkAppUpdate(true);
+    assert.equal(T.state.updModalOpen, true, 'manual check still opens modal');
+
+    // Skip version -> never auto pops, and pending entry for skipped version is discarded.
+    T.closeUpdateModal(true);
+    assert.equal(T.state.settings.update_skipped_version, '8.8.8');
+    T.state.pendingUpdateModal = { ok: true, has_update: true, latest: '8.8.8' };
+    T.flushPendingUpdateModal();
+    assert.equal(T.state.pendingUpdateModal, null, 'skipped pending version is cleared');
+    await T.checkAppUpdate(false);
+    assert.equal(T.state.updModalOpen, false, 'skipped version must not auto-pop');
+  } finally {
+    T.state.pendingUpdateModal = null;
+    T.closeUpdateModal(false);
+    T.closeWelcome(false);
+    mockApi.check_update = oldCheck;
+    T.state.settings = oldSettings;
+    T.state.autoNotifiedVersion = oldAutoNotified;
+    T.state.updateInfo = oldUpdateInfo;
+  }
+});
+
+await test('v1.4.0: pending update is NOT lost if another modal opens during the 350ms flush delay', async () => {
+  const oldCheck = mockApi.check_update;
+  const oldSettings = { ...T.state.settings };
+  const oldAutoNotified = T.state.autoNotifiedVersion;
+  try {
+    T.state.pendingUpdateModal = null;
+    T.state.updatePhase = 'idle';
+    T.state.updateChecking = false;
+    T.state.settings = { ...oldSettings, auto_check_update: true, update_skipped_version: '' };
+    T.state.autoNotifiedVersion = '';
+    mockApi.check_update = async () => ({ ok: true, has_update: true, current: '1.3.9', latest: '8.8.7', notes: [] });
+
+    T.openWelcome();
+    await T.checkAppUpdate(false);
+    assert.ok(T.state.pendingUpdateModal, 'pending queued behind welcome');
+    T.closeWelcome(false);
+    // Re-open another modal before the 350ms flush timer fires.
+    await new Promise((r) => setTimeout(r, 30));
+    T.openWelcome();
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(T.state.updModalOpen, false, 'must NOT open over newly opened modal');
+    assert.ok(T.state.pendingUpdateModal && T.state.pendingUpdateModal.latest === '8.8.7', 'pending update must be retained');
+
+    T.closeWelcome(false);
+    await new Promise((r) => setTimeout(r, 430));
+    assert.equal(T.state.updModalOpen, true, 'flush still happens after second modal closes');
+    T.closeUpdateModal(false);
+  } finally {
+    T.state.pendingUpdateModal = null;
+    T.closeUpdateModal(false);
+    T.closeWelcome(false);
+    mockApi.check_update = oldCheck;
+    T.state.settings = oldSettings;
+    T.state.autoNotifiedVersion = oldAutoNotified;
+  }
+});
+
+await test('v1.4.0: resume check triggers only after 15min idle and when visible & auto-update enabled', async () => {
+  const oldCheck = mockApi.check_update;
+  const oldSettings = { ...T.state.settings };
+  const oldLast = T.state.lastUpdateCheckAt;
+  let vis = 'visible';
+  const origVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
+  let checks = 0;
+  try {
+    T.state.updatePhase = 'idle';
+    T.state.updateChecking = false;
+    T.state.pendingUpdateModal = null;
+    T.state.autoNotifiedVersion = '8.8.9';
+    T.state.settings = { ...oldSettings, auto_check_update: true, update_skipped_version: '' };
+    mockApi.check_update = async () => { checks++; return { ok: true, has_update: false, current: '1.3.9', latest: '1.3.9' }; };
+
+    T.state.lastUpdateCheckAt = Date.now() - 60 * 1000;
+    T.maybeCheckUpdateOnResume();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(checks, 0, 'resume within 15min must NOT trigger an extra check');
+
+    T.state.lastUpdateCheckAt = Date.now() - 16 * 60 * 1000;
+    T.maybeCheckUpdateOnResume();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(checks, 1, 'resume after >15min triggers check');
+
+    T.state.lastUpdateCheckAt = Date.now() - 20 * 60 * 1000;
+    vis = 'hidden';
+    T.maybeCheckUpdateOnResume();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(checks, 1, 'hidden window must NOT trigger resume check');
+
+    vis = 'visible';
+    T.state.settings.auto_check_update = false;
+    T.maybeCheckUpdateOnResume();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(checks, 1, 'disabled auto_check_update must NOT trigger resume check');
+  } finally {
+    if (origVisDesc) Object.defineProperty(document, 'visibilityState', origVisDesc);
+    else delete document.visibilityState;
+    mockApi.check_update = oldCheck;
+    T.state.settings = oldSettings;
+    T.state.lastUpdateCheckAt = oldLast;
+  }
+});
+
+await test('v1.4.0: fresh JSDOM never runs boot() twice or clobbers pre-set state.boot via 250ms/ready hooks', async () => {
+  const dom2 = new JSDOM(html, { url: 'file:///index.html', runScripts: 'outside-only', pretendToBeVisual: true });
+  const w2 = dom2.window;
+  try {
+    let bootstraps = 0;
+    w2.pywebview = {
+      api: new Proxy(
+        { bootstrap: async () => { bootstraps++; return { settings: { proxy: '' }, platforms: { groups: [] } }; } },
+        { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) },
+      ),
+    };
+    // Pre-populate state.boot while `booted` closure flag is still false (reproduces CI 250ms collision window).
+    w2.eval(js + '\n;state.boot = { settings: { proxy: "http://preset" }, platforms: { groups: [] } }; state.settings = state.boot.settings; window.__s = state;');
+    w2.dispatchEvent(new w2.Event('pywebviewready'));
+    w2.dispatchEvent(new w2.Event('DOMContentLoaded', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(bootstraps, 0, 'tryBoot must skip when state.boot is already initialized');
+    assert.equal(w2.__s.settings.proxy, 'http://preset', 'pre-set settings must not be overwritten by late boot()');
+  } finally {
+    w2.close();
   }
 });
 
