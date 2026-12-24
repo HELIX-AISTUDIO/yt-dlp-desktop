@@ -218,26 +218,22 @@ def write_sha256sums(out_dir: Path, files: list[Path]) -> Path:
 
 def build_release_body(manifest: dict, base: str, setup_built: bool) -> str:
     setup_url = manifest.get("installer_url") or f"{base}/yt-dlp-desktop-setup-win64.exe"
-    lines = ["## 下载就用（普通用户看这里）", ""]
+    lines = ["## 怎么下载安装", ""]
     if setup_built:
         lines += [
-            f"**推荐 · 一键安装包（无需管理员权限）**：下载 [yt-dlp-desktop-setup-win64.exe]({setup_url})，双击后一路点「下一步」，装完自动打开并在桌面生成图标。",
-            "",
+            f"- **一键安装包（推荐）**：下载 [yt-dlp-desktop-setup-win64.exe]({setup_url})，双击后一路点「下一步」即可，装完自动打开并在桌面生成图标，不需要管理员权限。",
         ]
     lines += [
-        f"**免安装 · 绿色便携版**：下载 [yt-dlp-desktop-win64.zip]({base}/yt-dlp-desktop-win64.zip)，完整解压后双击文件夹里的 `yt-dlp.exe`。",
+        f"- **绿色免安装版**：下载 [yt-dlp-desktop-win64.zip]({base}/yt-dlp-desktop-win64.zip)，完整解压后双击文件夹里的 `yt-dlp.exe` 即可使用。",
         "",
-        "- 所有运行组件（yt-dlp / FFmpeg / Deno / Python 运行库）均已内置，不需要自己安装 Python。",
-        "- 首次运行若出现蓝色「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」即可（开源个人软件未购买商业代码签名证书，不捆绑任何插件）。",
-        "- 想核对文件完整性：下载 `SHA256SUMS.txt`（列出安装包/更新包/全量 zip 各自独立的 SHA-256）；软件内在线更新使用 `version.json` 与 `yt-dlp-desktop-update.zip`。",
-        "- 脚本 / Agent 静默安装：`yt-dlp-desktop-setup-win64.exe /S`（默认装到当前用户目录 `%LOCALAPPDATA%\\Programs\\yt-dlp-desktop`，不弹 UAC）；自定义目录示例：`yt-dlp-desktop-setup-win64.exe /S /D=D:\\Tools\\yt-dlp-desktop`（`/D=` 必须放在命令最后，且路径两端不要加引号）。",
+        "> 提示：所有下载所需组件均已内置，开箱即用。首次运行如果遇到蓝色「Windows 已保护你的电脑」提示，点击「更多信息」→「仍要运行」即可。",
         "",
         "---",
         "",
         "## 更新内容",
         "",
     ]
-    body_notes = "\n".join(f"- {n}" for n in manifest.get("notes", [])) or f"Release {manifest.get('version')}"
+    body_notes = "\n".join(f"- {n}" for n in manifest.get("notes", [])) or f"- Release {manifest.get('version')}"
     return "\n".join(lines) + body_notes + "\n"
 
 

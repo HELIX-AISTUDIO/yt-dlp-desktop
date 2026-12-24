@@ -570,8 +570,8 @@ def test_release_build_installer_and_publish_payload_isolated(tmp_path, monkeypa
     for p in (upd, full, setup, out_dir / "version.json", out_dir / "SHA256SUMS.txt"):
         assert str(p) in gh_cmd
     assert len(notes_seen) == 1
-    assert "yt-dlp-desktop-setup-win64.exe" in notes_seen[0] and "无需管理员权限" in notes_seen[0]
-    assert "更多信息" in notes_seen[0] and "SHA256SUMS.txt" in notes_seen[0]
+    assert "yt-dlp-desktop-setup-win64.exe" in notes_seen[0] and "不需要管理员权限" in notes_seen[0]
+    assert "更多信息" in notes_seen[0] and "SHA256SUMS.txt" not in notes_seen[0]
     assert env_seen and env_seen[0] == str(nsis_root.resolve())
     assert any(c[:2] == ["git", "push"] for c in calls), "push-manifest still runs after publish"
 

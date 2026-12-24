@@ -302,12 +302,16 @@ def test_push_manifest_failure_logs_diagnostic_and_never_force_pushes(tmp_path, 
     assert not any("--force" in cmd or "-f" in cmd for cmd in seen)
 
 
-def test_release_body_includes_silent_D_rules():
+def test_release_body_is_end_user_only():
     rel = _load_tool("release")
-    body = rel.build_release_body({"version": "1.3.9", "notes": ["fix"]}, "https://example.test/v1.3.9", True)
-    assert "/S /D=D:\\Tools\\yt-dlp-desktop" in body
-    assert "不要加引号" in body
-    assert "最后" in body
+    body = rel.build_release_body({"version": "1.3.9", "notes": ["在线更新更稳"]}, "https://example.test/v1.3.9", True)
+    assert "yt-dlp-desktop-setup-win64.exe" in body
+    assert "yt-dlp-desktop-win64.zip" in body
+    assert "更多信息" in body
+    assert "在线更新更稳" in body
+    # End-user release body must NOT expose developer/scripting/CI jargon
+    for forbidden in ("SHA256SUMS.txt", "Agent", "/D=", "%LOCALAPPDATA%", "version.json", "UAC"):
+        assert forbidden not in body, f"release body should be end-user friendly, unexpected token: {forbidden}"
 
 
 # ---------------------------------------------------------------------------
