@@ -5,7 +5,7 @@
 > 仓库：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop
 > 最新版本下载（Releases）：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/latest
 
-当前源码版本：**v1.4.1**
+当前源码版本：**v1.4.2**
 
 ## 功能特性
 
@@ -17,6 +17,7 @@
 - **剪贴板识别（仅前台）**：复制视频链接切回可见且聚焦的窗口会弹出「立即解析」提示；支持全局开关；多链接按 URL 集合哈希去重；X / Esc / 遮罩只关闭本次，`不再提示` 才持久忽略，可在设置中一键恢复。
 - **批量解析下载**：粘贴整页文本或拖拽 `.txt / .m3u` 到窗口任意位置（单文件 ≤5MB，总文本 ≤2MB，最多解析前 30 条）；支持停止解析、视频/音频/字幕/封面模式、清晰度、片段与字幕；合集条目可「单条打开」且不会清空批量结果。
 - **可靠的任务队列**：并发 1–4、分片并发 4–32、实时速度/进度/阶段；解析与下载均支持取消并终止整个进程树（Windows Job Object 含 `KILL_ON_JOB_CLOSE` 主程序强杀兜底 + taskkill 回退）；取消会清理 `.part/.ytdl/.part-Frag*` 半成品；暂停/退出保留临时文件以便续传；重启提示中断任务，点击「继续」恢复；自动重试可停止。
+- **下载加速与代理自适应**：内置 aria2c 多线程 HTTP 下载引擎优先接管普通 HTTP/HTTPS 文件（16 连接并发、自动跳过 SOCKS 代理/直播/片段截取），DASH/HLS 继续走原生分片并发（默认 16，可调 4–32）；可切换原生兼容模式。网络侧自动识别系统代理（规则/全局由本机代理软件分流）、TUN 虚拟网卡与直连，遵循 Windows 代理绕过列表；系统代理端口未监听或临时失败时自动改用直连重试，测速同时支持代理、TUN 与直连线路。
 - **保存设置事务化**：写盘成功后才提交内存，失败返回明确错误并保留旧值；文件名模板禁止路径分隔符、`..`、盘符和 Windows 保留名。
 - **云端自动更新（fail-closed）**：仅接受 HTTPS 清单，`sha256` 必须为 64 位十六进制；`update_url` 限定 GitHub Releases 前缀；版本号严格校验并防止路径穿越；解压限制成员数量/大小/总大小；强制校验包内 `version.txt`、`_internal` 结构；`update_ytdlp` 先获取官方 `SHA2-256SUMS` 校验哈希再执行与替换，失败保留备份。自动检查更新支持 30 分钟轮询与切回前台（>15 分钟）补查，被其他弹窗遮挡时延后补弹（同版本单次运行只自动弹一次）；检查清单与下载更新包复用已配置/系统代理并自动回退直连。
 - **隐私保护**：日志脱敏覆盖代理账密、Cookie/Authorization、签名参数、本机用户名路径；诊断包 `info.json` 递归脱敏并最小化；设置导出不包含代理凭据、Cookie 路径与账号档案；设置/Cookie/账号/任务文件写后收紧为当前用户 + SYSTEM 的显式 DACL。
@@ -39,12 +40,12 @@ extractors.json            yt-dlp 可用提取器清单
 assets/                    应用图标（app.ico / app.png）
 version.json               云端更新清单（版本号、更新日志、更新包地址、SHA-256）
 tools/release.py           发布脚本（生成更新包 / 完整包并发布 GitHub Release）
-tools/prepare_build_assets.py  按资产锁下载并校验 yt-dlp / ffmpeg / deno 构建资产
+tools/prepare_build_assets.py  按资产锁下载并校验 yt-dlp / ffmpeg / deno / aria2 构建资产
 tools/build_assets.lock.json   固定版本 + SHA-256 的构建资产锁
 tools/requirements-build.txt   带哈希锁定的构建/测试依赖
 tools/check_release.py     版本一致性检查（tag == APP_VERSION == version.json）
-tests/                     pytest 后端/安全/更新/任务测试（192 项）
-tests/frontend.test.mjs    jsdom 前端 DOM/交互测试（38 项）
+tests/                     pytest 后端/安全/更新/任务测试（204 项）
+tests/frontend.test.mjs    jsdom 前端 DOM/交互测试（39 项）
 package.json / package-lock.json  前端测试依赖（jsdom）
 .github/workflows/         GitHub Actions：推送 v* 标签自动构建并发布
 使用说明.txt               最终用户说明文档
@@ -83,6 +84,7 @@ $appDir = "pack/yt-dlp-desktop"
 New-Item -ItemType Directory -Force -Path "$appDir/_internal/bin" | Out-Null
 Copy-Item "dist/yt-dlp/*" $appDir -Recurse -Force
 Copy-Item "build_assets/yt-dlp.exe","build_assets/ffmpeg.exe","build_assets/ffprobe.exe","build_assets/deno.exe" "$appDir/_internal/bin/" -Force
+Copy-Item "build_assets/aria2c.exe" "$appDir/_internal/aria2c.exe" -Force
 Copy-Item "使用说明.txt","创建桌面快捷方式.vbs" "$appDir/" -Force
 
 # 生成一键安装包 + 更新包 + 全量 zip + SHA256SUMS.txt 与 out_dir/version.json（不发布，默认不改写仓库根 version.json）
@@ -109,6 +111,7 @@ yt-dlp-desktop/
   _internal/bin/ffmpeg.exe  音视频合并 / 音频转换
   _internal/bin/ffprobe.exe 媒体信息探测
   _internal/bin/deno.exe    JavaScript 运行时
+  _internal/aria2c.exe      多线程 HTTP 下载引擎（自动加速，更新包增量携带）
   使用说明.txt / 创建桌面快捷方式.vbs
   downloads/                默认下载目录（首次启动创建）
 ```

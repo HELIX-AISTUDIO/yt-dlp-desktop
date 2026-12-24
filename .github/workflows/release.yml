@@ -58,6 +58,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$appDir/_internal/bin" | Out-Null
           Copy-Item "dist/yt-dlp/*" $appDir -Recurse -Force
           Copy-Item "build_assets/yt-dlp.exe","build_assets/ffmpeg.exe","build_assets/ffprobe.exe","build_assets/deno.exe" "$appDir/_internal/bin/" -Force
+          if (Test-Path "build_assets/aria2c.exe") { Copy-Item "build_assets/aria2c.exe" "$appDir/_internal/aria2c.exe" -Force }
           if (-not (Test-Path "使用说明.txt")) { throw "missing 使用说明.txt in repo root" }
           if (-not (Test-Path "创建桌面快捷方式.vbs")) { throw "missing 创建桌面快捷方式.vbs in repo root" }
           Copy-Item "使用说明.txt" "$appDir/使用说明.txt" -Force

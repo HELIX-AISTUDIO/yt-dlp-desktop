@@ -655,3 +655,52 @@ def test_r2_prepare_build_assets_accepts_bin_makensis_layout(tmp_path, monkeypat
     res = pba_mod.prepare(out_dir=out_dir, lock_path=lock_p)
     assert res == out_dir
     assert (out_dir / "deno.exe").is_file() and (out_dir / "ffmpeg.exe").is_file()
+
+
+def test_prepare_build_assets_optional_aria2_and_project_lock_pinned(tmp_path):
+    pba_mod = _load_tool("prepare_build_assets")
+    lock = json.loads((ROOT / "tools" / "build_assets.lock.json").read_text(encoding="utf-8"))
+    assert "aria2.zip" in lock
+    assert "aria2" in lock["aria2.zip"]["url"] and "1.37.0" in lock["aria2.zip"]["url"]
+    assert len(lock["aria2.zip"]["sha256"]) == 64
+    # Full project lock must pass validation (including optional aria2.zip).
+    pba_mod.load_lock(ROOT / "tools" / "build_assets.lock.json")
+
+    def make_zip(path: Path, files: dict[str, bytes]):
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    src = tmp_path / "src"
+    src.mkdir()
+    yt_p = src / "yt-dlp.exe"
+    yt_p.write_bytes(b"YT")
+    deno_z = src / "deno.zip"
+    ff_z = src / "ffmpeg.zip"
+    nsis_z = src / "nsis.zip"
+    aria_z = src / "aria2.zip"
+    lock_data = {
+        "yt-dlp.exe": {"url": "https://example.invalid/yt-dlp.exe", "sha256": hashlib.sha256(b"YT").hexdigest()},
+        "deno.zip": {"url": "https://example.invalid/deno.zip", "sha256": make_zip(deno_z, {"deno.exe": b"DENO"})},
+        "ffmpeg.zip": {"url": "https://example.invalid/ffmpeg.zip", "sha256": make_zip(ff_z, {"bin/ffmpeg.exe": b"FF", "bin/ffprobe.exe": b"FP"})},
+        "nsis.zip": {
+            "url": "https://example.invalid/nsis.zip",
+            "sha256": make_zip(nsis_z, {
+                "nsis-3.13/makensis.exe": b"MK",
+                "nsis-3.13/Stubs/lzma": b"ST",
+                "nsis-3.13/Contrib/Language files/SimpChinese.nlf": b"ZH",
+            }),
+        },
+        "aria2.zip": {"url": "https://example.invalid/aria2.zip", "sha256": make_zip(aria_z, {"aria2-1.37.0-win-64bit-build1/aria2c.exe": b"ARIA"})},
+    }
+    lock_p = tmp_path / "lock.json"
+    lock_p.write_text(json.dumps(lock_data), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    for name, src_f in (("yt-dlp.exe", yt_p), ("deno.zip", deno_z), ("ffmpeg.zip", ff_z), ("nsis.zip", nsis_z), ("aria2.zip", aria_z)):
+        shutil.copy2(src_f, out_dir / name)
+
+    res = pba_mod.prepare(out_dir=out_dir, lock_path=lock_p)
+    assert res == out_dir
+    assert (out_dir / "aria2c.exe").read_bytes() == b"ARIA"

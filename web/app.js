@@ -1599,7 +1599,8 @@ function applySettingsToUI() {
   setVal('#setPreferredMode', s.preferred_mode || 'video');
   setVal('#setPreferredQuality', String(s.preferred_quality || 'best'));
   setVal('#setMaxConcurrent', String(s.max_concurrent || 2));
-  setVal('#setFragments', String(s.fragments || 8));
+  setVal('#setFragments', String(s.fragments || 16));
+  setVal('#setDownloadEngine', s.download_engine === 'native' ? 'native' : 'auto');
   setVal('#setAudioFormat', s.audio_format || 'mp3');
   setVal('#setTheme', s.theme === 'dark' ? 'dark' : 'light');
   setVal('#setProxy', s.proxy || '');
@@ -1652,7 +1653,9 @@ function bindSettings() {
     }
   };
   $('#setMaxConcurrent').onchange = (e) => setSetting('max_concurrent', Number(e.target.value) || 2);
-  $('#setFragments').onchange = (e) => setSetting('fragments', Number(e.target.value) || 8);
+  $('#setFragments').onchange = (e) => setSetting('fragments', Number(e.target.value) || 16);
+  const de = $('#setDownloadEngine');
+  if (de) de.onchange = (e) => setSetting('download_engine', e.target.value === 'native' ? 'native' : 'auto');
   $('#setAudioFormat').onchange = (e) => setSetting('audio_format', e.target.value);
   $('#setTheme').onchange = (e) => {
     const v = e.target.value === 'dark' ? 'dark' : 'light';
@@ -3509,6 +3512,9 @@ function bindExtraSettings() {
       const saved = await setSetting('proxy', r.proxy, { silent: true });
       if (out) { out.className = 'hint-inline ok'; out.textContent = r.message || ('已填入 ' + r.proxy); }
       if (saved) toast('已读取并填入系统代理', 'ok');
+    } else if (r && r.ok && r.mode === 'tun') {
+      if (out) { out.className = 'hint-inline ok'; out.textContent = r.message || '检测到 TUN 透明代理'; }
+      toast(r.message || '检测到 TUN 透明代理，无需填写代理', 'ok');
     } else {
       if (out) { out.className = 'hint-inline'; out.textContent = (r && r.message) || '未检测到系统代理'; }
       toast((r && r.message) || '未检测到正在启用的 Windows 系统代理', 'warn');

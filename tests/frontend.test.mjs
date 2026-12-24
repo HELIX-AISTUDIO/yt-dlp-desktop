@@ -27,7 +27,7 @@ const mockApi = {
   start_downloads: async (items) => { calls.push(['start_downloads', items]); return { ok: true, ids: ['j1'] }; },
 };
 window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) }) };
-window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig, tryBoot, flushPendingUpdateModal, maybeCheckUpdateOnResume };');
+window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig, tryBoot, flushPendingUpdateModal, maybeCheckUpdateOnResume, applySettingsToUI };');
 const T = window.__test;
 T.state.boot = {
   app: { version: '1.3.9' },
@@ -1313,6 +1313,41 @@ await test('v1.4.0: fresh JSDOM never runs boot() twice or clobbers pre-set stat
     assert.equal(w2.__s.settings.proxy, 'http://preset', 'pre-set settings must not be overwritten by late boot()');
   } finally {
     w2.close();
+  }
+});
+
+await test('v1.4.2: download engine & fragments defaults plus TUN mode detection UI', async () => {
+  const oldSettings = { ...T.state.settings };
+  const oldDetect = mockApi.detect_system_proxy;
+  try {
+    T.state.settings = { ...oldSettings, fragments: 0, download_engine: '' };
+    T.applySettingsToUI();
+    assert.equal(el('#setFragments').value, '16', 'missing fragments defaults to 16 concurrency');
+    assert.equal(el('#setDownloadEngine').value, 'auto');
+    assert.ok(el('#setDownloadEngine').querySelector('option[value="native"]'));
+    let savedPatch = null;
+    const oldSave = mockApi.save_settings;
+    mockApi.save_settings = async (patch) => { savedPatch = patch; return { ok: true, settings: { ...T.state.settings, ...patch } }; };
+    T.state.settings.download_engine = 'native';
+    T.bindSettings();
+    const de = el('#setDownloadEngine');
+    de.value = 'auto';
+    de.onchange({ target: de });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(savedPatch && savedPatch.download_engine, 'auto', 'engine select persists setting');
+    mockApi.save_settings = oldSave;
+
+    mockApi.detect_system_proxy = async () => ({ ok: true, proxy: '', mode: 'tun', message: '检测到 TUN 透明代理（Mihomo）：无需填写代理' });
+    T.bindExtraSettings();
+    el('#setProxy').value = '';
+    el('#btnDetectProxy').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(text(el('#proxyResult')).includes('TUN 透明代理'));
+    assert.equal(el('#setProxy').value, '', 'TUN mode must not require a manual proxy');
+  } finally {
+    T.state.settings = oldSettings;
+    mockApi.detect_system_proxy = oldDetect;
+    T.applySettingsToUI();
   }
 });
 

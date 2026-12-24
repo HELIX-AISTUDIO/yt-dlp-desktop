@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCK_PATH = ROOT / "tools" / "build_assets.lock.json"
 OUT_DIR = ROOT / "build_assets"
 REQUIRED = ("yt-dlp.exe", "deno.zip", "ffmpeg.zip", "nsis.zip")
+OPTIONAL = ("aria2.zip",)
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -30,7 +31,7 @@ def load_lock(path: Path = LOCK_PATH):
     if not isinstance(data, dict):
         raise ValueError("lock file must be a JSON object")
     errors = []
-    for name in REQUIRED:
+    for name in REQUIRED + tuple(n for n in OPTIONAL if n in data):
         item = data.get(name)
         if not isinstance(item, dict):
             errors.append(f"missing {name}")
@@ -160,11 +161,13 @@ def find_makensis(search_root: Path):
 def prepare(out_dir: Path = OUT_DIR, lock_path: Path = LOCK_PATH):
     lock = load_lock(lock_path)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name in REQUIRED:
+    names = list(REQUIRED) + [n for n in OPTIONAL if n in lock]
+    for name in names:
         item = lock[name]
         dest = out_dir / name
         download_verified(item["url"], dest, item["sha256"])
-    for sub in ("deno", "ffmpeg", "nsis"):
+    stale_subs = ["deno", "ffmpeg", "nsis"] + (["aria2"] if "aria2.zip" in lock else [])
+    for sub in stale_subs:
         sub_dir = out_dir / sub
         if sub_dir.exists():
             shutil.rmtree(sub_dir)
@@ -176,6 +179,12 @@ def prepare(out_dir: Path = OUT_DIR, lock_path: Path = LOCK_PATH):
     fp = next((out_dir / "ffmpeg").rglob("ffprobe.exe"), None)
     if not deno_exe or not ff or not fp:
         raise RuntimeError("archive contents incomplete (need deno.exe / ffmpeg.exe / ffprobe.exe)")
+    aria_exe = None
+    if "aria2.zip" in lock:
+        _safe_extract(out_dir / "aria2.zip", out_dir / "aria2")
+        aria_exe = next((out_dir / "aria2").rglob("aria2c.exe"), None)
+        if not aria_exe:
+            raise RuntimeError("aria2 archive incomplete (need aria2c.exe)")
     makensis = find_makensis(out_dir / "nsis")
     nsis_root = (
         makensis.parent.parent
@@ -187,6 +196,8 @@ def prepare(out_dir: Path = OUT_DIR, lock_path: Path = LOCK_PATH):
     shutil.copy2(deno_exe, out_dir / "deno.exe")
     shutil.copy2(ff, out_dir / "ffmpeg.exe")
     shutil.copy2(fp, out_dir / "ffprobe.exe")
+    if aria_exe:
+        shutil.copy2(aria_exe, out_dir / "aria2c.exe")
     return out_dir
 
 

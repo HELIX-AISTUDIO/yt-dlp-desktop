@@ -9,7 +9,9 @@ except Exception:  # noqa: BLE001
     _wintypes = None
 import os
 import re
+import socket
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -185,6 +187,203 @@ def _get_system_proxy() -> str:
     except Exception:  # noqa: BLE001
         pass
     return ""
+
+
+def _get_system_proxy_bypass() -> str:
+    """Return Windows proxy bypass entries (ProxyOverride) for the active system proxy."""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as k:
+                enabled, _ = winreg.QueryValueEx(k, "ProxyEnable")
+                if int(enabled or 0) == 1:
+                    override, _ = winreg.QueryValueEx(k, "ProxyOverride")
+                    return str(override or "")
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+        return no_proxy
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _parse_proxy_bypass(raw: str) -> list[str]:
+    s = str(raw or "").strip()
+    if not s:
+        return []
+    out = []
+    for part in re.split(r"[;\s]+", s):
+        p = part.strip().lower()
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def _host_bypasses_proxy(host: str, patterns) -> bool:
+    """Check a hostname against Windows ProxyOverride / NO_PROXY patterns."""
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    for raw in patterns or []:
+        p = str(raw or "").strip().lower().lstrip(".")
+        if not p:
+            continue
+        if p in ("<-loopback>",):
+            continue
+        if p == "<local>":
+            if h == "localhost" or ("." not in h and ":" not in h):
+                return True
+            continue
+        if p == "*":
+            return True
+        if p.startswith("*."):
+            suffix = p[1:]  # .example.com
+            if h.endswith(suffix):
+                return True
+            continue
+        if p.startswith("."):
+            if h.endswith(p) or h == p[1:]:
+                return True
+            continue
+        if h == p or h.endswith("." + p):
+            return True
+    return False
+
+
+def _url_host_for_bypass(url: str) -> str:
+    try:
+        return str(urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _is_loopback_proxy(proxy_url: str) -> bool:
+    try:
+        host = str(urllib.parse.urlsplit(str(proxy_url or "").strip()).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return False
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+
+def _proxy_endpoint_listening(proxy_url: str, timeout: float = 0.25) -> bool:
+    """Quick TCP probe of the local/remote proxy endpoint (never raises)."""
+    try:
+        u = urllib.parse.urlsplit(str(proxy_url or "").strip())
+        host = u.hostname
+        if not host:
+            return False
+        scheme = (u.scheme or "http").lower()
+        port = u.port or (443 if scheme == "https" else (1080 if scheme.startswith("socks") else 80))
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_TUN_ADAPTER_TOKENS = (
+    "wintun", "tap-windows", "tap windows", "clash", "mihomo", "sing-box", "singbox",
+    "v2ray", "xray", "flclash", "nekoray", "nekobox", "hiddify", "karing", "netch",
+    "wireguard", "warp", "utun", "tun device", "tunnel adapter", "vpn tunnel",
+    "tun2socks", "hev-socks", "proxifier",
+)
+
+
+def _list_network_adapters() -> list[dict]:
+    """Read friendly names / driver descriptions of Windows network adapters from registry."""
+    if os.name != "nt":
+        return []
+    out = []
+    try:
+        import winreg
+        desc_by_guid = {}
+        class_base = r"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_base) as ck:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(ck, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if not re.fullmatch(r"\d{4}", sub):
+                        continue
+                    try:
+                        with winreg.OpenKey(ck, sub) as sk:
+                            guid = str(winreg.QueryValueEx(sk, "NetCfgInstanceId")[0] or "").strip()
+                            desc = str(winreg.QueryValueEx(sk, "DriverDesc")[0] or "").strip()
+                            if guid:
+                                desc_by_guid[guid.lower()] = desc
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        net_base = r"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, net_base) as nk:
+                idx = 0
+                while True:
+                    try:
+                        guid = winreg.EnumKey(nk, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if not guid.startswith("{"):
+                        continue
+                    name = ""
+                    try:
+                        with winreg.OpenKey(nk, guid + r"\Connection") as cn:
+                            name = str(winreg.QueryValueEx(cn, "Name")[0] or "").strip()
+                    except OSError:
+                        pass
+                    if not name:
+                        continue
+                    out.append({"name": name, "desc": desc_by_guid.get(guid.lower(), "")})
+        except OSError:
+            pass
+    except Exception:  # noqa: BLE001
+        return []
+    return out
+
+
+def _is_tun_adapter_name(text: str) -> bool:
+    low = str(text or "").lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _TUN_ADAPTER_TOKENS):
+        return True
+    if re.search(r"(?:^|[^a-z0-9])tun\d*(?:[^a-z0-9]|$)", low):
+        return True
+    if re.search(r"(?:^|[^a-z0-9])meta(?:[^a-z0-9]|$)", low):
+        return True
+    return False
+
+
+def _detect_tun_adapters(adapters=None) -> list[str]:
+    """Return names of virtual TUN/TAP proxy adapters currently installed/active."""
+    if adapters is None:
+        adapters = _list_network_adapters()
+    matched = []
+    for a in adapters or []:
+        try:
+            if isinstance(a, dict):
+                name = str(a.get("name") or "").strip()
+                desc = str(a.get("desc") or "").strip()
+            else:
+                name, desc = str(a or "").strip(), ""
+        except Exception:  # noqa: BLE001
+            continue
+        if _is_tun_adapter_name(name) or _is_tun_adapter_name(desc):
+            label = name or desc
+            if label and label not in matched:
+                matched.append(label)
+    return matched
 
 
 def _get_monitor_work_areas(log_fn=None):

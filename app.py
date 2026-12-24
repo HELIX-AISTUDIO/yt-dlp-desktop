@@ -63,11 +63,18 @@ from core.win32 import (
     _RECT,
     _clamp_window_geom,
     _configure_user32_win64,
+    _detect_tun_adapters,
     _get_monitor_work_areas as _win32_get_monitor_work_areas,
     _get_system_proxy,
+    _get_system_proxy_bypass,
+    _host_bypasses_proxy,
+    _is_loopback_proxy,
     _normalize_system_proxy_entry,
+    _parse_proxy_bypass,
+    _proxy_endpoint_listening,
     _read_clipboard_text,
     _set_download_sleep_guard,
+    _url_host_for_bypass,
     _windows_downloads_dir,
 )
 from core.media import (
@@ -82,7 +89,7 @@ from core.auth import (
 )
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -139,7 +146,7 @@ def _resolve_bin(name: str):
     frozen = bool(getattr(sys, "frozen", False))
     if frozen:
         # Packaged builds must only trust binaries shipped inside their own app dir.
-        cands += [_app_dir() / "bin", _app_dir() / "_internal" / "bin", _app_dir()]
+        cands += [_app_dir() / "bin", _app_dir() / "_internal" / "bin", _app_dir() / "_internal", _app_dir()]
     else:
         cands.append(_app_dir() / "bin")
         cands.append(_app_dir() / "cli")
@@ -186,7 +193,30 @@ _BUNDLED = bool(getattr(sys, "frozen", False))
 ROOT = _find_root() or _app_dir()
 YTDLP = _resolve_bin("yt-dlp.exe")
 FFMPEG = _resolve_bin("ffmpeg.exe")
+ARIA2C = _resolve_bin("aria2c.exe")
 FFMPEG_DIR = (FFMPEG.parent if FFMPEG else (YTDLP.parent if YTDLP else ROOT))
+
+
+def _find_aria2c():
+    """Return bundled/system aria2c path for multi-connection HTTP downloads, or ''."""
+    candidates = [ARIA2C]
+    if not getattr(sys, "frozen", False):
+        candidates.append(ROOT / "build_assets" / "aria2c.exe")
+    try:
+        candidates.append(_resolve_bin("aria2c.exe"))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        candidates.append(shutil.which("aria2c") or shutil.which("aria2c.exe"))
+    except Exception:  # noqa: BLE001
+        pass
+    for cand in candidates:
+        try:
+            if cand and Path(cand).is_file():
+                return str(Path(cand).resolve())
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
 
 
 def _default_output_dir() -> Path:
@@ -914,7 +944,8 @@ DEFAULT_SETTINGS = {
     "preferred_mode": "video",
     "preferred_quality": "best",
     "max_concurrent": 2,
-    "fragments": 8,
+    "fragments": 16,
+    "download_engine": "auto",
     "subtitles": False,
     "audio_format": "mp3",
     "embed_thumbnail": True,
@@ -946,6 +977,12 @@ def _normalize_settings(s):
     s["embed_subs"] = bool(s.get("embed_subs", False))
     s["clipboard_watch"] = bool(s.get("clipboard_watch", True))
     s["use_system_proxy"] = bool(s.get("use_system_proxy", False))
+    if s.get("download_engine") not in ("auto", "native"):
+        s["download_engine"] = "auto"
+    try:
+        s["fragments"] = max(1, min(32, int(s.get("fragments", 16))))
+    except Exception:  # noqa: BLE001
+        s["fragments"] = 16
     if s.get("preferred_mode") not in ("video", "audio", "subs", "thumb"):
         s["preferred_mode"] = "video"
     if str(s.get("preferred_quality") or "") not in ("best", "2160", "1440", "1080", "720", "480"):
@@ -1651,6 +1688,13 @@ class DownloadManager:
                         job["status"] = "queued"
                         job["stage"] = "正在补拉音轨…"
                         self._persist_locked()
+                if not job.get("_direct"):
+                    try:
+                        if getattr(self.api, "_auto_proxy_dead", lambda: False)():
+                            with self.lock:
+                                job["_direct"] = True
+                    except Exception:  # noqa: BLE001
+                        pass
                 cmd = self.api.build_download_cmd(job)
                 with self.lock:
                     ok_status = (job.get("status") == "queued") if attempt_no == 0 else (job.get("status") in ("queued", "running"))
@@ -1847,7 +1891,25 @@ class DownloadManager:
                     except Exception:  # noqa: BLE001
                         auto = True
                     attempts = int(job.get("attempts") or 0)
-                    if auto and cls["kind"] in ("network", "rate", "other") and attempts < 2:
+                    raw_tail = "\n".join(tail)
+                    if "--downloader" in cmd and not job.get("_no_aria2") and "aria2" in raw_tail.lower():
+                        job["_no_aria2"] = True
+                    proxy_fallback = False
+                    if "--proxy" in cmd and not job.get("_direct") and cls["kind"] in ("proxy", "network", "other", "rate"):
+                        try:
+                            can_fb = bool(self.api._can_fallback_direct())
+                        except Exception:  # noqa: BLE001
+                            can_fb = False
+                        if can_fb:
+                            job["_direct"] = True
+                            proxy_fallback = True
+                    if proxy_fallback:
+                        retry_delay = 1
+                        job["status"] = "error"
+                        job["retrying"] = True
+                        job["error"] = cls["friendly"]
+                        job["stage"] = "系统代理连接失败，1 秒后自动改用直连重试"
+                    elif auto and cls["kind"] in ("network", "rate", "other") and attempts < 2:
                         retry_delay = 3 * (attempts + 1)
                         job["status"] = "error"
                         job["retrying"] = True
@@ -3352,6 +3414,7 @@ class Api:
                 "ytdlp_version": self._ytdlp_version,
                 "ffmpeg_ok": bool(FFMPEG and FFMPEG.is_file()),
                 "ffmpeg_version": self._ffmpeg_version,
+                "aria2_ok": bool(_find_aria2c()),
                 "runtimes": list(self._runtimes or []),
             }
 
@@ -3450,14 +3513,109 @@ class Api:
         return groups
 
     # ---------- helpers ----------
-    def _effective_proxy(self, s=None):
+    def _proxy_bypass_patterns(self):
+        try:
+            return _parse_proxy_bypass(_get_system_proxy_bypass())
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _url_bypasses_system_proxy(self, url):
+        if not url:
+            return False
+        host = _url_host_for_bypass(url)
+        if not host:
+            return False
+        try:
+            return _host_bypasses_proxy(host, self._proxy_bypass_patterns())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _effective_proxy(self, s=None, url=None):
         s = s or self._settings
         proxy = str(s.get("proxy") or "").strip()
         if proxy:
+            # Manual proxy always wins (including deliberate global/rule routing decisions).
             return proxy
         if s.get("use_system_proxy"):
-            return _get_system_proxy()
+            sys_p = _get_system_proxy()
+            if sys_p and self._url_bypasses_system_proxy(url):
+                return ""
+            return sys_p
         return ""
+
+    def _proxy_is_manual(self, s=None):
+        s = s or self._settings
+        return bool(str(s.get("proxy") or "").strip())
+
+    def _can_fallback_direct(self, s=None):
+        """Auto system proxy (local proxy software / TUN) may safely fall back to direct."""
+        s = s or self._settings
+        if self._proxy_is_manual(s):
+            return False
+        if not s.get("use_system_proxy"):
+            return False
+        try:
+            sys_p = str(_get_system_proxy() or "").strip()
+        except Exception:  # noqa: BLE001
+            sys_p = ""
+        if not sys_p or not _valid_proxy_url(sys_p):
+            return False
+        try:
+            if _is_loopback_proxy(sys_p):
+                return True
+            return bool(_detect_tun_adapters())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _auto_proxy_dead(self, s=None):
+        s = s or self._settings
+        if not self._can_fallback_direct(s):
+            return False
+        try:
+            sys_p = str(_get_system_proxy() or "").strip()
+            if not sys_p:
+                return False
+            return not _proxy_endpoint_listening(sys_p)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _network_profile(self):
+        """Detect active network mode: system proxy (rule/global), TUN, or direct."""
+        try:
+            sys_proxy = str(_get_system_proxy() or "").strip()
+        except Exception:  # noqa: BLE001
+            sys_proxy = ""
+        try:
+            tun_adapters = _detect_tun_adapters()
+        except Exception:  # noqa: BLE001
+            tun_adapters = []
+        alive = False
+        if sys_proxy and _valid_proxy_url(sys_proxy):
+            try:
+                alive = _proxy_endpoint_listening(sys_proxy)
+            except Exception:  # noqa: BLE001
+                alive = False
+        if sys_proxy and (alive or not tun_adapters):
+            mode = "system"
+            label = "系统代理（规则/全局模式由本机代理软件分流）"
+            if tun_adapters:
+                label += " + TUN 虚拟网卡"
+            if not alive:
+                label += "（代理端口暂未监听，下载失败时自动改用直连）"
+        elif tun_adapters:
+            mode = "tun"
+            label = "TUN 透明代理（" + "、".join(tun_adapters[:2]) + "），直连流量自动经 TUN 转发"
+        else:
+            mode = "direct"
+            label = "直连（未检测到系统代理或 TUN 虚拟网卡）"
+        return {
+            "mode": mode,
+            "label": label,
+            "system_proxy": sys_proxy,
+            "system_proxy_alive": alive,
+            "tun_active": bool(tun_adapters),
+            "tun_adapters": tun_adapters,
+        }
 
     def _update_proxy_candidates(self):
         """Ordered proxies for update checks/downloads: configured -> system -> direct('')."""
@@ -3477,12 +3635,32 @@ class Api:
         return out
 
     def detect_system_proxy(self):
-        proxy = _get_system_proxy()
+        prof = self._network_profile()
+        proxy = prof["system_proxy"]
+        tun = prof["tun_adapters"]
+        mode = prof["mode"]
+        if mode == "tun":
+            return {
+                "ok": True, "proxy": "", "mode": "tun", "tun_active": True, "tun_adapters": tun,
+                "message": "检测到 TUN 透明代理（" + "、".join(tun[:2]) + "）：无需填写代理，保持直连即可自动经 TUN 转发。",
+            }
         if proxy:
-            return {"ok": True, "proxy": proxy, "message": f"已检测到系统代理：{proxy}"}
-        return {"ok": False, "proxy": "", "message": "未检测到正在启用的 Windows 系统代理"}
+            msg = f"已检测到系统代理：{proxy}"
+            if tun:
+                msg += f"；同时检测到 TUN 虚拟网卡（{'、'.join(tun[:2])}）"
+            if not prof["system_proxy_alive"]:
+                msg += "；该端口当前未监听，下载将自动回退直连/TUN"
+            return {
+                "ok": True, "proxy": proxy, "mode": "system",
+                "proxy_alive": prof["system_proxy_alive"],
+                "tun_active": bool(tun), "tun_adapters": tun, "message": msg,
+            }
+        return {
+            "ok": False, "proxy": "", "mode": "direct", "tun_active": False, "tun_adapters": [],
+            "message": "未检测到系统代理或 TUN 虚拟网卡（当前为直连模式）",
+        }
 
-    def net_args(self, s=None):
+    def net_args(self, s=None, url=None, disable_proxy=False):
         s = s or self._settings
         args = []
         mode = s.get("cookie_mode")
@@ -3494,7 +3672,7 @@ class Api:
                 args += ["--cookies-from-browser", s["browser"]]
         elif mode == "file" and s.get("cookies_file") and Path(s["cookies_file"]).is_file():
             args += ["--cookies", s["cookies_file"]]
-        proxy = self._effective_proxy(s)
+        proxy = "" if disable_proxy else self._effective_proxy(s, url=url)
         if proxy:
             args += ["--proxy", proxy]
         for rt in list(self._runtimes or []):
@@ -3510,9 +3688,9 @@ class Api:
         except Exception as e:  # noqa: BLE001
             log("mkdir output failed:", e)
         try:
-            frag = max(1, min(32, int(s.get("fragments") or 8)))
+            frag = max(1, min(32, int(s.get("fragments") or 16)))
         except Exception:  # noqa: BLE001
-            frag = 8
+            frag = 16
         template = str(s.get("filename_template") or "")
         if not _validate_filename_template(template):
             template = DEFAULT_SETTINGS["filename_template"]
@@ -3534,12 +3712,28 @@ class Api:
         rl = str(s.get("rate_limit") or "").strip()
         if rl:
             args += ["--limit-rate", rl]
-        args += self.net_args(s)
+        args += self.net_args(s, url=job.get("url"), disable_proxy=bool(job.get("_direct")))
         mode = job.get("mode") or "video"
         langs = str(s.get("sub_langs") or "zh.*,en.*").strip() or "zh.*,en.*"
         sections = _parse_sections_strict(job.get("sections") or "")
         if sections is None:
             sections = ""
+        # Multi-connection HTTP downloader (aria2c): saturate bandwidth on direct/HTTP progressive
+        # media; DASH/HLS stay native with --concurrent-fragments. Never used for live/sections,
+        # and SOCKS proxies stay on native yt-dlp (aria2c only supports HTTP proxy options).
+        proxy_for_engine = "" if job.get("_direct") else self._effective_proxy(s, url=job.get("url"))
+        socks_proxy = bool(re.match(r"^socks", str(proxy_for_engine or ""), re.I))
+        if (
+            s.get("download_engine", "auto") != "native"
+            and not job.get("is_live") and not job.get("_no_aria2")
+            and not sections and not socks_proxy and mode in ("video", "audio")
+        ):
+            aria = _find_aria2c()
+            if aria:
+                args += ["--downloader", f"http,ftp:{aria}"]
+                conns = max(1, min(16, frag))
+                if conns != 16:
+                    args += ["--downloader-args", f"aria2c:-x{conns} -s{conns} -j{conns}"]
         if mode == "subs":
             args += ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
         elif mode == "thumb":
@@ -3591,19 +3785,30 @@ class Api:
 
     # ---------- network / settings utilities ----------
     def test_proxy(self, proxy=None):
-        raw_proxy = str(proxy if proxy is not None else self._effective_proxy())
+        explicit = proxy is not None
+        raw_proxy = str(proxy if explicit else (self._effective_proxy() or ""))
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_proxy):
             return {"ok": False, "message": "代理地址包含非法字符"}
         proxy = raw_proxy.strip()
+        route = "proxy"
+        tun_adapters = []
         if not proxy:
-            return {"ok": False, "message": "未设置代理（也未检测到系统代理）"}
-        if not re.match(r"^(https?|socks5h?)://[^\s]+$", proxy, re.I):
+            if explicit:
+                return {"ok": False, "message": "未设置代理（也未检测到系统代理）"}
+            try:
+                tun_adapters = _detect_tun_adapters()
+            except Exception:  # noqa: BLE001
+                tun_adapters = []
+            route = "tun" if tun_adapters else "direct"
+        elif not re.match(r"^(https?|socks5h?)://[^\s]+$", proxy, re.I):
             return {"ok": False, "message": "代理格式不正确，示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"}
         curl = _curl_exe()
         if not curl:
             return {"ok": False, "message": "测试需要系统 curl，当前不可用"}
-        escaped_proxy = proxy.replace("\\", "\\\\").replace('"', '\\"')
-        cfg_bytes = f'proxy = "{escaped_proxy}"\n'.encode("utf-8")
+        cfg_bytes = None
+        if proxy:
+            escaped_proxy = proxy.replace("\\", "\\\\").replace('"', '\\"')
+            cfg_bytes = f'proxy = "{escaped_proxy}"\n'.encode("utf-8")
         probes = (
             ("cn", "国内", "https://api.bilibili.com/x/web-interface/nav"),
             ("global", "海外", "https://www.gstatic.com/generate_204"),
@@ -3613,11 +3818,14 @@ class Api:
         def _probe_one(key, label, endpoint):
             try:
                 t0 = time.time()
-                p = subprocess.run(
-                    [curl, "-sS", "-o", os.devnull, "-w", "%{http_code}", "--config", "-",
-                     "--connect-timeout", "6", "--max-time", "8", endpoint],
-                    input=cfg_bytes, capture_output=True, timeout=12, creationflags=CREATE_NO_WINDOW,
-                )
+                cmd = [curl, "-sS", "-o", os.devnull, "-w", "%{http_code}"]
+                if cfg_bytes is not None:
+                    cmd += ["--config", "-"]
+                cmd += ["--connect-timeout", "6", "--max-time", "8", endpoint]
+                kw = {"capture_output": True, "timeout": 12, "creationflags": CREATE_NO_WINDOW}
+                if cfg_bytes is not None:
+                    kw["input"] = cfg_bytes
+                p = subprocess.run(cmd, **kw)
                 code = (p.stdout or b"").decode("utf-8", "replace").strip()
                 ms = int((time.time() - t0) * 1000)
                 if p.returncode == 0 and code in ("200", "204", "301", "302"):
@@ -3647,10 +3855,19 @@ class Api:
             else:
                 last_err = r.get("error") or ""
                 parts.append(f"{label}不通")
+        prefix = ""
+        if route == "tun":
+            prefix = "TUN 模式（经透明代理直连）："
+        elif route == "direct":
+            prefix = "当前直连："
+        base = {"route": route, "proxy": proxy, "tun_active": bool(tun_adapters)}
         if any_ok:
-            return {"ok": True, "message": " · ".join(parts), "results": results}
-        return {"ok": False, "message": "代理连接失败（" + " · ".join(parts) + (f"：{last_err}" if last_err else "") + "）",
-                "results": results}
+            return {**base, "ok": True, "message": prefix + " · ".join(parts), "results": results}
+        fail_label = "连接失败" if route != "proxy" else "代理连接失败"
+        msg = prefix + fail_label + "（" + " · ".join(parts) + (f"：{last_err}" if last_err else "") + "）"
+        if route == "direct":
+            msg += "；如需访问海外站点，请在设置中填写代理或开启代理软件的规则/全局/TUN 模式"
+        return {**base, "ok": False, "message": msg, "results": results}
 
     def reset_settings(self):
         keep = ("cookie_mode", "browser", "cookies_file", "cookie_snapshot", "login_origin", "profiles", "active_profiles")
@@ -4138,6 +4355,7 @@ class Api:
             "ytdlp_version": self._ytdlp_version,
             "ffmpeg_ok": bool(FFMPEG and FFMPEG.is_file()),
             "ffmpeg_version": self._ffmpeg_version,
+            "aria2_ok": bool(_find_aria2c()),
             "runtimes": list(self._runtimes or []),
             "env_probing": not bool(getattr(self, "_env_probe_done", True)),
             "online_verify_platforms": list(ONLINE_VERIFY_PLATFORMS),
@@ -4208,8 +4426,13 @@ class Api:
                 "error_kind": "unsupported",
                 "error_action": "hongguo",
             }
-        cmd = [str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-J", "--flat-playlist", "--playlist-end", "100",
-               "--no-warnings", *self.net_args(), "--", url]
+        direct_first = False
+        try:
+            direct_first = bool(self._auto_proxy_dead())
+        except Exception:  # noqa: BLE001
+            direct_first = False
+        net = self.net_args(url=url, disable_proxy=direct_first)
+        used_proxy = "--proxy" in net
         log("PARSE", url)
 
         def _on_start(proc):
@@ -4219,25 +4442,45 @@ class Api:
                 elif token:
                     self._parse_procs[token] = proc
 
-        try:
-            code, out = run_capture(cmd, timeout=40, on_start=_on_start)
-        finally:
-            if token:
-                with self._parse_lock:
-                    self._parse_procs.pop(token, None)
+        def _run_parse(net_args):
+            cmd = [str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-J", "--flat-playlist", "--playlist-end", "100",
+                   "--no-warnings", *net_args, "--", url]
+            try:
+                c, o = run_capture(cmd, timeout=40, on_start=_on_start)
+            finally:
+                if token:
+                    with self._parse_lock:
+                        self._parse_procs.pop(token, None)
+            txt = strip_ansi(o)
+            inf = None
+            pos = txt.find("{")
+            if pos >= 0:
+                try:
+                    inf = json.loads(txt[pos:])
+                except Exception:  # noqa: BLE001
+                    inf = None
+            return c, txt, inf
+
+        code, text, info = _run_parse(net)
         cancelled = False
         if token:
             with self._parse_lock:
                 cancelled = token in self._parse_cancelled
-                self._parse_cancelled.discard(token)
-        info = None
-        text = strip_ansi(out)
-        start = text.find("{")
-        if start >= 0:
+        if (not isinstance(info, dict) and used_proxy and not cancelled and not direct_first):
+            can_fb = False
             try:
-                info = json.loads(text[start:])
+                can_fb = bool(self._can_fallback_direct())
             except Exception:  # noqa: BLE001
-                info = None
+                can_fb = False
+            if can_fb:
+                log("PARSE retry via direct (system proxy failed)", url)
+                code, text, info = _run_parse(self.net_args(url=url, disable_proxy=True))
+                if token:
+                    with self._parse_lock:
+                        cancelled = token in self._parse_cancelled
+        if token:
+            with self._parse_lock:
+                self._parse_cancelled.discard(token)
         if cancelled:
             return {"ok": False, "error": "已取消解析", "detail": "", "login": False,
                     "error_kind": "cancelled", "error_action": "", "cancelled": True}
@@ -4416,9 +4659,11 @@ class Api:
             except Exception:  # noqa: BLE001
                 s["max_concurrent"] = 2
             try:
-                s["fragments"] = max(1, min(32, int(s.get("fragments", 8))))
+                s["fragments"] = max(1, min(32, int(s.get("fragments", 16))))
             except Exception:  # noqa: BLE001
-                s["fragments"] = 8
+                s["fragments"] = 16
+            if s.get("download_engine") not in ("auto", "native"):
+                s["download_engine"] = "auto"
             if s.get("audio_format") not in ("mp3", "m4a"):
                 s["audio_format"] = "mp3"
             if s.get("cookie_mode") not in ("none", "browser", "file"):
@@ -4453,7 +4698,7 @@ class Api:
             normalized = _normalize_settings(s)
             warnings = []
             if isinstance(new_settings, dict):
-                for k in ("theme", "rate_limit", "filename_template", "sub_langs", "proxy", "max_concurrent", "fragments"):
+                for k in ("theme", "rate_limit", "filename_template", "sub_langs", "proxy", "max_concurrent", "fragments", "download_engine"):
                     if k in new_settings and normalized.get(k) != new_settings.get(k):
                         warnings.append(k)
             if not save_settings_file(normalized):
