@@ -100,9 +100,11 @@ def check_platform_account(platform_name: str, cookies: list, *, http_get_json=N
         return {"checked": False, "valid": None, "account": "", "reason": "network"}
 
     if platform_name == "YouTube":
+        # Only youtube.com scoped cookies are actually sent to YouTube; .google.com SAPISID
+        # proves a Google/Gmail login, not a YouTube login.
         pairs = _cookie_pairs(
             cookies,
-            ["youtube.com", "google.com"],
+            ["youtube.com"],
             {"SID", "HSID", "SSID", "APISID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID",
              "__Secure-1PAPISID", "__Secure-3PAPISID", "LOGIN_INFO", "PREF"},
         )

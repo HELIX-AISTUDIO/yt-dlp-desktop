@@ -73,6 +73,8 @@
     <div class="side-divider"></div>
 
     <div class="side-status" id="sideStatus"></div>
+
+    <div class="side-foot" id="sideFoot"></div>
   </aside>
 
   <main class="main" id="main">
@@ -316,7 +318,7 @@
                 <span class="hint-inline" id="proxyResult"></span>
               </div>
             </div>
-            <label class="check"><input type="checkbox" id="setUseSystemProxy"><span>自动跟随 Windows 系统代理 / TUN 虚拟网卡（规则、全局、TUN、直连均自动适配）</span></label>
+            <div class="proxy-auto-note"><span class="p-dot p-dot-ok"></span><span>网络模式由后台自动适配：系统代理（规则 / 全局）/ TUN 虚拟网卡 / 直连，无需手动开关。</span></div>
             <label class="check"><input type="checkbox" id="setSubtitles"><span>下载字幕</span></label>
             <label class="check"><input type="checkbox" id="setEmbedSubs"><span>字幕内嵌（需同时下载字幕）</span></label>
             <label class="check"><input type="checkbox" id="setEmbedThumb"><span>音频内嵌封面</span></label>
@@ -348,7 +350,7 @@
           <div class="upd-block">
             <div class="upd-row">
               <div class="upd-info">
-                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.4.2</span></div>
+                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.4.3</span></div>
                 <div class="upd-sub" id="appUpdateStatus">自动检查更新</div>
               </div>
               <div class="upd-actions">

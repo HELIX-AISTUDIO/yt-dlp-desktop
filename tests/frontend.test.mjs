@@ -27,7 +27,7 @@ const mockApi = {
   start_downloads: async (items) => { calls.push(['start_downloads', items]); return { ok: true, ids: ['j1'] }; },
 };
 window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) }) };
-window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig, tryBoot, flushPendingUpdateModal, maybeCheckUpdateOnResume, applySettingsToUI };');
+window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig, tryBoot, flushPendingUpdateModal, maybeCheckUpdateOnResume, applySettingsToUI, renderSideFoot, renderWizard, openLoginChoice, WIZ, systemBrowserPoll, startLocalBrowserScan };');
 const T = window.__test;
 T.state.boot = {
   app: { version: '1.3.9' },
@@ -1348,6 +1348,344 @@ await test('v1.4.2: download engine & fragments defaults plus TUN mode detection
     T.state.settings = oldSettings;
     mockApi.detect_system_proxy = oldDetect;
     T.applySettingsToUI();
+  }
+});
+
+await test('v1.4.3: automatic proxy has no frontend checkbox, sidebar leans compact with useful footer', async () => {
+  assert.equal(document.querySelector('#setUseSystemProxy'), null, 'proxy auto-follow must be backend policy without checkbox');
+  assert.equal(document.querySelector('.proxy-auto-note') !== null, true);
+  const cssBase = fs.readFileSync(path.join(ROOT, 'web', 'style.css'), 'utf8');
+  assert.ok(cssBase.includes('width: 204px;'), 'sidebar width should be narrowed to 204px');
+  const oldBoot = { ...T.state.boot };
+  try {
+    T.state.boot.app = { name: 'yt-dlp', version: '1.4.3' };
+    T.renderSideFoot();
+    const foot = el('#sideFoot');
+    assert.ok(foot && text(foot).includes('使用引导'));
+    assert.ok(text(foot).includes('下载文件夹'));
+    assert.ok(text(foot).includes('v1.4.3'));
+    assert.ok(text(foot).includes('自动代理'));
+  } finally {
+    T.state.boot = oldBoot;
+  }
+});
+
+await test('v1.4.3: login wizard scans local browser logins and can reuse detected account', async () => {
+  const oldPlatforms = T.state.boot.platforms;
+  const oldBoot = { ...T.state.boot };
+  const oldScan = mockApi.browser_login_scan;
+  const oldAuto = mockApi.auto_login;
+  const oldSave = mockApi.save_settings;
+  const oldOpen = mockApi.open_url;
+  const scanCalls = [];
+  const autoCalls = [];
+  const opened = [];
+  try {
+    T.state.boot = {
+      ...T.state.boot,
+      app: { name: 'yt-dlp', version: '1.4.3' },
+      platforms: { groups: [{ items: [
+        { name: 'X（Twitter）', logo: 'x.svg', color: '#111', login_url: 'https://x.com/login', match: ['x'] },
+        { name: '哔哩哔哩', logo: 'bilibili.svg', color: '#fb7299', login_url: 'https://passport.bilibili.com/login', match: ['bilibili'] },
+      ] }] },
+      browser_labels: { edge: 'Edge', chrome: 'Chrome' },
+    };
+    mockApi.browser_login_scan = async (plat) => {
+      scanCalls.push(plat);
+      return {
+        ok: true,
+        detected: [{ platform: 'X（Twitter）', browser: 'edge', browser_name: 'Edge', cookies: 12 }],
+        browsers: [{ id: 'edge', name: 'Edge', running: true, status: 'ok', platforms: ['X（Twitter）'] }],
+        message: '检测到本机浏览器已登录：Edge · X（Twitter）',
+      };
+    };
+    mockApi.auto_login = async (plat, bid) => {
+      autoCalls.push([plat, bid]);
+      return {
+        ok: true, code: 'ok', browser_name: 'Edge', cookies: 12, platforms: ['X（Twitter）'],
+        message: '已从 Edge 读取到登录态 X（Twitter）（12 条 Cookie）',
+        settings: { ...T.state.settings, cookie_mode: 'browser', browser: 'edge' },
+      };
+    };
+    mockApi.save_settings = async (patch) => ({ ok: true, settings: { ...T.state.settings, ...patch } });
+    mockApi.open_url = async (u) => { opened.push(u); return true; };
+
+    T.openLoginWizard();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(scanCalls.length === 1, 'opening login should scan local browsers');
+    assert.ok(text(el('#wizardBody')).includes('检测到本机浏览器已登录账号'));
+    assert.ok(text(el('#wizardBody')).includes('Edge · X（Twitter）'));
+
+    el('#wizardBody .wz-plat[data-plat="X（Twitter）"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(text(el('#wizardBody')).includes('检测到本机浏览器已登录 X（Twitter）'));
+    assert.ok(el('#wzSystem').textContent.includes('用系统浏览器登录'));
+    assert.ok(el('#wzEmbedded').textContent.includes('独立登录窗口'));
+
+    const useLocal = el('[data-wz-local="edge"]');
+    assert.ok(useLocal, 'detected browser account should have one-click import button');
+    useLocal.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(autoCalls[0], ['X（Twitter）', 'edge']);
+    assert.ok(text(el('#wizardBody')).includes('登录成功'));
+    assert.equal(T.state.settings.browser, 'edge');
+  } finally {
+    T.closeLoginWizard();
+    T.state.boot = oldBoot;
+    mockApi.browser_login_scan = oldScan;
+    mockApi.auto_login = oldAuto;
+    mockApi.save_settings = oldSave;
+    mockApi.open_url = oldOpen;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+});
+
+await test('v1.4.3: login choice lets user use system browser with auto-detect for Google OAuth platforms', async () => {
+  const oldBoot = { ...T.state.boot };
+  const oldScan = mockApi.browser_login_scan;
+  const oldOpen = mockApi.open_url;
+  const opened = [];
+  try {
+    T.state.boot = {
+      ...T.state.boot,
+      platforms: { groups: [{ items: [
+        { name: 'X（Twitter）', logo: 'x.svg', color: '#111', login_url: 'https://x.com/login', match: ['x'] },
+      ] }] },
+    };
+    mockApi.browser_login_scan = async () => ({ ok: true, detected: [], browsers: [], message: '未检测到本机浏览器已登录账号' });
+    mockApi.open_url = async (u) => { opened.push(u); return true; };
+    T.openLoginWizard();
+    await new Promise((r) => setTimeout(r, 25));
+    el('#wizardBody .wz-plat[data-plat="X（Twitter）"]').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(el('#wzSystem').classList.contains('primary'), 'OAuth-prone platform should highlight system browser login');
+    el('#wzSystem').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(opened.includes('https://x.com/login'));
+    assert.ok(text(el('#wizardBody')).includes('等待你在系统浏览器完成登录'));
+    assert.ok(text(el('#wizardBody')).includes('自动'));
+  } finally {
+    T.closeLoginWizard();
+    T.state.boot = oldBoot;
+    mockApi.browser_login_scan = oldScan;
+    mockApi.open_url = oldOpen;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+});
+
+await test('v1.4.3: targeted local scan preserves other platforms and stale scan results are ignored', async () => {
+  const oldBoot = { ...T.state.boot };
+  const oldScan = mockApi.browser_login_scan;
+  const platforms = [
+    { name: 'X（Twitter）', logo: 'x.svg', color: '#111', login_url: 'https://x.com/login', match: ['x'] },
+    { name: 'YouTube', logo: 'youtube.svg', color: '#f00', login_url: 'https://accounts.google.com/ServiceLogin', match: ['youtube'] },
+  ];
+  try {
+    T.state.boot = { ...T.state.boot, platforms: { groups: [{ items: platforms }] } };
+    const calls = [];
+    let resolveTargeted = null;
+    mockApi.browser_login_scan = (plat) => {
+      calls.push(plat);
+      if (!plat) {
+        return Promise.resolve({
+          ok: true,
+          detected: [{ platform: 'YouTube', browser: 'edge', browser_name: 'Edge', cookies: 5 }],
+          browsers: [{ id: 'edge', name: 'Edge', running: false, status: 'ok', platforms: ['YouTube'] }],
+          message: '检测到本机浏览器已登录：Edge · YouTube',
+        });
+      }
+      if (plat === 'X（Twitter）') {
+        return new Promise((resolve) => { resolveTargeted = resolve; });
+      }
+      return Promise.resolve({ ok: true, detected: [], browsers: [], message: '未检测到' });
+    };
+    T.openLoginWizard();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(T.WIZ.detected.length, 1);
+    assert.equal(T.WIZ.detected[0].platform, 'YouTube');
+
+    T.openLoginChoice('X（Twitter）');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(resolveTargeted !== null, true, 'targeted scan should start when X has no detected login');
+    resolveTargeted({ ok: true, detected: [], browsers: [], message: '未检测到' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(T.WIZ.detected.some((d) => d.platform === 'YouTube'), true,
+      'targeted scan for X must not wipe YouTube detection');
+    assert.equal(T.WIZ.detected.some((d) => d.platform === 'X（Twitter）'), false);
+
+    // A stale scan from a closed/reopened wizard session must not overwrite the newer session.
+    let resolveOld = null;
+    mockApi.browser_login_scan = () => new Promise((resolve) => { resolveOld = resolve; });
+    T.openLoginWizard();
+    const oldResolver = resolveOld;
+    T.closeLoginWizard();
+    T.openLoginWizard();
+    // Reopen starts a second pending scan; resolve the first (stale) one with fake detections.
+    oldResolver({ ok: true, detected: [{ platform: 'YouTube', browser: 'edge', browser_name: 'Edge', cookies: 9 }], browsers: [], message: '旧结果' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(T.WIZ.detected.length, 0, 'stale scan result from previous session must be ignored');
+  } finally {
+    T.closeLoginWizard();
+    T.state.boot = oldBoot;
+    mockApi.browser_login_scan = oldScan;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+});
+
+await test('v1.4.3: system browser login captures baseline before opening and polls only_new', async () => {
+  const oldBoot = { ...T.state.boot };
+  const oldScan = mockApi.browser_login_scan;
+  const oldAuto = mockApi.auto_login;
+  const oldOpen = mockApi.open_url;
+  const oldBaseline = mockApi.browser_login_baseline;
+  const oldCancel = mockApi.embedded_login_cancel;
+  const calls = [];
+  try {
+    T.state.boot = {
+      ...T.state.boot,
+      platforms: { groups: [{ items: [
+        { name: 'X（Twitter）', logo: 'x.svg', color: '#111', login_url: 'https://x.com/login', match: ['x'] },
+      ] }] },
+    };
+    mockApi.browser_login_scan = async () => ({ ok: true, detected: [], browsers: [], message: '未检测到' });
+    mockApi.browser_login_baseline = async (plat) => { calls.push(['baseline', plat]); return { ok: true }; };
+    mockApi.open_url = async (u) => { calls.push(['open', u]); return true; };
+    mockApi.embedded_login_cancel = async () => { calls.push(['cancel']); return { ok: true }; };
+    mockApi.auto_login = async (plat, bid, onlyNew) => {
+      calls.push(['auto', plat, bid, onlyNew]);
+      return { ok: false, code: 'decrypt_failed', message: 'Cookie 受系统加密（App-Bound Encryption）保护' };
+    };
+    T.openLoginWizard();
+    await new Promise((r) => setTimeout(r, 20));
+    T.openLoginChoice('X（Twitter）');
+    await new Promise((r) => setTimeout(r, 20));
+    el('#wzSystem').click();
+    await new Promise((r) => setTimeout(r, 30));
+    const iBase = calls.findIndex((c) => c[0] === 'baseline');
+    const iOpen = calls.findIndex((c) => c[0] === 'open');
+    const iCancel = calls.findIndex((c) => c[0] === 'cancel');
+    assert.ok(iBase >= 0 && iOpen > iBase, 'baseline must be captured before opening system browser');
+    assert.ok(iCancel >= 0 && iCancel < iBase, 'stale backend login epoch must be canceled before baseline');
+    T.WIZ.sysBusy = false;
+    await T.systemBrowserPoll();
+    await new Promise((r) => setTimeout(r, 15));
+    const autoCall = calls.find((c) => c[0] === 'auto');
+    assert.deepEqual(autoCall.slice(1), ['X（Twitter）', null, true], 'auto poll must pass only_new=true');
+    assert.ok(text(el('#wizardBody')).includes('系统加密'), 'decrypt_failed should stop polling and show honest guidance');
+  } finally {
+    T.closeLoginWizard();
+    T.state.boot = oldBoot;
+    mockApi.browser_login_scan = oldScan;
+    mockApi.auto_login = oldAuto;
+    mockApi.open_url = oldOpen;
+    mockApi.browser_login_baseline = oldBaseline;
+    mockApi.embedded_login_cancel = oldCancel;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+});
+
+await test('v1.4.3: back to platform list cancels backend epoch and ignores stale read result', async () => {
+  const oldBoot = { ...T.state.boot };
+  const oldScan = mockApi.browser_login_scan;
+  const oldAuto = mockApi.auto_login;
+  const oldCancel = mockApi.embedded_login_cancel;
+  let resolveRead = null;
+  let cancelCount = 0;
+  try {
+    T.state.boot = {
+      ...T.state.boot,
+      platforms: { groups: [{ items: [
+        { name: 'X（Twitter）', logo: 'x.svg', color: '#111', login_url: 'https://x.com/login', match: ['x'] },
+        { name: '哔哩哔哩', logo: 'bilibili.svg', color: '#f00', login_url: 'https://passport.bilibili.com/login', match: ['bilibili'] },
+      ] }] },
+    };
+    mockApi.browser_login_scan = async () => ({
+      ok: true,
+      detected: [{ platform: 'X（Twitter）', browser: 'edge', browser_name: 'Edge', cookies: 4 }],
+      browsers: [], message: '检测到',
+    });
+    mockApi.embedded_login_cancel = async () => { cancelCount += 1; return { ok: true }; };
+    mockApi.auto_login = () => new Promise((resolve) => { resolveRead = resolve; });
+    T.openLoginWizard();
+    await new Promise((r) => setTimeout(r, 25));
+    T.openLoginChoice('X（Twitter）');
+    await new Promise((r) => setTimeout(r, 15));
+    el('[data-wz-local="edge"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(T.WIZ.step, 'reading');
+    const beforeBack = cancelCount;
+    T.closeLoginWizard();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(cancelCount > beforeBack, 'closing during read must cancel backend login epoch');
+    T.openLoginWizard();
+    await new Promise((r) => setTimeout(r, 20));
+    T.openLoginChoice('哔哩哔哩');
+    await new Promise((r) => setTimeout(r, 15));
+    resolveRead({ ok: true, message: '旧 X 登录结果', cookies: 4, settings: { cookie_mode: 'browser', browser: 'edge' } });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.notEqual(T.WIZ.step, 'success', 'stale read result must not turn new platform flow into success');
+    assert.ok(!text(el('#wizardBody')).includes('登录成功'));
+    assert.equal(T.WIZ.platform && T.WIZ.platform.name, '哔哩哔哩');
+  } finally {
+    T.closeLoginWizard();
+    T.state.boot = oldBoot;
+    mockApi.browser_login_scan = oldScan;
+    mockApi.auto_login = oldAuto;
+    mockApi.embedded_login_cancel = oldCancel;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+});
+
+await test('v1.4.3: system browser guide Back cancels backend epoch and ignores stale poll result', async () => {
+  const oldBoot = { ...T.state.boot };
+  const oldScan = mockApi.browser_login_scan;
+  const oldAuto = mockApi.auto_login;
+  const oldBaseline = mockApi.browser_login_baseline;
+  const oldCancel = mockApi.embedded_login_cancel;
+  const oldOpen = mockApi.open_url;
+  let cancelCount = 0;
+  let resolvePoll = null;
+  try {
+    T.state.boot = {
+      ...T.state.boot,
+      platforms: { groups: [{ items: [
+        { name: 'X（Twitter）', logo: 'x.svg', color: '#111', login_url: 'https://x.com/login', match: ['x'] },
+        { name: '哔哩哔哩', logo: 'bilibili.svg', color: '#f00', login_url: 'https://passport.bilibili.com/login', match: ['bilibili'] },
+      ] }] },
+    };
+    mockApi.browser_login_scan = async () => ({ ok: true, detected: [], browsers: [], message: '未检测到' });
+    mockApi.browser_login_baseline = async () => ({ ok: true });
+    mockApi.open_url = async () => true;
+    mockApi.embedded_login_cancel = async () => { cancelCount += 1; return { ok: true }; };
+    mockApi.auto_login = () => new Promise((resolve) => { resolvePoll = resolve; });
+    T.openLoginWizard();
+    await new Promise((r) => setTimeout(r, 20));
+    T.openLoginChoice('哔哩哔哩');
+    await new Promise((r) => setTimeout(r, 20));
+    el('#wzSystem').click();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(T.WIZ.step, 'guide');
+    T.WIZ.sysBusy = false;
+    const pollPromise = T.systemBrowserPoll();
+    await new Promise((r) => setTimeout(r, 10));
+    const beforeBack = cancelCount;
+    el('#wzBack').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(cancelCount > beforeBack, 'guide Back must call embedded_login_cancel to bump backend epoch');
+    assert.equal(T.WIZ.step, 'pick');
+    resolvePoll({ ok: true, message: '旧登录结果', settings: { cookie_mode: 'browser' } });
+    await pollPromise;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(T.WIZ.step, 'pick', 'stale poll result must not switch back to success');
+  } finally {
+    T.closeLoginWizard();
+    T.state.boot = oldBoot;
+    mockApi.browser_login_scan = oldScan;
+    mockApi.auto_login = oldAuto;
+    mockApi.browser_login_baseline = oldBaseline;
+    mockApi.embedded_login_cancel = oldCancel;
+    mockApi.open_url = oldOpen;
+    await new Promise((r) => setTimeout(r, 15));
   }
 });
 

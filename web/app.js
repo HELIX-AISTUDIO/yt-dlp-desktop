@@ -450,6 +450,7 @@ async function boot() {
   applySidebar();
   renderQuickPlatforms();
   renderAbout();
+  renderSideFoot();
   applySettingsToUI();
   renderLoginStatus();
   renderPlatforms();
@@ -558,6 +559,16 @@ function bindNav() {
     if (!row) return;
     if (row.dataset.sideAction === 'login') openLoginWizard();
     else switchPage('settings');
+  });
+  const sf = $('#sideFoot');
+  if (sf) sf.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-side-foot]');
+    if (!b) return;
+    if (b.dataset.sideFoot === 'out') { api('open_output_dir'); }
+    else if (b.dataset.sideFoot === 'help') {
+      const hb = $('#btnHelp');
+      if (hb) hb.click(); else openWelcome();
+    }
   });
 }
 
@@ -679,6 +690,20 @@ function renderSideStatus() {
   if (el) el.innerHTML = '<div class="group-label">状态</div>' + stRow(ls.active ? (verified ? 'green' : 'gray') : 'gray', '登录态', ls.short, ls.detail, 'login');
 }
 function renderAbout() { /* backend info hidden from UI */ }
+
+function renderSideFoot() {
+  const el = $('#sideFoot');
+  if (!el) return;
+  const ver = (state.boot && state.boot.app && state.boot.app.version) || '';
+  el.innerHTML = `<button type="button" class="side-foot-btn" data-side-foot="help">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.6 2.2c-.8.5-1.2 1-1.2 1.9"/><circle cx="12" cy="17" r=".7" fill="currentColor" stroke="none"/></svg>
+      <span>使用引导</span></button>
+    <button type="button" class="side-foot-btn" data-side-foot="out">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>
+      <span>下载文件夹</span></button>
+    <div class="side-foot-row"><span class="side-foot-ver">yt-dlp · v${esc(ver)}</span><span class="side-foot-ver">自动代理 / TUN</span></div>`;
+}
+
 
 function renderLoginStatus() {
   const ls = loginState();
@@ -1605,7 +1630,6 @@ function applySettingsToUI() {
   setVal('#setTheme', s.theme === 'dark' ? 'dark' : 'light');
   setVal('#setProxy', s.proxy || '');
   const pr = $('#setProxy'); if (pr) pr.classList.remove('invalid');
-  setChk('#setUseSystemProxy', !!s.use_system_proxy);
   setVal('#setRateLimit', s.rate_limit || '');
   setVal('#setSubLangs', s.sub_langs || 'zh.*,en.*');
   setVal('#setFilename', s.filename_template || '');
@@ -1690,42 +1714,108 @@ function bindSettings() {
 /* ============================================================
    login wizard (fool-proof, 3 steps)
    ============================================================ */
-const WIZ = { open: false, step: 'pick', platform: null, result: null, notice: '', timer: null, busy: false };
+const WIZ = {
+  open: false, step: 'pick', platform: null, result: null, notice: '', timer: null, busy: false,
+  sessionId: 0, flowId: 0, scanSeq: 0, scanSeqs: {}, scanStates: {}, detected: [],
+  sysTimer: null, sysBusy: false, sysSeq: 0, readSeq: 0, embBusy: false,
+};
 let embTimer = null;
 
 function loginTargets() {
   return state.boot.platforms.groups.flatMap((g) => g.items).filter((it) => it.login_url);
 }
 
+function oauthProneLogin(name) {
+  return ['YouTube', 'X（Twitter）', 'Instagram', 'Facebook', 'TikTok'].includes(String(name || ''));
+}
+
+function detectedForPlatform(name) {
+  return (WIZ.detected || []).filter((d) => d && d.platform === name);
+}
+
 function stopEmbeddedPolling() {
   if (embTimer) { clearInterval(embTimer); embTimer = null; }
 }
 
+function stopSystemPolling() {
+  if (WIZ.sysTimer) { clearInterval(WIZ.sysTimer); WIZ.sysTimer = null; }
+  WIZ.sysSeq = (WIZ.sysSeq || 0) + 1;
+}
+
+function scanStateFor(platform) {
+  const key = platform || '__all__';
+  const st = WIZ.scanStates && WIZ.scanStates[key];
+  if (st) return st;
+  if (platform && WIZ.scanStates && WIZ.scanStates.__all__) return WIZ.scanStates.__all__;
+  return {
+    state: 'scanning',
+    message: platform ? `正在检测 ${platform} 的本机浏览器登录态…` : '正在检测本机浏览器已登录账号…',
+    browsers: [], detected: [],
+  };
+}
+
 function openLoginWizard(presetName) {
+  stopEmbeddedPolling();
+  stopSystemPolling();
+  WIZ.sessionId = (WIZ.sessionId || 0) + 1;
+  WIZ.flowId = (WIZ.flowId || 0) + 1;
   WIZ.open = true;
   WIZ.step = 'pick';
   WIZ.result = null;
   WIZ.notice = '';
   WIZ.busy = false;
+  WIZ.scanSeq = (WIZ.scanSeq || 0) + 1;
+  WIZ.scanSeqs = {};
+  WIZ.scanStates = {};
+  WIZ.detected = [];
+  WIZ.sysBusy = false;
+  WIZ.embBusy = false;
   if (WIZ.timer) { clearTimeout(WIZ.timer); WIZ.timer = null; }
   const t = presetName ? loginTargets().find((x) => x.name === presetName) : null;
   WIZ.platform = t || null;
+  if (t) {
+    WIZ.step = 'login_choice';
+    WIZ.scanStates[t.name] = { state: 'scanning', message: `正在检测 ${t.name} 的本机浏览器登录态…`, browsers: [], detected: [] };
+  } else {
+    WIZ.scanStates.__all__ = { state: 'scanning', message: '正在检测本机浏览器已登录账号…', browsers: [], detected: [] };
+  }
   const m = $('#loginModal');
-  if (t) startEmbeddedLogin(t.name);
-  else renderWizard();
+  renderWizard();
   pushModal(m);
+  try { api('embedded_login_cancel'); } catch (e) { /* invalidate old backend epoch */ }
+  startLocalBrowserScan(t ? t.name : '');
 }
 
 function closeLoginWizard() {
   if (WIZ.timer) { clearTimeout(WIZ.timer); WIZ.timer = null; }
   stopEmbeddedPolling();
+  stopSystemPolling();
+  WIZ.sessionId = (WIZ.sessionId || 0) + 1;
+  WIZ.flowId = (WIZ.flowId || 0) + 1;
+  WIZ.readSeq = (WIZ.readSeq || 0) + 1;
   WIZ.open = false;
   WIZ.step = 'pick';
   WIZ.result = null;
   WIZ.notice = '';
+  WIZ.detected = [];
+  WIZ.scanStates = {};
+  WIZ.scanSeqs = {};
   const m = $('#loginModal');
   try { api('embedded_login_cancel'); } catch (e) { /* ignore */ }
   popModal(m);
+}
+
+async function backToPick() {
+  stopEmbeddedPolling();
+  stopSystemPolling();
+  WIZ.flowId = (WIZ.flowId || 0) + 1;
+  WIZ.readSeq = (WIZ.readSeq || 0) + 1;
+  WIZ.platform = null;
+  WIZ.step = 'pick';
+  WIZ.notice = '';
+  try { await api('embedded_login_cancel'); } catch (e) { /* ignore */ }
+  if (!WIZ.open || WIZ.step !== 'pick') return;
+  renderWizard();
 }
 
 function finishWizardAndRefresh() {
@@ -1739,18 +1829,48 @@ function finishWizardAndRefresh() {
   if (url && !state.parsing) doParse();
 }
 
-function afterLoginSuccess() {
+function afterLoginSuccess(sid, flow) {
+  const useSid = sid === undefined ? WIZ.sessionId : sid;
+  const useFlow = flow === undefined ? WIZ.flowId : flow;
   if (WIZ.timer) clearTimeout(WIZ.timer);
   refreshLoginOverview();
   WIZ.timer = setTimeout(() => {
-    if (WIZ.open && WIZ.step === 'success') finishWizardAndRefresh();
+    if (WIZ.open && WIZ.sessionId === useSid && WIZ.flowId === useFlow && WIZ.step === 'success') finishWizardAndRefresh();
   }, 3600);
 }
 
 function wizFootDefault() {
   return '<span>登录态只保存在本机；应用内登录仅在登录窗口存活时通过本机调试接口读取所选平台 Cookie，结束即关闭</span><span class="grow"></span>' +
-    '<button type="button" class="link-btn muted" id="wzBrowserLink">用系统浏览器登录（备选）</button>' +
+    '<button type="button" class="link-btn muted" id="wzBrowserLink">用系统浏览器登录（完成后自动检测）</button>' +
     '<button type="button" class="link-btn muted" id="wzManualLink">改用 cookies.txt 文件</button>';
+}
+
+function renderScanBanner(platform) {
+  const scan = scanStateFor(platform);
+  const entries = platform ? detectedForPlatform(platform) : (WIZ.detected || []);
+  if (scan.state === 'scanning' && !entries.length) {
+    return `<div class="wz-scan"><span class="spinner sm"></span><span>${esc(scan.message || '正在检测本机浏览器已登录账号…')}</span></div>`;
+  }
+  if (entries.length) {
+    const seen = new Set();
+    const items = entries.filter((e) => {
+      const k = `${e.platform}|${e.browser}`;
+      if (seen.has(k)) return false;
+      seen.add(k); return true;
+    });
+    if (platform) {
+      const btns = items.map((e, i) => `<button type="button" class="btn ${i === 0 ? 'primary' : 'ghost'} sm" data-wz-local="${esc(e.browser)}">使用本机 ${esc(e.browser_name)} 登录态</button>`).join('');
+      return `<div class="wz-scan ok"><span class="p-dot p-dot-ok"></span><div class="wz-scan-txt"><b>检测到本机浏览器已登录 ${esc(platform)}</b><span>${items.map((e) => `${esc(e.browser_name)} · ${e.cookies || 0} 条 Cookie`).join(' / ')}</span></div></div><div class="wz-local-list">${btns}</div>`;
+    }
+    const names = items.slice(0, 6).map((e) => `${esc(e.browser_name)} · ${esc(e.platform)}`).join('、') + (items.length > 6 ? ' 等' : '');
+    return `<div class="wz-scan ok"><span class="p-dot p-dot-ok"></span><div class="wz-scan-txt"><b>检测到本机浏览器已登录账号</b><span>${names}</span></div><button type="button" class="btn ghost sm" id="wzUseFirstDetected">一键使用</button></div>`;
+  }
+  if (scan.state === 'scanning') {
+    return `<div class="wz-scan"><span class="spinner sm"></span><span>${esc(scan.message || '正在检测本机浏览器已登录账号…')}</span></div>`;
+  }
+  const failed = (scan.browsers || []).filter((b) => b && b.status && b.status !== 'ok' && b.status !== 'not_found');
+  const detail = failed.length ? `（${failed.map((b) => `${b.name}: ${b.status === 'browser_running' ? '正在运行，关闭后可读取' : b.status === 'decrypt_failed' ? 'Cookie 受系统加密保护' : '未检测到'}`).join('；')}）` : '';
+  return `<div class="wz-scan"><span class="p-dot"></span><span>${esc((scan.message || '未检测到本机浏览器已登录账号') + detail)}</span></div>`;
 }
 
 function renderWizard() {
@@ -1771,15 +1891,62 @@ function renderWizard() {
     const targets = loginTargets();
     body.innerHTML = `
       <div class="wz-title">登录平台账号</div>
-      <p class="wz-desc">选择要登录的平台</p>
+      <p class="wz-desc">先检测本机浏览器已登录账号，可一键使用；也可以选择平台后打开独立窗口或系统浏览器登录。</p>
       ${ls.active ? `<div class="wz-note info">当前已启用登录态：<b>${esc(ls.title.replace('已登录 · ', ''))}</b>。重新登录一次可以刷新登录状态。</div>` : ''}
-      <div class="wz-grid">${targets.map((it) => `<button type="button" class="wz-plat ${isLoggedInPlatform(it.name) ? 'on' : ''}" data-plat="${esc(it.name)}"><span class="wz-plat-logo">${logoImg(it)}</span><span class="wz-plat-name">${esc(it.name)}</span>${isLoggedInPlatform(it.name) ? '<span class="wz-on" title="已登录"></span>' : ''}</button>`).join('')}</div>`;
+      ${renderScanBanner('')}
+      <div class="wz-grid">${targets.map((it) => {
+        const local = detectedForPlatform(it.name).length > 0;
+        return `<button type="button" class="wz-plat ${isLoggedInPlatform(it.name) || local ? 'on' : ''}" data-plat="${esc(it.name)}"><span class="wz-plat-logo">${logoImg(it)}</span><span class="wz-plat-name">${esc(it.name)}</span>${isLoggedInPlatform(it.name) ? '<span class="wz-on" title="已登录"></span>' : (local ? '<span class="wz-local-dot" title="本机浏览器已登录"></span>' : '')}</button>`;
+      }).join('')}</div>`;
     applyDynamicStyles(body);
     foot.innerHTML = wizFootDefault();
     $$('#wizardBody .wz-plat').forEach((b) => {
-      b.onclick = () => startEmbeddedLogin(b.dataset.plat);
+      b.onclick = () => openLoginChoice(b.dataset.plat);
     });
+    const useFirst = $('#wzUseFirstDetected');
+    if (useFirst) useFirst.onclick = () => {
+      const first = (WIZ.detected || [])[0];
+      if (first) wizardReadCookies(first.browser);
+    };
     if (WIZ.open && getTopModal() === $('#loginModal') && !$('#loginModal').contains(document.activeElement)) focusFirstInModal($('#loginModal'));
+    return;
+  }
+
+  if (step === 'login_choice') {
+    if (!p) { WIZ.step = 'pick'; renderWizard(); return; }
+    const local = detectedForPlatform(p.name);
+    const scan = scanStateFor(p.name);
+    const oauth = oauthProneLogin(p.name);
+    const locked = (scan.browsers || []).filter((b) => b && b.status === 'browser_running' && b.running);
+    const encrypted = (scan.browsers || []).filter((b) => b && b.status === 'decrypt_failed');
+    body.innerHTML = `
+      <div class="wz-title">登录 ${esc(p.name)}</div>
+      <p class="wz-desc">已自动检测本机浏览器登录态；选择最顺手的方式登录即可。</p>
+      ${renderScanBanner(p.name)}
+      ${(!local.length && locked.length) ? `<div class="wz-note info">检测到 ${esc(locked.map((b) => b.name).join('、'))} 正在运行。若已在浏览器登录 ${esc(p.name)}，关闭浏览器窗口后会自动读取登录态；也可以直接使用下方系统浏览器登录。</div>` : ''}
+      ${(!local.length && encrypted.length) ? `<div class="wz-note info">${esc(encrypted.map((b) => b.name).join('、'))} 的 Cookie 受系统加密（App-Bound Encryption）保护，无法直接读取。请使用独立登录窗口或 cookies.txt 导出。</div>` : ''}
+      ${(!local.length && scan.state === 'done') ? `<div class="wz-note info">没有直接读到 ${esc(p.name)} 的登录态：可以重新检测、用独立窗口登录，或用系统浏览器登录（完成后自动识别）。${oauth ? ' Google / Apple 等第三方登录会跳到系统浏览器，建议优先用系统浏览器。' : ''}</div>` : ''}
+      <div class="wz-actions">
+        <button type="button" class="btn ${oauth && !local.length ? 'primary' : 'ghost'}" id="wzSystem">用系统浏览器登录（自动检测）</button>
+        <button type="button" class="btn ${oauth || local.length ? 'ghost' : 'primary'}" id="wzEmbedded">打开独立登录窗口</button>
+        <button type="button" class="btn ghost" id="wzReadLocal">读取本机浏览器登录态</button>
+        <button type="button" class="btn ghost sm" id="wzRescan">重新检测</button>
+        <button type="button" class="btn ghost sm" id="wzBack">换一个平台</button>
+      </div>
+      <div class="wz-hint">独立窗口内使用 Google / Apple 等第三方账号登录时，验证可能跳到系统浏览器；软件会在后台同步检测登录态变化，仅在确认本次新登录后自动完成，避免误用旧账号。</div>`;
+    applyDynamicStyles(body);
+    foot.innerHTML = wizFootDefault();
+    $$('#wizardBody [data-wz-local]').forEach((b) => {
+      b.onclick = () => wizardReadCookies(b.dataset.wzLocal);
+    });
+    $('#wzSystem').onclick = () => startSystemBrowserLogin(p.name);
+    $('#wzEmbedded').onclick = () => startEmbeddedLogin(p.name);
+    $('#wzReadLocal').onclick = () => wizardReadCookies(null);
+    $('#wzRescan').onclick = () => {
+      WIZ.detected = (WIZ.detected || []).filter((d) => d && d.platform !== p.name);
+      startLocalBrowserScan(p.name);
+    };
+    $('#wzBack').onclick = () => backToPick();
     return;
   }
 
@@ -1795,9 +1962,10 @@ function renderWizard() {
           <div class="wz-wait-sub" id="wzWaitSub">扫码后等待页面跳转即可，通常几秒钟自动完成</div>
         </div>
       </div>
+      <div class="wz-note info" id="wzLocalHint">如果使用 Google / Apple 等第三方账号登录跳到系统浏览器：验证完成后关闭浏览器窗口，软件会自动识别本次新登录；如检测到旧账号不会自动覆盖。</div>
       <div class="wz-steps">
-        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的登录窗口里扫码或输入账号</div></div></div>
-        <div class="wz-step-item"><span class="n">2</span><div><div class="t">完成登录后自动保存</div></div></div>
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的登录窗口里扫码或输入账号</div><div class="d">使用 Google / Apple 登录时若跳转到系统浏览器，请在那里完成验证</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">完成登录后自动保存</div><div class="d">软件仅在本机浏览器登录态相对打开窗口前发生变化时自动完成</div></div></div>
       </div>
       ${WIZ.notice ? `<div class="wz-note">${esc(WIZ.notice)}</div>` : ''}
       <div class="wz-actions">
@@ -1808,13 +1976,7 @@ function renderWizard() {
     foot.innerHTML = wizFootDefault();
     $('#wzRead').onclick = () => embeddedManualFinish();
     $('#wzReopen').onclick = () => { if (p) startEmbeddedLogin(p.name); };
-    $('#wzBack').onclick = async () => {
-      stopEmbeddedPolling();
-      try { await api('embedded_login_cancel'); } catch (e) { /* ignore */ }
-      WIZ.step = 'pick';
-      WIZ.notice = '';
-      renderWizard();
-    };
+    $('#wzBack').onclick = () => backToPick();
     return;
   }
 
@@ -1824,33 +1986,43 @@ function renderWizard() {
       <p class="wz-desc">${esc(WIZ.notice || '登录窗口已关闭')}</p>
       <div class="wz-actions">
         <button type="button" class="btn primary big" id="wzReopen">重新打开登录窗口</button>
+        <button type="button" class="btn ghost" id="wzSystem">用系统浏览器登录（自动检测）</button>
         <button type="button" class="btn ghost" id="wzBack">换一个平台</button>
       </div>`;
     foot.innerHTML = wizFootDefault();
     $('#wzReopen').onclick = () => { if (p) startEmbeddedLogin(p.name); else { WIZ.step = 'pick'; renderWizard(); } };
-    $('#wzBack').onclick = () => { WIZ.step = 'pick'; WIZ.notice = ''; renderWizard(); };
+    const sb = $('#wzSystem');
+    if (sb) sb.onclick = () => { if (p) startSystemBrowserLogin(p.name); };
+    $('#wzBack').onclick = () => backToPick();
     return;
   }
 
   if (step === 'guide') {
     const name = p ? p.name : '平台';
     body.innerHTML = `
-      <div class="wz-title">在浏览器中登录 ${esc(p ? p.name : '所选平台')}</div>
-      <p class="wz-desc">在浏览器中登录后回到这里</p>
+      <div class="wz-title">在系统浏览器中登录 ${esc(name)}</div>
+      <p class="wz-desc">在弹出的浏览器页面完成登录，软件会在后台自动识别本次新登录并保存。</p>
+      <div class="wz-wait">
+        <span class="spinner"></span>
+        <div class="wz-wait-txt">
+          <div class="wz-wait-ttl">等待你在系统浏览器完成登录…</div>
+          <div class="wz-wait-sub">使用 Google / Apple 等第三方账号登录也可以；验证完成后若浏览器仍开着，关闭浏览器窗口即可自动读取</div>
+        </div>
+      </div>
       <div class="wz-steps">
-        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的页面完成登录</div></div></div>
-        <div class="wz-step-item"><span class="n">2</span><div><div class="t">回到这里，点「我已登录，读取登录态」</div></div></div>
+        <div class="wz-step-item"><span class="n">1</span><div><div class="t">在弹出的系统浏览器页面完成登录</div><div class="d">支持账号密码、扫码、Google / Apple 等第三方登录</div></div></div>
+        <div class="wz-step-item"><span class="n">2</span><div><div class="t">回到本窗口等待自动识别</div><div class="d">仅在本次登录产生新的 Cookie 后自动完成；若检测到旧账号不会自动覆盖，可点下方手动读取确认</div></div></div>
       </div>
       ${WIZ.notice ? `<div class="wz-note">${esc(WIZ.notice)}</div>` : ''}
       <div class="wz-actions">
-        <button type="button" class="btn primary big" id="wzRead">我已登录，读取登录态</button>
+        <button type="button" class="btn primary big" id="wzRead">我已登录，立即读取登录态</button>
         <button type="button" class="btn ghost" id="wzReopen">重新打开登录页</button>
         <button type="button" class="btn ghost" id="wzBack">换一个平台</button>
       </div>`;
     foot.innerHTML = wizFootDefault();
-    $('#wzRead').onclick = () => wizardReadCookies();
+    $('#wzRead').onclick = () => wizardReadCookies(null);
     $('#wzReopen').onclick = async () => { if (p && p.login_url) { await api('open_url', p.login_url); toast('已重新打开登录页', 'ok'); } };
-    $('#wzBack').onclick = () => { WIZ.step = 'pick'; WIZ.notice = ''; renderWizard(); };
+    $('#wzBack').onclick = () => backToPick();
     return;
   }
 
@@ -1859,7 +2031,7 @@ function renderWizard() {
       <div class="wz-reading">
         <span class="spinner lg"></span>
         <div class="wz-title">正在读取登录态…</div>
-        <p class="wz-desc">正在读取登录态…</p>
+        <p class="wz-desc">正在读取本机浏览器与登录窗口中的登录态…</p>
       </div>`;
     return;
   }
@@ -1876,10 +2048,12 @@ function renderWizard() {
       <div class="wz-actions">
         <button type="button" class="btn primary big" id="wzRead">我已关闭，重新检测</button>
         <button type="button" class="btn ghost" id="wzReopen">重新打开登录页</button>
+        <button type="button" class="btn ghost" id="wzBack">换一个平台</button>
       </div>`;
     foot.innerHTML = wizFootDefault();
-    $('#wzRead').onclick = () => wizardReadCookies();
+    $('#wzRead').onclick = () => wizardReadCookies(null);
     $('#wzReopen').onclick = async () => { if (p && p.login_url) { await api('open_url', p.login_url); toast('已重新打开登录页', 'ok'); } };
+    $('#wzBack').onclick = () => backToPick();
     return;
   }
 
@@ -1898,7 +2072,7 @@ function renderWizard() {
         <button type="button" class="btn ghost" id="wzBack">返回一键登录</button>
       </div>`;
     $('#wzExtStore').onclick = () => api('open_url', 'https://chromewebstore.google.com/search/get%20cookies.txt');
-    $('#wzBack').onclick = () => { WIZ.step = 'pick'; WIZ.notice = ''; renderWizard(); };
+    $('#wzBack').onclick = () => backToPick();
     $('#wzChooseFile').onclick = () => wizardChooseFile();
     return;
   }
@@ -1921,26 +2095,147 @@ function renderWizard() {
   }
 }
 
-async function wizardReadCookies() {
-  if (WIZ.busy) return;
-  WIZ.busy = true;
+function startLocalBrowserScan(forPlatform) {
+  if (!WIZ.open) return;
+  const key = forPlatform || '__all__';
+  const sid = WIZ.sessionId;
+  const seq = ++WIZ.scanSeq;
+  WIZ.scanSeqs[key] = seq;
+  WIZ.scanStates[key] = {
+    state: 'scanning',
+    message: forPlatform ? `正在检测 ${forPlatform} 的本机浏览器登录态…` : '正在检测本机浏览器已登录账号…',
+    browsers: [], detected: [],
+  };
+  if ((WIZ.step === 'pick' && !forPlatform) || (WIZ.step === 'login_choice' && WIZ.platform && WIZ.platform.name === forPlatform)) renderWizard();
+  (async () => {
+    let r = null;
+    try { r = await api('browser_login_scan', forPlatform || null); } catch (e) { r = null; }
+    if (!WIZ.open || WIZ.sessionId !== sid || WIZ.scanSeqs[key] !== seq) return;
+    if (r && r.ok) {
+      const det = forPlatform ? (r.detected || []).filter((d) => d && d.platform === forPlatform) : (r.detected || []);
+      if (!forPlatform) {
+        WIZ.detected = det;
+      } else {
+        const others = (WIZ.detected || []).filter((d) => d && d.platform !== forPlatform);
+        WIZ.detected = others.concat(det);
+      }
+      WIZ.scanStates[key] = { state: 'done', message: r.message || '', browsers: r.browsers || [], detected: det };
+    } else {
+      WIZ.scanStates[key] = { state: 'error', message: (r && r.message) || '检测本机浏览器登录态失败', browsers: [], detected: [] };
+    }
+    if ((WIZ.step === 'pick' && !forPlatform) || (WIZ.step === 'login_choice' && WIZ.platform && WIZ.platform.name === forPlatform)) renderWizard();
+  })();
+}
+
+function openLoginChoice(platformName) {
+  const t = loginTargets().find((x) => x.name === platformName);
+  if (!t) return;
+  WIZ.flowId = (WIZ.flowId || 0) + 1;
+  WIZ.readSeq = (WIZ.readSeq || 0) + 1;
+  stopSystemPolling();
+  stopEmbeddedPolling();
+  try { api('embedded_login_cancel'); } catch (e) { /* invalidate old epoch */ }
+  WIZ.platform = t;
+  WIZ.step = 'login_choice';
+  WIZ.notice = '';
+  if (!WIZ.scanStates[t.name]) {
+    WIZ.scanStates[t.name] = { state: 'scanning', message: `正在检测 ${t.name} 的本机浏览器登录态…`, browsers: [], detected: [] };
+  }
+  renderWizard();
+  if (!detectedForPlatform(t.name).length && WIZ.scanStates[t.name].state !== 'done') {
+    startLocalBrowserScan(t.name);
+  }
+}
+
+async function startSystemBrowserLogin(platformName) {
+  const t = loginTargets().find((x) => x.name === platformName);
+  if (!t) return;
+  stopEmbeddedPolling();
+  stopSystemPolling();
+  WIZ.readSeq = (WIZ.readSeq || 0) + 1;
+  const sid = WIZ.sessionId;
+  const flow = ++WIZ.flowId;
+  WIZ.platform = t;
+  WIZ.result = null;
+  WIZ.notice = '正在准备检测本次登录变化…';
+  WIZ.step = 'guide';
+  renderWizard();
+  try { await api('embedded_login_cancel'); } catch (e) { /* bump epoch to cancel stale reads */ }
+  const valid = () => WIZ.open && WIZ.sessionId === sid && WIZ.flowId === flow && WIZ.step === 'guide' && WIZ.platform && WIZ.platform.name === platformName;
+  if (!valid()) return;
+  try { await api('browser_login_baseline', platformName); } catch (e) { /* best effort */ }
+  if (!valid()) return;
+  WIZ.notice = '正在等待你在浏览器中完成登录，完成后会自动识别本次新登录…';
+  renderWizard();
+  if (t.login_url) {
+    try { api('open_url', t.login_url); } catch (e) { /* ignore */ }
+  }
+  if (WIZ.sysTimer) clearInterval(WIZ.sysTimer);
+  WIZ.sysTimer = setInterval(systemBrowserPoll, 4000);
+  setTimeout(systemBrowserPoll, 1800);
+}
+
+async function systemBrowserPoll() {
+  if (!WIZ.open || WIZ.step !== 'guide' || WIZ.sysBusy) return;
+  const platformName = WIZ.platform ? WIZ.platform.name : '';
+  if (!platformName) return;
+  const sid = WIZ.sessionId;
+  const flow = WIZ.flowId;
+  const seq = ++WIZ.sysSeq;
+  WIZ.sysBusy = true;
+  let res = null;
+  try { res = await api('auto_login', platformName, null, true); } catch (e) { res = null; }
+  WIZ.sysBusy = false;
+  if (!WIZ.open || WIZ.sessionId !== sid || WIZ.flowId !== flow || WIZ.step !== 'guide'
+      || !WIZ.platform || WIZ.platform.name !== platformName || seq !== WIZ.sysSeq) return;
+  if (res && res.settings && res.ok) state.settings = res.settings;
+  if (res && res.ok) {
+    stopSystemPolling();
+    WIZ.result = res;
+    WIZ.notice = '';
+    WIZ.step = 'success';
+    renderWizard();
+    afterLoginSuccess(sid, flow);
+    return;
+  }
+  if (res && (res.code === 'decrypt_failed' || res.code === 'baseline_missing' || res.code === 'login_unchanged' || res.code === 'no_browser')) {
+    stopSystemPolling();
+    WIZ.notice = (res.message || '无法自动读取本机浏览器登录态。') + (res.code === 'decrypt_failed' ? '' : ' 如已完成本次登录，可点下方「我已登录，立即读取登录态」手动确认使用。');
+  } else if (res && res.code === 'browser_running') {
+    const names = ((res.running || []).map((b) => b.name).join('、')) || '浏览器';
+    WIZ.notice = `检测到 ${names} 正在运行：完成登录后请关闭 ${names} 的所有窗口，软件会自动读取本次新登录。`;
+  } else if (res && res.code === 'platform_not_found') {
+    WIZ.notice = `等待在系统浏览器完成 ${platformName} 登录，完成后会自动识别本次新登录…`;
+  } else {
+    WIZ.notice = `等待在系统浏览器完成 ${platformName} 登录，完成后会自动识别本次新登录…`;
+  }
+  renderWizard();
+}
+
+async function wizardReadCookies(browserId) {
+  const platformName = WIZ.platform ? WIZ.platform.name : '';
+  if (!platformName) return;
+  stopSystemPolling();
+  const sid = WIZ.sessionId;
+  const flow = WIZ.flowId;
+  const req = ++WIZ.readSeq;
+  const valid = () => WIZ.open && WIZ.sessionId === sid && WIZ.flowId === flow && WIZ.readSeq === req && WIZ.platform && WIZ.platform.name === platformName;
   WIZ.step = 'reading';
   renderWizard();
   let res;
   try {
-    res = await api('auto_login', WIZ.platform ? WIZ.platform.name : '');
+    res = await api('auto_login', platformName, browserId || null);
   } catch (e) {
     res = { ok: false, code: 'exception', message: '读取登录态出错：' + e };
   }
-  WIZ.busy = false;
-  if (!WIZ.open) return;
+  if (!valid()) return;
   if (res && res.settings) state.settings = res.settings;
   WIZ.result = res;
   if (res && res.ok) {
     WIZ.step = 'success';
     WIZ.notice = '';
     renderWizard();
-    afterLoginSuccess();
+    afterLoginSuccess(sid, flow);
     return;
   }
   if (res && res.code === 'browser_running') {
@@ -1949,7 +2244,15 @@ async function wizardReadCookies() {
     return;
   }
   WIZ.notice = (res && res.message) || '读取失败，请重试。';
-  WIZ.step = 'guide';
+  if (res && (res.code === 'platform_not_found' || res.code === 'no_cookies' || res.code === 'no_browser'
+      || res.code === 'baseline_missing' || res.code === 'login_unchanged' || res.code === 'decrypt_failed')) {
+    WIZ.step = 'login_choice';
+    if (res.code === 'platform_not_found' || res.code === 'no_cookies') {
+      WIZ.detected = (WIZ.detected || []).filter((d) => d && d.platform !== platformName);
+    }
+  } else {
+    WIZ.step = 'guide';
+  }
   renderWizard();
 }
 
@@ -1958,15 +2261,19 @@ async function startEmbeddedLogin(platformName) {
   const t = loginTargets().find((x) => x.name === platformName);
   if (!t) return;
   stopEmbeddedPolling();
+  stopSystemPolling();
+  const sid = WIZ.sessionId;
+  const flow = ++WIZ.flowId;
+  WIZ.readSeq = (WIZ.readSeq || 0) + 1;
   WIZ.platform = t;
   WIZ.result = null;
   WIZ.notice = '';
   WIZ.step = 'embedded';
   renderWizard();
+  const valid = () => WIZ.open && WIZ.sessionId === sid && WIZ.flowId === flow && WIZ.step === 'embedded' && WIZ.platform && WIZ.platform.name === platformName;
   let r;
   try { r = await api('embedded_login_start', t.name); } catch (e) { r = { ok: false, message: '打开登录窗口失败：' + e }; }
-  if (!WIZ.open) { try { api('embedded_login_cancel'); } catch (e) { /* ignore */ } return; }
-  if (WIZ.step !== 'embedded' || !WIZ.platform || WIZ.platform.name !== platformName) {
+  if (!valid()) {
     try { api('embedded_login_cancel'); } catch (e) { /* ignore */ }
     return;
   }
@@ -1987,9 +2294,16 @@ function startEmbeddedPolling() {
 
 async function pollEmbedded() {
   if (!WIZ.open || WIZ.step !== 'embedded') { stopEmbeddedPolling(); return; }
-  let st;
-  try { st = await api('embedded_login_poll'); } catch (e) { return; }
-  if (!WIZ.open || WIZ.step !== 'embedded') { stopEmbeddedPolling(); return; }
+  if (WIZ.embBusy) return;
+  const sid = WIZ.sessionId;
+  const flow = WIZ.flowId;
+  const platformName = WIZ.platform ? WIZ.platform.name : '';
+  WIZ.embBusy = true;
+  let st = null;
+  try { st = await api('embedded_login_poll'); } catch (e) { st = null; }
+  WIZ.embBusy = false;
+  if (!WIZ.open || WIZ.sessionId !== sid || WIZ.flowId !== flow || WIZ.step !== 'embedded'
+      || !WIZ.platform || WIZ.platform.name !== platformName) { stopEmbeddedPolling(); return; }
   const res = st && st.result;
   if (res && res.ok) {
     stopEmbeddedPolling();
@@ -1998,7 +2312,7 @@ async function pollEmbedded() {
     WIZ.notice = '';
     WIZ.step = 'success';
     renderWizard();
-    afterLoginSuccess();
+    afterLoginSuccess(sid, flow);
     return;
   }
   if (res && !res.ok) {
@@ -2015,28 +2329,34 @@ async function pollEmbedded() {
 function updateEmbeddedStatus(st) {
   const t = $('#wzWaitTitle');
   const sub = $('#wzWaitSub');
+  const hint = $('#wzLocalHint');
+  if (hint && st && st.local_hint) hint.textContent = st.local_hint;
   if (!t || !sub) return;
   const p = WIZ.platform;
   const name = p ? p.name : '';
   const n = (st && st.domain_cookies) || 0;
   if (n > 0) {
-    t.textContent = `已检测到 ${name} 的 ${n} 条 Cookie，等待登录完成…`;
-    sub.textContent = '如果已经看到登录成功页面，也可以点下方「我已完成登录，立即读取」';
+    t.textContent = `已检测到 ${name} 的 ${n} 条站点 Cookie，等待账号登录完成…`;
+    sub.textContent = '如果已通过系统浏览器完成验证，请回到窗口；仅在检测到本次新登录变化后自动完成';
   } else if (st && !st.open && !st.result) {
     t.textContent = '登录窗口已关闭，正在确认登录状态…';
   } else {
     t.textContent = '等待你在登录窗口中完成登录…';
-    sub.textContent = '扫码后等待页面跳转即可，通常几秒钟自动完成';
+    sub.textContent = '扫码后等待页面跳转即可；使用 Google / Apple 登录跳转系统浏览器时，完成验证后关闭浏览器即可自动识别本次登录';
   }
 }
 
 async function embeddedManualFinish() {
   if (WIZ.busy) return;
+  if (!WIZ.platform) return;
+  const sid = WIZ.sessionId;
+  const flow = WIZ.flowId;
+  const platformName = WIZ.platform.name;
   WIZ.busy = true;
   let r;
   try { r = await api('embedded_login_finish'); } catch (e) { r = { ok: false, message: '读取登录态出错：' + e }; }
   WIZ.busy = false;
-  if (!WIZ.open) return;
+  if (!WIZ.open || WIZ.sessionId !== sid || WIZ.flowId !== flow || !WIZ.platform || WIZ.platform.name !== platformName) return;
   if (r && r.ok) {
     stopEmbeddedPolling();
     if (r.settings) state.settings = r.settings;
@@ -2044,7 +2364,7 @@ async function embeddedManualFinish() {
     WIZ.notice = '';
     WIZ.step = 'success';
     renderWizard();
-    afterLoginSuccess();
+    afterLoginSuccess(sid, flow);
     return;
   }
   const code = (r && r.code) || '';
@@ -2087,7 +2407,7 @@ async function wizardChooseFile() {
       WIZ.step = 'success';
       WIZ.notice = '';
       renderWizard();
-      afterLoginSuccess(true);
+      afterLoginSuccess();
       return;
     }
   } catch (e) { /* fallthrough */ }
@@ -2102,6 +2422,8 @@ function bindWizard() {
     const ml = e.target.closest('#wzManualLink');
     if (ml) {
       stopEmbeddedPolling();
+      stopSystemPolling();
+      WIZ.flowId = (WIZ.flowId || 0) + 1;
       try { await api('embedded_login_cancel'); } catch (err) { /* ignore */ }
       WIZ.notice = '';
       WIZ.step = 'manual';
@@ -2111,14 +2433,7 @@ function bindWizard() {
     const bl = e.target.closest('#wzBrowserLink');
     if (bl) {
       if (!WIZ.platform) { toast('请先选择要登录的平台', 'warn'); return; }
-      stopEmbeddedPolling();
-      try { await api('embedded_login_cancel'); } catch (err) { /* ignore */ }
-      WIZ.notice = '';
-      WIZ.step = 'guide';
-      renderWizard();
-      if (WIZ.platform.login_url) {
-        try { await api('open_url', WIZ.platform.login_url); } catch (err) { /* ignore */ }
-      }
+      startSystemBrowserLogin(WIZ.platform.name);
     }
   });
 }
@@ -3498,7 +3813,6 @@ function bindExtraSettings() {
     const el = $(id);
     if (el) el.onchange = () => setSetting(key, el.checked, { silent: false });
   };
-  chk('#setUseSystemProxy', 'use_system_proxy');
   chk('#setAutoRetry', 'auto_retry');
   chk('#setEmbedSubs', 'embed_subs');
   const dp = $('#btnDetectProxy');

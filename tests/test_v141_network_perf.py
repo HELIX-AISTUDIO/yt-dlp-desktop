@@ -340,3 +340,124 @@ def test_test_proxy_supports_direct_and_tun_routes(dummy_api, monkeypatch):
 
     r3 = dummy_api.test_proxy("")
     assert r3["ok"] is False
+
+
+def test_socks_dead_proxy_error_classified_and_download_falls_back_direct(tmp_path, monkeypatch):
+    import core.errors as core_errors
+    raw = ("ERROR: [generic] v: Unable to download webpage: SocksHTTPSConnection(host='example.test', port=443): "
+           "Failed to establish a new connection: [WinError 10061] 由于目标计算机积极拒绝，无法连接。 "
+           "(caused by TransportError(\"SocksHTTPSConnection(host='example.test', port=443)\"))")
+    cls = core_errors.classify_error(raw)
+    assert cls["kind"] == "proxy"
+    assert app._looks_like_proxy_transport_error(raw) is True
+    assert app._looks_like_proxy_transport_error("ERROR: timed out") is False
+
+    mgr = _bare_manager(tmp_path)
+    mgr.jobs["j1"] = {"id": "j1", "url": "https://example.test/v", "status": "queued", "mode": "video",
+                      "selector": "bv*+ba/b", "title": "t", "percent": 0, "attempts": 0, "subtitles": False}
+    built = []
+
+    class SocksFailProc:
+        pid = 99002
+        stdout = io.StringIO(raw + "\n")
+
+        def poll(self):
+            return 1
+
+        def wait(self):
+            return 1
+
+        def kill(self):
+            pass
+
+    class FailApi:
+        _settings = {"auto_retry": True, "output_dir": str(tmp_path)}
+
+        def build_download_cmd(self, job):
+            built.append(bool(job.get("_direct")))
+            return ["fake-ytdlp", "--proxy", "socks5://127.0.0.1:7897", "--", job["url"]]
+
+        def _auto_proxy_dead(self):
+            return False
+
+        def _can_fallback_direct(self):
+            return True
+
+        def _tray_notify(self, *a, **k):
+            pass
+
+    mgr.api = FailApi()
+    monkeypatch.setattr(app.subprocess, "Popen", lambda *a, **k: SocksFailProc())
+    monkeypatch.setattr(app, "_attach_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_close_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_terminate_process", lambda p, **k: None)
+    monkeypatch.setattr(app, "_set_download_sleep_guard", lambda on: True)
+    timers = []
+
+    class DummyTimer:
+        def __init__(self, delay, fn, args=()):
+            self.delay = delay
+            self.fn = fn
+            self.args = args
+            self.daemon = True
+            self.canceled = False
+            timers.append(self)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            self.canceled = True
+
+    monkeypatch.setattr(app.threading, "Timer", DummyTimer)
+    app.DownloadManager._run_job(mgr, "j1")
+    j = mgr.jobs["j1"]
+    assert j["_direct"] is True
+    assert j["retrying"] is True and "直连" in j["stage"]
+    assert timers and timers[0].delay == 1
+
+
+def test_run_job_preflight_dead_system_proxy_uses_direct_immediately(tmp_path, monkeypatch):
+    mgr = _bare_manager(tmp_path)
+    mgr.jobs["j1"] = {"id": "j1", "url": "https://example.test/v", "status": "queued", "mode": "video",
+                      "selector": "bv*+ba/b", "title": "t", "percent": 0, "attempts": 0, "subtitles": False}
+    built = []
+
+    class OkProc:
+        pid = 99003
+        stdout = io.StringIO("")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def kill(self):
+            pass
+
+    class PreflightApi:
+        _settings = {"auto_retry": True, "output_dir": str(tmp_path), "mode": "video"}
+
+        def build_download_cmd(self, job):
+            built.append(bool(job.get("_direct")))
+            if job.get("_direct"):
+                return ["fake-ytdlp", "--", job["url"]]
+            return ["fake-ytdlp", "--proxy", "socks5://127.0.0.1:7897", "--", job["url"]]
+
+        def _auto_proxy_dead(self):
+            return True
+
+        def _tray_notify(self, *a, **k):
+            pass
+
+    mgr.api = PreflightApi()
+    monkeypatch.setattr(app.subprocess, "Popen", lambda *a, **k: OkProc())
+    monkeypatch.setattr(app, "_attach_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_close_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_terminate_process", lambda p, **k: None)
+    monkeypatch.setattr(app, "_set_download_sleep_guard", lambda on: True)
+    monkeypatch.setattr(app, "_media_audio_stream_present", lambda p: True)
+    app.DownloadManager._run_job(mgr, "j1")
+    assert built == [True], "dead auto system proxy must switch to direct before building command"
+    assert mgr.jobs["j1"]["status"] == "done"

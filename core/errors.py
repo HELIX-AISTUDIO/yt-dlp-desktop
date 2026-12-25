@@ -189,6 +189,9 @@ ERROR_HINTS = [
     ("tunnel connection failed", "代理连接失败：请检查设置中的代理地址是否正确。"),
     ("proxyerror", "代理连接失败：请检查设置中的代理地址是否正确。"),
     ("unable to connect to proxy", "代理连接失败：请检查设置中的代理地址是否正确。"),
+    ("sockshttpsconnection", "代理连接失败：请检查系统代理是否已启动，或软件会自动改用直连重试。"),
+    ("sockshttpconnection", "代理连接失败：请检查系统代理是否已启动，或软件会自动改用直连重试。"),
+    ("socks5connection", "代理连接失败：请检查系统代理是否已启动，或软件会自动改用直连重试。"),
     ("http error 429", "请求过于频繁（429），请稍后再试。"),
     ("http error 412", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
     ("precondition failed", "平台风控拦截（HTTP 412）：请稍后重试、降低请求频率，或登录对应平台后再试。"),
@@ -240,7 +243,8 @@ def classify_error(text):
                                  "not available from your location")):
         kind, action = "geo", "proxy"
     elif any(k in low for k in ("proxyerror", "unable to connect to proxy", "http error 407",
-                                 "tunnel connection failed", "proxy authentication")):
+                                 "tunnel connection failed", "proxy authentication",
+                                 "sockshttpsconnection", "sockshttpconnection", "socks5connection")):
         kind, action = "proxy", "proxy"
     elif any(k in low for k in ("http error 429", "too many requests", "rate limit", "rate-limit")):
         kind, action = "rate", "retry"

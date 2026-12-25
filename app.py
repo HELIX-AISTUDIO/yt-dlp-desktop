@@ -89,7 +89,7 @@ from core.auth import (
 )
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -940,7 +940,7 @@ DEFAULT_SETTINGS = {
     "cookie_snapshot": "",
     "login_origin": "",
     "proxy": "",
-    "use_system_proxy": False,
+    "use_system_proxy": True,
     "preferred_mode": "video",
     "preferred_quality": "best",
     "max_concurrent": 2,
@@ -976,7 +976,8 @@ def _normalize_settings(s):
     s["auto_retry"] = bool(s.get("auto_retry", True))
     s["embed_subs"] = bool(s.get("embed_subs", False))
     s["clipboard_watch"] = bool(s.get("clipboard_watch", True))
-    s["use_system_proxy"] = bool(s.get("use_system_proxy", False))
+    # Backend policy: always auto-follow Windows system proxy / TUN unless advanced callers opt out.
+    s["use_system_proxy"] = True
     if s.get("download_engine") not in ("auto", "native"):
         s["download_engine"] = "auto"
     try:
@@ -1895,7 +1896,10 @@ class DownloadManager:
                     if "--downloader" in cmd and not job.get("_no_aria2") and "aria2" in raw_tail.lower():
                         job["_no_aria2"] = True
                     proxy_fallback = False
-                    if "--proxy" in cmd and not job.get("_direct") and cls["kind"] in ("proxy", "network", "other", "rate"):
+                    proxy_fail = cls["kind"] == "proxy" or (
+                        cls["kind"] in ("network", "other") and _looks_like_proxy_transport_error(raw_tail)
+                    )
+                    if "--proxy" in cmd and not job.get("_direct") and proxy_fail:
                         try:
                             can_fb = bool(self.api._can_fallback_direct())
                         except Exception:  # noqa: BLE001
@@ -2082,7 +2086,7 @@ def _download_file(url, dest, attempts=2, expected_sha256="", min_size=1_000_000
 # ============================================================
 EMBED_LOGIN = {
     "哔哩哔哩": (["SESSDATA"], ["bilibili.com"]),
-    "YouTube": (["LOGIN_INFO", "SAPISID", "__Secure-3PSID"], ["youtube.com", "google.com"]),
+    "YouTube": (["LOGIN_INFO", "SAPISID", "__Secure-3PSID"], ["youtube.com"]),
     "抖音": (["sessionid", "sessionid_ss", "sid_tt"], ["douyin.com"]),
     "小红书": (["web_session"], ["xiaohongshu.com"]),
     "微博": (["SUB"], ["weibo.com", "weibo.cn"]),
@@ -2094,6 +2098,31 @@ EMBED_LOGIN = {
     "网易云音乐": (["MUSIC_U"], ["music.163.com", "163.com"]),
     "QQ音乐": (["qm_keyst", "qqmusic_key"], ["qq.com"]),
 }
+
+
+def _platform_auth_fingerprint(cookies, platform_name):
+    """Stable in-memory fingerprint of a platform's auth cookies (never persisted/logged)."""
+    spec = EMBED_LOGIN.get(platform_name) or ([], [])
+    names = set(spec[0] or [])
+    now = time.time()
+    entries = []
+    for c in cookies or []:
+        if not isinstance(c, dict):
+            continue
+        nm = str(c.get("name") or "")
+        if nm not in names:
+            continue
+        exp = _to_float(c.get("expires")) or 0
+        if exp > 0 and exp < now:
+            continue
+        entries.append([
+            str(c.get("domain") or "").lower(),
+            str(c.get("path") or "/"),
+            nm,
+            str(c.get("value") or ""),
+        ])
+    entries.sort()
+    return hashlib.sha256(json.dumps(entries, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _pick_port():
@@ -2651,6 +2680,17 @@ def _pin_to_taskbar():
 # ============================================================
 # Cloud self-update (GitHub repo manifest + release assets)
 # ============================================================
+def _looks_like_proxy_transport_error(text):
+    low = str(text or "").lower()
+    hints = (
+        "proxyerror", "unable to connect to proxy", "tunnel connection failed",
+        "proxy authentication", "http error 407", "sockshttpsconnection",
+        "sockshttpconnection", "socks5connection", "failed to establish a new connection",
+        "winerror 10061", "connection refused", "connection reset", "connection aborted",
+    )
+    return any(h in low for h in hints)
+
+
 def _ver_key(v):
     nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
     while len(nums) < 3:
@@ -3536,7 +3576,7 @@ class Api:
         if proxy:
             # Manual proxy always wins (including deliberate global/rule routing decisions).
             return proxy
-        if s.get("use_system_proxy"):
+        if s.get("use_system_proxy", True):
             sys_p = _get_system_proxy()
             if sys_p and self._url_bypasses_system_proxy(url):
                 return ""
@@ -3552,7 +3592,7 @@ class Api:
         s = s or self._settings
         if self._proxy_is_manual(s):
             return False
-        if not s.get("use_system_proxy"):
+        if not s.get("use_system_proxy", True):
             return False
         try:
             sys_p = str(_get_system_proxy() or "").strip()
@@ -4678,7 +4718,7 @@ class Api:
             s["update_skipped_version"] = str(s.get("update_skipped_version") or "")[:40]
             s["onboarded"] = bool(s.get("onboarded"))
             s["proxy"] = str(s.get("proxy") or "").strip()
-            s["use_system_proxy"] = bool(s.get("use_system_proxy", False))
+            s["use_system_proxy"] = True
             s["cookies_file"] = s.get("cookies_file") or ""
             s["cookie_snapshot"] = s.get("cookie_snapshot") or ""
             if s.get("cookie_mode") == "none":
@@ -5541,7 +5581,9 @@ try {
 
     def _probe_browser_cookies(self, browser_id):
         """Use yt-dlp itself to verify cookies can be read from a browser, exporting to a random temp file."""
-        probe = "https://www.bilibili.com/video/BV1GJ411x7h7"
+        # Local unreachable direct URL: cookie extraction + export happen before any web request,
+        # so probing stays fast and works offline/proxy-free.
+        probe = "http://127.0.0.1:9/probe.mp4"
         fd, tmp_name = tempfile.mkstemp(prefix="cookies.probe.", suffix=".txt", dir=str(DATA_DIR))
         os.close(fd)
         export_tmp = Path(tmp_name)
@@ -5557,9 +5599,9 @@ try {
                 pass
 
         cmd = [
-            str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-v", "--simulate",
-            "--cookies-from-browser", browser_id, "--cookies", str(export_tmp),
-            "--socket-timeout", "15", "--retries", "1", "--print", "%(id)s", probe,
+            str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-v", "--simulate", "--no-warnings",
+            "--proxy", "", "--cookies-from-browser", browser_id, "--cookies", str(export_tmp),
+            "--socket-timeout", "5", "--retries", "0", "--print", "%(id)s", probe,
         ]
         code, out = run_capture(cmd, timeout=70)
         text = strip_ansi(out)
@@ -5589,15 +5631,217 @@ try {
             return {"ok": False, "code": "network", "detail": trim_detail(text)}
         return {"ok": False, "code": "error", "detail": trim_detail(text)}
 
-    def auto_login(self, platform=None):
+    def _match_browser_cookies(self, exported, target=None):
+        """Return {platform_name: [cookies]} for platforms with a valid login in exported cookies."""
+        out = {}
+        names = [target] if target in EMBED_LOGIN else list(EMBED_LOGIN)
+        for name in names:
+            spec = EMBED_LOGIN.get(name)
+            if not spec:
+                continue
+            sub = [c for c in exported if _domain_matches(c.get("domain", ""), spec[1])]
+            if not sub:
+                continue
+            try:
+                ok, _n = self._embedded_check(sub, name)
+            except Exception:  # noqa: BLE001
+                ok = False
+            if ok:
+                out[name] = sub
+        return out
+
+    def _ordered_login_browsers(self, browser_id=None):
+        try:
+            infos = browsers_info()
+        except Exception:  # noqa: BLE001
+            infos = []
+        installed = [b for b in infos if b.get("installed")]
+        if browser_id:
+            installed = [b for b in installed if b.get("id") == browser_id]
+        # Try immediately readable / closed browsers first; running Chromium still gets a best-effort try.
+        installed.sort(key=lambda b: (bool(b.get("running")) and not b.get("readable_while_running"),))
+        return infos, installed
+
+    def _login_baselines_store(self):
+        store = getattr(self, "_login_auth_baselines", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._login_auth_baselines = store
+        return store
+
+    def _login_baseline_times(self):
+        times = getattr(self, "_login_auth_baseline_times", None)
+        if not isinstance(times, dict):
+            times = {}
+            self._login_auth_baseline_times = times
+        return times
+
+    def _clear_browser_baseline(self, browser_id):
+        store = self._login_baselines_store()
+        for p in list(store.keys()):
+            d = store.get(p)
+            if isinstance(d, dict):
+                d.pop(browser_id, None)
+
+    def _store_browser_baseline(self, browser, auth_fps):
+        if not isinstance(auth_fps, dict) or not auth_fps:
+            return
+        bid = browser.get("id")
+        if not bid:
+            return
+        store = self._login_baselines_store()
+        times = self._login_baseline_times()
+        self._clear_browser_baseline(bid)
+        now = time.time()
+        for pname, fp in auth_fps.items():
+            if pname not in EMBED_LOGIN or not isinstance(fp, str):
+                continue
+            store.setdefault(pname, {})[bid] = fp
+            times[pname] = now
+
+    def _probe_browser_login(self, browser, target=None):
+        """Try one browser: export cookies, match target/all platforms, always clean temp export."""
+        bid = browser.get("id")
+        res = self._probe_browser_cookies(bid)
+        if not res.get("ok"):
+            return {"ok": False, "code": res.get("code") or "error",
+                    "detail": res.get("detail", ""), "running": bool(browser.get("running"))}
+        exp = res.get("export") or ""
+        exported = []
+        try:
+            if exp:
+                exported = _read_cookie_file(exp)
+        except Exception:  # noqa: BLE001
+            exported = []
+        finally:
+            if exp:
+                try:
+                    Path(exp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if not exported:
+            return {"ok": False, "code": "no_cookies"}
+        auth_fps = {nm: _platform_auth_fingerprint(exported, nm) for nm in EMBED_LOGIN}
+        matched = self._match_browser_cookies(exported, target)
+        if not matched:
+            return {"ok": False, "code": "target_missing" if target else "no_cookies",
+                    "auth_fps": auth_fps}
+        return {
+            "ok": True, "code": "ok", "browser": browser, "matched": matched,
+            "auth_fps": auth_fps,
+            "cookies": res.get("cookies") or sum(len(v) for v in matched.values()),
+        }
+
+    def _dedupe_cookies(self, cookies):
+        seen = set()
+        out = []
+        for c in cookies or []:
+            key = (str(c.get("domain") or "").lower(), str(c.get("path") or "/"), str(c.get("name") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(c)
+        return out
+
+    def _capture_login_baseline(self, platform, browser_id=None):
+        """Capture current target cookie fingerprints from readable local browsers."""
+        target = platform if platform in EMBED_LOGIN else None
+        _infos, installed = self._ordered_login_browsers(browser_id)
+        for b in installed:
+            hit = self._probe_browser_login(b, target=target)
+            self._store_browser_baseline(b, hit.get("auth_fps"))
+            if not hit.get("auth_fps"):
+                self._clear_browser_baseline(b.get("id"))
+        store = self._login_baselines_store()
+        return dict(store.get(platform, {})) if platform else {}
+
+    def _ensure_login_baseline(self, platform):
+        times = self._login_baseline_times()
+        store = self._login_baselines_store()
+        ts = float(times.get(platform) or 0)
+        if ts and time.time() - ts < 120 and platform in store:
+            return dict(store.get(platform, {}))
+        return self._capture_login_baseline(platform)
+
+    def browser_login_baseline(self, platform):
+        """Snapshot pre-login local browser auth state (used before opening system browser)."""
+        target = str(platform or "").strip()
+        if target not in EMBED_LOGIN:
+            return {"ok": False, "message": "该平台暂不支持本机浏览器登录态检测。"}
+        if not YTDLP:
+            return {"ok": False, "message": "未找到 yt-dlp 核心组件，无法准备登录检测。"}
+        self._capture_login_baseline(target)
+        return {"ok": True}
+
+    def _local_platform_login(self, platform, browser_id=None):
+        """Find cookies for one platform in local browsers without saving anything."""
+        target = platform if platform in EMBED_LOGIN else None
+        _infos, installed = self._ordered_login_browsers(browser_id)
+        errors = []
+        for b in installed:
+            hit = self._probe_browser_login(b, target=target)
+            if hit.get("ok"):
+                matched = hit.get("matched") or {}
+                sub = matched.get(target) if target else None
+                if sub:
+                    return {"ok": True, "browser": b, "cookies": sub,
+                            "count": len(sub), "errors": errors,
+                            "auth_fp": (hit.get("auth_fps") or {}).get(target or "")}
+            else:
+                errors.append({"browser": b.get("id"), "name": b.get("name"),
+                               "code": hit.get("code"), "running": bool(b.get("running"))})
+        return {"ok": False, "errors": errors}
+
+    def browser_login_scan(self, platform=None):
+        """Scan installed local browsers and report which accounts/platforms are already logged in."""
+        if not YTDLP:
+            return {"ok": False, "detected": [], "browsers": [],
+                    "message": "未找到 yt-dlp 核心组件，无法检测本机浏览器登录态。"}
+        target = str(platform or "").strip() or None
+        if target not in EMBED_LOGIN:
+            target = None
+        _infos, installed = self._ordered_login_browsers()
+        detected = []
+        browsers = []
+        for b in installed:
+            hit = self._probe_browser_login(b, target=target)
+            self._store_browser_baseline(b, hit.get("auth_fps"))
+            if not hit.get("auth_fps") and not hit.get("ok"):
+                self._clear_browser_baseline(b.get("id"))
+            item = {
+                "id": b.get("id"), "name": b.get("name"),
+                "running": bool(b.get("running")),
+                "status": "ok" if hit.get("ok") else (hit.get("code") or "error"),
+                "platforms": [],
+            }
+            if hit.get("ok"):
+                for pname, sub in (hit.get("matched") or {}).items():
+                    item["platforms"].append(pname)
+                    detected.append({
+                        "platform": pname, "browser": b.get("id"), "browser_name": b.get("name"),
+                        "cookies": len(sub), "account": "",
+                    })
+            browsers.append(item)
+        if detected:
+            names = "、".join(f"{d['browser_name']} · {d['platform']}" for d in detected[:4])
+            msg = f"检测到本机浏览器已登录：{names}"
+        elif browsers and any(b["status"] == "decrypt_failed" for b in browsers):
+            msg = "本机浏览器 Cookie 受系统加密（App-Bound Encryption）保护，无法直接读取，请使用应用内独立窗口登录或 cookies.txt。"
+        elif browsers and all(b["status"] == "browser_running" for b in browsers):
+            msg = "检测到浏览器正在运行且 Cookie 被占用，关闭浏览器窗口后可自动读取登录态。"
+        else:
+            msg = "未检测到本机浏览器已登录账号"
+        return {"ok": True, "detected": detected, "browsers": browsers, "message": msg}
+
+    def auto_login(self, platform=None, browser_id=None, only_new=False):
         """One-click login helper: try readable installed browsers, filter cookies to the target
-        platform domains and save only that subset as a snapshot."""
+        platform domains (or all logged-in platforms when no target) and save merged profiles.
+        When only_new=True only accept auth cookies that changed since the captured baseline."""
         target = str(platform or "").strip()
         if not YTDLP:
             return {"ok": False, "code": "no_ytdlp", "message": "未找到 yt-dlp 核心组件，无法读取登录态。", "settings": self._settings}
         epoch = self._current_login_epoch()
-        infos = browsers_info()
-        installed = [b for b in infos if b["installed"]]
+        all_infos, installed = self._ordered_login_browsers(browser_id)
         if not installed:
             return {
                 "ok": False, "code": "no_browser",
@@ -5605,52 +5849,58 @@ try {
                 "settings": self._settings,
             }
         errors = []
+        baselines = self._login_baselines_store() if only_new else {}
         for b in installed:
             if epoch != self._current_login_epoch():
                 return {"ok": False, "code": "canceled", "message": "登录操作已被取消或重置，未保存登录态。", "settings": self._settings}
-            if b["running"] and not b["readable_while_running"]:
-                continue
-            res = self._probe_browser_cookies(b["id"])
-            if res.get("ok"):
-                snapshot = ""
-                exp = res.get("export") or ""
-                stale = False
-                try:
-                    exported = _read_cookie_file(exp) if exp else []
-                    selected = []
-                    if not exported:
-                        errors.append((b["name"], "no_cookies", ""))
-                        continue
-                    if target in EMBED_LOGIN:
-                        selected = [c for c in exported if _domain_matches(c.get("domain", ""), EMBED_LOGIN[target][1])]
-                        ok_t = False
-                        if selected:
-                            try:
-                                ok_t, _nt = self._embedded_check(selected, target)
-                            except Exception:  # noqa: BLE001
-                                ok_t = False
-                        if not ok_t:
-                            errors.append((b["name"], "target_missing", ""))
-                            continue
-                    else:
-                        for _nm in EMBED_LOGIN:
-                            sub = [c for c in exported if _domain_matches(c.get("domain", ""), EMBED_LOGIN[_nm][1])]
-                            try:
-                                if sub and self._embedded_check(sub, _nm)[0]:
-                                    selected = sub
-                                    break
-                            except Exception:  # noqa: BLE001
-                                pass
-                        if not selected:
-                            errors.append((b["name"], "no_cookies", ""))
-                            continue
-                    lock = getattr(self, "_login_lock", None) or contextlib.nullcontext()
-                    with lock:
-                        if epoch != getattr(self, "_login_epoch", 0):
-                            stale = True
+            hit = self._probe_browser_login(b, target=target if target in EMBED_LOGIN else None)
+            if hit.get("ok"):
+                matched = hit.get("matched") or {}
+                if only_new:
+                    changed = {}
+                    skip_codes = []
+                    for nm, sub in matched.items():
+                        fp = (hit.get("auth_fps") or {}).get(nm)
+                        base = (baselines.get(nm) or {}).get(b.get("id"))
+                        if base is None:
+                            skip_codes.append("baseline_missing")
+                        elif fp == base:
+                            skip_codes.append("login_unchanged")
                         else:
+                            changed[nm] = sub
+                    if not changed:
+                        code = "baseline_missing" if "baseline_missing" in skip_codes else "login_unchanged"
+                        errors.append((b["name"], code, ""))
+                        continue
+                    matched = changed
+                if target in EMBED_LOGIN:
+                    platform_names = [target] if target in matched else []
+                else:
+                    platform_names = [nm for nm in EMBED_LOGIN if nm in matched]
+                selected = self._dedupe_cookies(
+                    [c for nm in platform_names for c in (matched.get(nm) or [])]
+                )
+                if not selected or not platform_names:
+                    errors.append((b["name"], "target_missing" if target else "no_cookies", ""))
+                    continue
+                snapshot = ""
+                saved_res = None
+                stale = False
+                lock = getattr(self, "_login_lock", None) or contextlib.nullcontext()
+                with lock:
+                    if epoch != getattr(self, "_login_epoch", 0):
+                        stale = True
+                    else:
+                        try:
                             snap_path = DATA_DIR / "cookies.txt"
-                            _write_cookies_file(selected, str(snap_path))
+                            for nm in platform_names:
+                                sub = self._dedupe_cookies(matched.get(nm) or [])
+                                if not sub:
+                                    continue
+                                pid = self._save_platform_profile(nm, sub, f"{b['name']} 登录")
+                                if not pid:
+                                    raise RuntimeError(f"保存 {nm} 账号档案失败")
+                            self._rebuild_snapshot_from_profiles()
                             snapshot = str(snap_path)
                             saved_res = self.save_settings({
                                 "cookie_mode": "browser", "browser": b["id"], "cookie_snapshot": snapshot,
@@ -5658,38 +5908,55 @@ try {
                             })
                             if not saved_res.get("ok"):
                                 snapshot = ""
-                except Exception as e:  # noqa: BLE001
-                    log("save cookie snapshot failed:", e)
-                    snapshot = ""
-                finally:
-                    if exp:
-                        try:
-                            Path(exp).unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        except Exception as e:  # noqa: BLE001
+                            log("save cookie snapshot failed:", e)
+                            snapshot = ""
                 if stale:
                     return {"ok": False, "code": "canceled", "message": "登录操作已被取消或重置，未保存登录态。", "settings": self._settings}
-                if not snapshot:
+                if not snapshot or not saved_res:
                     errors.append((b["name"], "save_failed", ""))
                     continue
                 saved = saved_res["settings"]
-                msg = f"已从 {b['name']} 读取到登录态"
-                if res.get("cookies"):
-                    msg += f"（{res['cookies']} 条 Cookie）"
-                msg += "，仅保存目标平台域 Cookie，高清与会员内容现在可以下载了。"
+                total = hit.get("cookies") or len(selected)
+                if target in EMBED_LOGIN:
+                    what = f"{target}（{total} 条 Cookie）"
+                elif platform_names:
+                    shown = "、".join(platform_names[:3]) + ("等" if len(platform_names) > 3 else "")
+                    what = f"{shown}（{total} 条 Cookie）"
+                else:
+                    what = f"（{total} 条 Cookie）"
+                msg = f"已从 {b['name']} 读取到登录态{what}，仅保存目标平台域 Cookie 并合并到账号档案，高清与会员内容现在可以下载了。"
+                detected = [{"platform": nm, "browser": b["id"], "browser_name": b["name"],
+                             "cookies": len(matched.get(nm) or [])} for nm in platform_names]
                 return {
                     "ok": True, "code": "ok", "browser": b["id"], "browser_name": b["name"],
-                    "cookies": res.get("cookies"), "snapshot": True,
-                    "message": msg, "settings": saved,
+                    "cookies": total, "platforms": platform_names, "detected": detected,
+                    "snapshot": True, "message": msg, "settings": saved,
                 }
-            errors.append((b["name"], res.get("code"), res.get("detail", "")))
-        blocked = [b for b in installed if b["running"] and not b["readable_while_running"]]
+            errors.append((b["name"], hit.get("code"), hit.get("detail", "")))
+        decrypt_names = [name for name, code, _ in errors if code == "decrypt_failed"]
+        if decrypt_names:
+            return {
+                "ok": False, "code": "decrypt_failed",
+                "message": f"{'、'.join(decrypt_names)} 的 Cookie 受系统加密（App-Bound Encryption）保护，无法自动读取。请改用 cookies.txt 文件导出，或使用应用内独立登录窗口。",
+                "settings": self._settings,
+            }
+        actual_running = {name for name, code, _ in errors if code == "browser_running"}
+        blocked = [b for b in installed if b["name"] in actual_running]
         if blocked:
             names = "、".join(b["name"] for b in blocked)
             return {
                 "ok": False, "code": "browser_running",
                 "running": [{"id": b["id"], "name": b["name"]} for b in blocked],
-                "message": f"{names} 正在运行，Cookie 文件被浏览器锁住了。关闭 {names} 的所有窗口后，再点一次即可。",
+                "message": f"{names} 正在运行，Cookie 文件被浏览器锁住了。请关闭 {names} 的所有窗口后，再点一次即可。",
+                "settings": self._settings,
+            }
+        if errors and all(code in ("baseline_missing", "login_unchanged") for _, code, _ in errors):
+            code = "baseline_missing" if any(c == "baseline_missing" for _, c, _ in errors) else "login_unchanged"
+            who = target or "该平台"
+            return {
+                "ok": False, "code": code,
+                "message": f"本机浏览器里的 {who} 登录态没有发生变化（可能仍是原有旧账号）。如已完成新账号登录请确认浏览器已保存 Cookie 后重试；如要使用原有账号，请直接点「使用本机…登录态」；如遇浏览器占用请先关闭浏览器。",
                 "settings": self._settings,
             }
         if any(code == "target_missing" for _, code, _ in errors):
@@ -5697,12 +5964,6 @@ try {
             return {
                 "ok": False, "code": "platform_not_found",
                 "message": f"浏览器里没有找到 {who} 的登录 Cookie：请确认已在浏览器中登录 {who} 后再试一次。",
-                "settings": self._settings,
-            }
-        if any(code == "decrypt_failed" for _, code, _ in errors):
-            return {
-                "ok": False, "code": "decrypt_failed",
-                "message": "浏览器对 Cookie 做了加密保护，无法直接读取。请点下方的「改用 cookies.txt 文件」。",
                 "settings": self._settings,
             }
         if errors and all(code == "network" for _, code, _ in errors):
@@ -5890,6 +6151,11 @@ try {
         if not plat or not plat.get("login_url"):
             return {"ok": False, "message": "该平台暂不支持应用内登录。"}
         self.embedded_login_cancel()
+        try:
+            baseline = self._ensure_login_baseline(platform_name)
+        except Exception as e:  # noqa: BLE001
+            log("capture login baseline failed:", _redact_text(str(e))[:120])
+            baseline = {}
         port = _pick_port()
         if not port:
             return {"ok": False, "message": "无法分配本机调试端口，请重试。"}
@@ -5899,7 +6165,10 @@ try {
             epoch = self._bump_login_epoch()
             s = {"platform": platform_name, "result": None, "closed": False, "stop": False,
                  "started": time.time(), "window": None, "proc": None, "port": port,
-                 "domain_cookies": 0, "epoch": epoch}
+                 "domain_cookies": 0, "epoch": epoch, "local_scan": True,
+                 "local_scanning": False, "last_local_scan": 0.0,
+                 "baseline": dict(baseline or {}),
+                 "local_hint": "正在同步检测本机浏览器已登录账号，完成验证后会自动保存…"}
             self._login_state = s
         try:
             proc = subprocess.Popen(
@@ -5946,6 +6215,15 @@ try {
                 if ok:
                     self._embedded_success(s, cookies, platform, epoch=epoch)
                     return
+            # If the user finished sign-in via an external browser (e.g. Google/Apple OAuth popup),
+            # poll local browser cookies in a background thread and auto-finish when detected.
+            if s.get("local_scan") and alive and not s.get("local_scanning"):
+                now = time.time()
+                if now - float(s.get("last_local_scan") or 0) >= 2.5:
+                    s["last_local_scan"] = now
+                    s["local_scanning"] = True
+                    threading.Thread(target=self._monitor_local_browser_login,
+                                     args=(s, platform, epoch), daemon=True).start()
             if s.get("closed"):
                 with self._login_lock:
                     if (
@@ -5963,7 +6241,71 @@ try {
                 return
             time.sleep(0.5)
 
-    def _embedded_success(self, s, cookies, platform, epoch=None):
+    def _monitor_local_browser_login(self, s, platform, epoch):
+        """Background scan of local browsers while the embedded login window is open.
+        Only auto-completes when auth cookies actually changed since the pre-login baseline."""
+        try:
+            with self._login_lock:
+                if s.get("stop") or s.get("result") is not None or self._login_state is not s or int(getattr(self, "_login_epoch", 0)) != epoch:
+                    return
+            found = self._local_platform_login(platform)
+            if found.get("ok") and found.get("cookies"):
+                browser = found.get("browser") or {}
+                bname = browser.get("name") or "本机浏览器"
+                fp = found.get("auth_fp")
+                base_map = s.get("baseline") if isinstance(s.get("baseline"), dict) else {}
+                has_base = browser.get("id") in base_map
+                base_fp = base_map.get(browser.get("id"))
+                if has_base and fp is not None and fp == base_fp:
+                    hint = (f"检测到本机 {bname} 已有 {platform} 登录态（与打开登录窗口前相同，可能仍是旧账号）。"
+                            f"如需使用旧账号请返回列表选择「使用本机 {bname} 登录态」；如正在登录新账号请完成登录。")
+                    with self._login_lock:
+                        if self._login_state is s and s.get("result") is None and not s.get("stop"):
+                            s["local_hint"] = hint
+                    return
+                if not has_base:
+                    hint = (f"检测到本机 {bname} 的 {platform} 登录态，但登录前无法读取该浏览器（可能正在运行或已加密）。"
+                            f"如已完成本次登录，请点上方「我已完成登录，立即读取」确认使用。")
+                    with self._login_lock:
+                        if self._login_state is s and s.get("result") is None and not s.get("stop"):
+                            s["local_hint"] = hint
+                    return
+                with self._login_lock:
+                    if s.get("stop") or s.get("result") is not None or self._login_state is not s or int(getattr(self, "_login_epoch", 0)) != epoch:
+                        return
+                self._embedded_success(s, found["cookies"], platform, epoch=epoch,
+                                       source_browser=browser, total_cookies=found.get("count"))
+                return
+            errs = found.get("errors") or []
+            codes = [str(e.get("code") or "") for e in errs if isinstance(e, dict)]
+            if "decrypt_failed" in codes:
+                bad = []
+                for e in errs:
+                    if isinstance(e, dict) and e.get("code") == "decrypt_failed" and e.get("name") and e["name"] not in bad:
+                        bad.append(e["name"])
+                hint = ("、".join(bad) or "本机浏览器") + " 的 Cookie 受系统加密（App-Bound Encryption）保护，无法直接读取。请使用 cookies.txt 导出，或直接在独立窗口内完成登录。"
+                with self._login_lock:
+                    if self._login_state is s and s.get("result") is None and not s.get("stop"):
+                        s["local_hint"] = hint
+                        s["local_scan"] = False
+                return
+            running = [e for e in errs if isinstance(e, dict) and e.get("code") == "browser_running"]
+            if running:
+                names = "、".join(str(e.get("name") or "浏览器") for e in running)
+                hint = (f"检测到 {names} 正在运行且 Cookie 文件被占用：如果已在浏览器完成验证，"
+                        f"请关闭 {names} 窗口后软件会自动读取并完成登录。")
+            else:
+                hint = "正在同步检测本机浏览器已登录账号，完成验证后会自动保存…"
+            with self._login_lock:
+                if self._login_state is s and s.get("result") is None and not s.get("stop"):
+                    s["local_hint"] = hint
+        except Exception as e:  # noqa: BLE001
+            log("local browser login scan failed:", _redact_text(str(e))[:120])
+        finally:
+            with self._login_lock:
+                s["local_scanning"] = False
+
+    def _embedded_success(self, s, cookies, platform, epoch=None, source_browser=None, total_cookies=None):
         with self._login_lock:
             if epoch is None:
                 epoch = s.get("epoch")
@@ -6010,9 +6352,19 @@ try {
                 s["stop"] = True
                 return s["result"]
             ok, n = self._embedded_check(cookies, platform)
+            if total_cookies:
+                n = max(n, int(total_cookies))
+            if source_browser:
+                src_name = source_browser.get("name") if isinstance(source_browser, dict) else str(source_browser)
+                browser_name = f"{platform} · {src_name}"
+                message = f"已从本机 {src_name} 读取到 {platform} 登录态（{n} 条 Cookie）"
+            else:
+                browser_name = f"{platform} · 应用内登录"
+                message = f"已登录 {platform}（{n} 条 Cookie）"
             s["result"] = {
-                "ok": True, "code": "ok", "cookies": n, "browser_name": f"{platform} · 应用内登录",
-                "message": f"已登录 {platform}（{n} 条 Cookie）",
+                "ok": True, "code": "ok", "cookies": n, "browser_name": browser_name,
+                "source_browser": (source_browser.get("name") if isinstance(source_browser, dict) else source_browser) or "",
+                "message": message,
                 "settings": saved,
             }
             s["stop"] = True
@@ -6035,6 +6387,7 @@ try {
                 "result": res,
                 "domain_cookies": s.get("domain_cookies", 0),
                 "waiting": bool(res is None),
+                "local_hint": s.get("local_hint", ""),
                 "settings": self._settings,
             }
 
@@ -6059,9 +6412,35 @@ try {
         s["domain_cookies"] = n
         if ok:
             return self._embedded_success(s, cookies, platform, epoch=epoch)
+        # Manual finish also checks local browser login state (e.g. finished Google OAuth in Edge/Chrome).
+        local = self._local_platform_login(platform)
+        if local.get("ok") and local.get("cookies"):
+            browser = local.get("browser") or {}
+            bname = browser.get("name") or "本机浏览器"
+            fp = local.get("auth_fp")
+            base_map = s.get("baseline") if isinstance(s.get("baseline"), dict) else {}
+            has_base = browser.get("id") in base_map
+            base_fp = base_map.get(browser.get("id"))
+            if has_base and fp is not None and fp == base_fp:
+                return {
+                    "ok": False, "code": "login_unchanged", "keep_open": not s.get("closed"),
+                    "message": (f"检测到本机 {bname} 的 {platform} 登录态与打开独立窗口前相同（可能仍是旧账号）。"
+                                f"如需使用该账号请返回选择「使用本机 {bname} 登录态」；如已登录新账号请完成后重试。"),
+                }
+            return self._embedded_success(s, local["cookies"], platform, epoch=epoch,
+                                          source_browser=browser, total_cookies=local.get("count"))
+        errs = [e for e in (local.get("errors") or []) if isinstance(e, dict)]
+        codes = [str(e.get("code") or "") for e in errs]
+        locked = [e.get("name") for e in errs if e.get("code") == "browser_running"]
+        decrypted = [e.get("name") for e in errs if e.get("code") == "decrypt_failed"]
+        extra = ""
+        if decrypted:
+            extra += f" 检测到 {'、'.join(str(x) for x in decrypted if x)} 的 Cookie 受系统加密（ABE）保护，无法直接读取；请改用 cookies.txt 导出或在独立窗口内完成登录。"
+        if locked:
+            extra += f" 检测到 {'、'.join(str(x) for x in locked if x)} 正在运行且占用 Cookie：如已在浏览器完成验证，请关闭该浏览器窗口后再点一次。"
         return {
             "ok": False, "code": "not_logged_in", "keep_open": not s.get("closed"),
-            "message": f"还没有检测到 {platform} 的登录状态：请确认已在登录窗口中完成登录（例如扫码后等待页面跳转），然后再点一次。",
+            "message": f"还没有检测到 {platform} 的登录状态：请确认已在登录窗口中完成登录（例如扫码后等待页面跳转），然后再点一次。{extra}",
         }
 
     def embedded_login_cancel(self):
@@ -6328,7 +6707,8 @@ JS_API_WHITELIST = (
     "validate_cookies_file", "open_url", "logout", "set_autostart", "pin_taskbar", "check_update",
     "start_update", "update_poll", "apply_update", "clipboard_peek", "clipboard_dismiss",
     "clipboard_clear_ignored", "clipboard_read", "login_overview", "check_login_health",
-    "login_profiles", "switch_profile", "delete_profile", "auto_login", "embedded_login_start",
+    "login_profiles", "switch_profile", "delete_profile", "auto_login", "browser_login_scan",
+    "browser_login_baseline", "embedded_login_start",
     "embedded_login_poll", "embedded_login_finish", "embedded_login_cancel", "test_cookies",
     "detect_system_proxy", "test_proxy", "cleanup_cache", "export_diagnostics", "export_settings",
     "import_settings", "reset_settings", "close_action", "open_output_dir", "open_file",

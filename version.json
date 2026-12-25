@@ -1,18 +1,20 @@
 {
-  "version": "1.4.2",
-  "published_at": "2026-12-24",
+  "version": "1.4.3",
+  "published_at": "2026-12-25",
   "notes": [
-    "下载速度大幅提升：内置多线程下载引擎（aria2c）自动接管 HTTP/HTTPS 文件下载，单文件即可多连接并行跑满宽带；默认分片并发提升至 16，DASH/HLS 视频分段并发拉取；设置中可切换「下载引擎」为原生兼容模式",
-    "代理模式全自动适配：新增「检测网络环境」，自动识别系统代理（规则/全局分流由代理软件处理）、TUN 透明代理与直连；自动跟随系统代理时遵循 Windows 代理绕过列表，本地代理端口未监听或临时失败会自动改用直连重试，不再卡死或误报网络错误",
-    "测速更实用：未配置代理时也可直接检测直连 / TUN 模式下的国内与海外线路延迟，节点通不通一目了然"
+    "登录更省心：点击登录先自动检测本机 Edge / Chrome 等浏览器已登录账号，可一键使用；支持用系统浏览器登录并自动识别本次新登录，使用 Google / Apple 等第三方账号跳转验证后也能自动识别完成（仅在登录态相对打开前发生变化时自动完成，避免误用旧账号）",
+    "独立登录窗口同步检测本机浏览器登录态：如果验证跳到系统浏览器，关闭浏览器窗口后自动读取本次新登录；遇到浏览器正在运行、Cookie 被占用或系统加密保护（App-Bound Encryption）会给出明确处理建议，不再反复提示关窗口",
+    "浏览器导入登录态会合并到账号档案并保留已有平台账号，不再覆盖旧的登录配置；YouTube 只认 youtube.com 域的有效登录 Cookie，避免仅登录 Google/Gmail 被误判为已登录 YouTube",
+    "代理自动跟随改为后端默认策略：无需在设置里手动勾选，自动适配 Windows 系统代理（规则 / 全局）、TUN 虚拟网卡与直连；系统代理端口失效（含 SOCKS）时解析与下载都会自动改用直连重试",
+    "界面更紧凑：左侧栏宽度收窄并新增底部快捷栏（使用引导、下载文件夹、版本与自动代理状态）；登录向导的检测、读取与轮询结果会按当前会话隔离，避免慢请求覆盖新页面或串到其他平台"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.2/yt-dlp-desktop-update.zip",
-  "update_size": 23587804,
-  "sha256": "f1cbc05c3f6571b949cabdf44a2d30d4b028acb6a0e260891b3d1f705dc1c7c5",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.2/yt-dlp-desktop-win64.zip",
-  "full_size": 167867811,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.2/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 129261618,
-  "installer_sha256": "6c8b55e079ac7d4116303d8bde6af7992718dc5a465c5228526764afa7364169",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-win64.zip",
+  "full_size": 0,
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-setup-win64.exe",
+  "installer_size": 0,
+  "installer_sha256": "",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
