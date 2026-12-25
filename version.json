@@ -9,12 +9,12 @@
     "界面更紧凑：左侧栏宽度收窄并新增底部快捷栏（使用引导、下载文件夹、版本与自动代理状态）；登录向导的检测、读取与轮询结果会按当前会话隔离，避免慢请求覆盖新页面或串到其他平台"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 23604169,
+  "sha256": "a3b1c489af353a93dc7a3e9b860d5783e8743ac4146d35f3f45d6aef199bb981",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-win64.zip",
-  "full_size": 0,
+  "full_size": 167885066,
   "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 0,
-  "installer_sha256": "",
+  "installer_size": 129272687,
+  "installer_sha256": "4d1dcd8516910c2e4bfabe0ed65b8475a6e4ca2c2bd88ed969f854acdb730a7c",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
