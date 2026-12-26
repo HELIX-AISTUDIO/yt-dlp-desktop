@@ -39,7 +39,7 @@ def test_private_session_needs_each_confirmation_and_only_posts_clean_link(downl
     monkeypatch.setattr(channels.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=send))
     monkeypatch.setattr(app, "run_capture", lambda *a, **kw: pytest.fail("no automatic fallback"))
     credentials = api_env / "fake.txt"
-    credentials.write_text("private cookie")
+    credentials.write_text("private cookie", encoding="utf-8")
     downloads._settings.update(cookie_mode="file", cookies_file=str(credentials))
     assert downloads.parse_url(pasted)["confirm_channel"]
     assert downloads.parse_url(pasted, confirmed_share=url + "2")["confirm_channel"]
@@ -57,7 +57,7 @@ def test_private_session_needs_each_confirmation_and_only_posts_clean_link(downl
     cmd = downloads.build_download_cmd(job)
     assert cmd[-2:] == ["--load-info-json", "-"] and "--cookies" not in cmd and "--downloader" not in cmd
     assert "test-private" in job["_channel_info"]["url"]
-    assert "test-private" not in str(cmd) + str(downloads.poll()) + (api_env / "jobs.json").read_text()
+    assert "test-private" not in str(cmd) + str(downloads.poll()) + (api_env / "jobs.json").read_text(encoding="utf-8")
     restored = app.DownloadManager(downloads)
     assert restored.snapshot()["jobs"][0]["error_action"] == "channel"
     assert restored.bulk_action("retry_failed") == 0
@@ -98,7 +98,7 @@ def test_archive_ignores_renamed_title_but_not_different_outputs(downloads, api_
     assert downloads.start_downloads([other])["skipped_existing"] == 1
     for opt in ({"mode": "audio"}, {"sections": "00:10-00:12"}, {"editing": True}, {"selector": "small"}):
         assert downloads.start_downloads([{**other, **opt}])["ids"]
-    assert "tracking" not in (api_env / "completed-files.json").read_text()
+    assert "tracking" not in (api_env / "completed-files.json").read_text(encoding="utf-8")
     file.rename(file.with_suffix(".moved"))
     assert downloads.start_downloads([other])["ids"]
     extra = downloads.start_downloads([{**other, "skip_existing": False}])["ids"][0]

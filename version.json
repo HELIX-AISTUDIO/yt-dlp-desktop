@@ -1,5 +1,5 @@
 {
-  "version": "1.5.0",
+  "version": "1.5.1",
   "published_at": "2026-12-26",
   "notes": [
     "新增微信视频号公开作品下载。粘贴分享链接，逐条确认发送至第三方 MTO 解析，直接在软件内选择画质和下载。服务会转交腾讯元宝，可能记录链接和 IP，不附带账号或 Cookie。仅用于获准保存的公开作品。",
@@ -9,12 +9,12 @@
     "修复大批量任务重启后丢失、暂停后遗漏任务、筛选后误清其他记录，以及切换账号或连续修改偏好时旧结果覆盖新选择的问题。",
     "减少升级时的临时文件和磁盘占用，保留失败回滚。更新不会清除个人设置和下载文件。"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.0/yt-dlp-desktop-update.zip",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-update.zip",
   "update_size": 0,
   "sha256": "",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.0/yt-dlp-desktop-win64.zip",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-win64.zip",
   "full_size": 0,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.0/yt-dlp-desktop-setup-win64.exe",
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-setup-win64.exe",
   "installer_size": 0,
   "installer_sha256": "",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"

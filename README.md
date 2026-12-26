@@ -5,7 +5,7 @@
 > 仓库：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop
 > 最新版本下载（Releases）：https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/latest
 
-当前源码版本：**v1.5.0**
+当前源码版本：**v1.5.1**
 
 ## 功能特性
 
