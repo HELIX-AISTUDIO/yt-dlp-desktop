@@ -1,4 +1,5 @@
 import io
+import base64
 import json
 import threading
 import time
@@ -79,6 +80,72 @@ def test_channel_limits_destination_and_rejects_unsafe_sources(monkeypatch):
                         lambda *_: SimpleNamespace(open=lambda *a, **kw: io.BytesIO(b'{"ok":false}')))
     with pytest.raises(channels.ChannelError):
         channels.resolve_public_share("https://weixin.qq.com/sph/Test12")
+
+
+def test_channel_preview_uses_official_cover_once_for_the_selected_record(downloads, monkeypatch):
+    from PIL import Image
+    image = io.BytesIO()
+    Image.new("RGB", (810, 1080), "#569144").save(image, format="JPEG")
+    calls = []
+    share = "https://weixin.qq.com/sph/Sample"
+    cover = "https://finder.video.qq.com/cover?temporary=FAKE"
+
+    def fetch(req, timeout):
+        calls.append(req.full_url)
+        if req.full_url == cover:
+            assert req.data is None and "Cookie" not in req.headers
+            return io.BytesIO(image.getvalue())
+        return io.BytesIO(json.dumps({"ok": True, "data": {
+            "h264_url": "https://finder.video.qq.com/video", "cover_url": cover,
+        }}).encode())
+
+    monkeypatch.setattr(channels.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    api = app.JsApiFacade(downloads)
+    assert not api.channel_preview("https://example.test/not-a-reference")
+    assert not calls
+    info = api.parse_url(share, "explicit-request", None, share)
+    assert "temporary" not in json.dumps(info)
+    ref = info["channel_ref"]
+    preview = api.channel_preview(ref)
+    assert preview.startswith("data:image/jpeg;base64,")
+    with Image.open(io.BytesIO(base64.b64decode(preview.split(",")[1], validate=True))) as decoded:
+        assert decoded.size == (540, 720)
+        decoded.verify()
+    assert api.channel_preview(ref) == preview
+    assert calls == ["https://v.mtotech.com/api/resolve", cover]
+    downloads._channel_sources[ref] = (time.monotonic() - 1, share, {})
+    assert api.channel_preview(ref) == ""
+    assert len(calls) == 2
+
+
+def test_invalid_poster_falls_back_to_a_bounded_video_read_without_resolving_again(monkeypatch):
+    from PIL import Image
+    image = io.BytesIO()
+    Image.new("RGB", (32, 48), "blue").save(image, format="JPEG")
+    for bad in ("file:///bad", "https://qpic.cn.test/1", "https://qpic.cn@elsewhere.test/x",
+                "https://127.0.0.1/cover", "https://finder.video.qq.com.bad/a"):
+        assert not channels._cover_url(bad)
+    assert channels._cover_url("http://wx.qpic.cn/test") == "https://wx.qpic.cn/test"
+    seen = []
+    def fetch(req, timeout):
+        seen.append(req.full_url)
+        if "qpic.cn" in req.full_url:
+            return io.BytesIO(b"not an image")
+        assert req.headers["Range"] == "bytes=0-2097151"
+        return io.BytesIO(b"....ftyp" + b"x" * 2100000)
+
+    def frame(cmd, **kw):
+        assert "pipe:0" in cmd and not any("https" in a for a in cmd)
+        assert len(kw["input"]) == 2 * 1024 * 1024
+        return SimpleNamespace(stdout=image.getvalue())
+
+    monkeypatch.setattr(channels.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    monkeypatch.setattr(channels.subprocess, "run", frame)
+    data = {"cover": "https://wx.qpic.cn/bad", "sources": {"h264": "https://finder.video.qq.com/test"}}
+    assert channels.preview_image(data, "ffmpeg.exe").startswith("data:image/jpeg;base64,")
+    assert seen == [data["cover"], data["sources"]["h264"]]
+    monkeypatch.setattr(channels, "_read_preview", lambda *a, **kw: b"bad")
+    assert not channels.preview_image(data, "ffmpeg.exe")
 
 
 def test_archive_ignores_renamed_title_but_not_different_outputs(downloads, api_env):

@@ -1,21 +1,19 @@
 {
-  "version": "1.5.1",
+  "version": "1.5.2",
   "published_at": "2026-12-26",
   "notes": [
-    "新增微信视频号公开作品下载。粘贴分享链接，逐条确认发送至第三方 MTO 解析，直接在软件内选择画质和下载。服务会转交腾讯元宝，可能记录链接和 IP，不附带账号或 Cookie。仅用于获准保存的公开作品。",
-    "支持一次截取多个片段、按章节单独保存、选择第 100 集以后的合集条目。剪辑兼容模式优先选择 H.264、AAC 和 MP4。",
-    "新增直播预约、重复下载识别和另存副本。主窗口点 × 后静默收至托盘，退出请右击托盘图标或按 Ctrl+Q。",
-    "修复切换链接时下错内容、整片与截取片段重名、提取音频误删视频、字幕或封面未生成却显示成功等问题。",
-    "修复大批量任务重启后丢失、暂停后遗漏任务、筛选后误清其他记录，以及切换账号或连续修改偏好时旧结果覆盖新选择的问题。",
-    "减少升级时的临时文件和磁盘占用，保留失败回滚。更新不会清除个人设置和下载文件。"
+    "微信视频号使用统一的「解析」按钮。粘贴后点击解析或按回车，结果直接显示在当前窗口。仅粘贴或批量识别不自动外发。",
+    "修复部分视频号封面空白。左侧优先显示作品原封面，加载失败时尝试从视频开头提取预览，竖屏画面完整显示。",
+    "浏览器登录信息受系统保护时，向导会引导你选择平台、打开独立窗口并完成验证。登录窗口意外关闭后可直接重试。",
+    "隐私说明：主动解析视频号时，仅将本条公开作品链接交给第三方 MTO 和腾讯元宝。服务可能记录链接及 IP，软件不附带账号或 Cookie。仅用于获准保存的作品。"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-update.zip",
-  "update_size": 23636926,
-  "sha256": "6e5c1064affdeb3114293810e8ad26d1a62823025ff3cf377b5866a782f1399d",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-win64.zip",
-  "full_size": 167918903,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 129303276,
-  "installer_sha256": "48246967d8c60ac24edda0b0906b3b83cf1397100341458c401387f1ce8c62de",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.2/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.2/yt-dlp-desktop-win64.zip",
+  "full_size": 0,
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.2/yt-dlp-desktop-setup-win64.exe",
+  "installer_size": 0,
+  "installer_sha256": "",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }

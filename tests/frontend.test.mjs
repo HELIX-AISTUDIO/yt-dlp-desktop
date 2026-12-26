@@ -1572,6 +1572,11 @@ await test('v1.4.3: system browser login captures baseline before opening and po
     const autoCall = calls.find((c) => c[0] === 'auto');
     assert.deepEqual(autoCall.slice(1), ['X（Twitter）', null, true], 'auto poll must pass only_new=true');
     assert.ok(text(el('#wizardBody')).includes('系统加密'), 'decrypt_failed should stop polling and show honest guidance');
+    assert.equal(T.WIZ.step, 'login_choice');
+    assert.ok(el('#wzEmbedded').classList.contains('primary'));
+    assert.equal(el('#wzReadLocal'), null);
+    assert.equal(el('#wzSystem'), null);
+    assert.equal(T.WIZ.sysTimer, null);
   } finally {
     T.closeLoginWizard();
     T.state.boot = oldBoot;
@@ -1982,8 +1987,9 @@ await test('Ctrl+Q explicitly offers exit and counts pending retries without qui
   }
 });
 
-await test('WeChat: automatic events only reveal the current share, each explicit click authorizes one request', async () => {
+await test('WeChat uses normal Parse and Enter, loads a private preview, and never submits just from paste or batch', async () => {
   const oldParse = mockApi.parse_url, oldStart = mockApi.start_downloads, oldExtract = mockApi.extract_batch_links;
+  const oldPreview = mockApi.channel_preview;
   const share = 'https://weixin.qq.com/sph/Demo123';
   const input = el('#urlInput');
   const requests = [];
@@ -1999,20 +2005,23 @@ await test('WeChat: automatic events only reveal the current share, each explici
           { selector: 'b', channel_codec: 'h265', label: 'H.265 · MP4' }] };
     };
     mockApi.start_downloads = async (items) => { submitted.push(items); return { ok: true, ids: ['test'] }; };
+    mockApi.channel_preview = async (ref) => ref === 'local-id' ? 'data:image/jpeg;base64,/9j/AA==' : '';
     input.value = share + '?tracking=private';
     input.dispatchEvent(new window.Event('input'));
-    assert.equal(el('#channelNotice').classList.contains('hidden'), false);
-    assert.equal(text(el('#channelURL')), share);
-    assert.match(text(el('#btnParse')), /确认发送至 MTO/);
+    assert.equal(el('#channelNotice'), null);
+    assert.equal(text(el('#btnParse')), '解析');
+    assert.doesNotMatch(text(el('.url-card')), /MTO|mtotech|腾讯元宝/);
     await T.doParse();
-    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter' }));
     assert.equal(requests.length, 0);
     await el('#btnParse').onclick();
+    await new Promise((r) => setTimeout(r, 0));
     assert.equal(requests.length, 1);
     assert.equal(requests[0][0], share);
     assert.equal(requests[0][3], share);
     assert.ok(!JSON.stringify(requests).includes('tracking'));
     assert.match(text(el('#resultArea')), /渠道测试/);
+    assert.doesNotMatch(text(el('#resultArea')), /MTO|腾讯提供|确认解析/);
+    assert.equal(el('#videoCard .thumb-wrap img').getAttribute('src'), 'data:image/jpeg;base64,/9j/AA==');
     assert.equal(el('#modeSeg [data-mode=thumb]').disabled, true);
     await T.queueDownload();
     assert.equal(submitted[0][0].channel_ref, 'local-id');
@@ -2021,16 +2030,90 @@ await test('WeChat: automatic events only reveal the current share, each explici
     input.value = share + '2';
     await el('#btnParse').onclick();
     assert.equal(requests.length, 1, 'a changed link cannot reuse an old button confirmation');
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', repeat: true }));
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', isComposing: true }));
+    assert.equal(requests.length, 1);
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter' }));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1][3], share + '2');
     mockApi.extract_batch_links = async () => ({ ok: true, urls: [share] });
     await T.runBatchFromText(share);
-    assert.equal(requests.filter((args) => args[3]).length, 1);
+    assert.equal(requests.filter((args) => args[3]).length, 2);
     assert.ok(el('[data-batch-open]'));
     el('[data-batch-open]').click();
-    assert.equal(requests.filter((args) => args[3]).length, 1);
-    assert.equal(el('#channelURL').textContent, share);
+    assert.equal(requests.filter((args) => args[3]).length, 2);
+    assert.equal(input.value, share);
+    assert.equal(text(el('#btnParse')), '解析');
   } finally {
     input.value = ''; input.dispatchEvent(new window.Event('input'));
     mockApi.parse_url = oldParse; mockApi.start_downloads = oldStart; mockApi.extract_batch_links = oldExtract;
+    mockApi.channel_preview = oldPreview;
+  }
+});
+
+await test('slow preview cannot paint on a different result and an invalid image cannot block download', async () => {
+  const oldParse = mockApi.parse_url, oldPreview = mockApi.channel_preview;
+  const input = el('#urlInput');
+  let release;
+  try {
+    mockApi.parse_url = async (url) => ({ ok: true, url, kind: 'video', title: url, channel_ref: url, qualities: [] });
+    mockApi.channel_preview = () => new Promise((r) => { release = r; });
+    input.value = 'https://weixin.qq.com/sph/TestA'; input.dispatchEvent(new window.Event('input'));
+    await el('#btnParse').onclick();
+    mockApi.channel_preview = async () => 'data:image/svg+xml,<svg onload="alert(1)"/>';
+    input.value = 'https://weixin.qq.com/sph/TestB'; input.dispatchEvent(new window.Event('input'));
+    await el('#btnParse').onclick();
+    release('data:image/jpeg;base64,/9j/AA==');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(el('#videoCard .thumb-wrap img'), null);
+    assert.equal(el('#btnDownload').disabled, false);
+  } finally {
+    input.value = ''; input.dispatchEvent(new window.Event('input'));
+    mockApi.parse_url = oldParse; mockApi.channel_preview = oldPreview;
+  }
+});
+
+await test('protected browser scan guides to one usable embedded login path, without closing the browser', async () => {
+  const oldBoot = T.state.boot, oldScan = mockApi.browser_login_scan;
+  const oldStart = mockApi.embedded_login_start, oldRead = mockApi.auto_login;
+  let scans = 0, started = 0;
+  try {
+    T.state.boot = { ...oldBoot, platforms: { groups: [{items: [
+      { name: '哔哩哔哩', login_url: 'https://example.test/login' }
+    ]}] } };
+    mockApi.browser_login_scan = async () => {
+      scans++;
+      return { ok: true, detected: [], browsers: [
+        { name: 'Edge', status: 'decrypt_failed' }, { name: 'Chrome', status: 'decrypt_failed' }
+      ], message: 'App-Bound Encryption' };
+    };
+    mockApi.embedded_login_start = async (platform) => {
+      assert.equal(platform, '哔哩哔哩'); started++; return { ok: false, message: '模拟独立窗口未打开' };
+    };
+    mockApi.auto_login = async () => { throw Error('should not read browser again'); };
+    T.openLoginWizard();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(text(el('#wizardBody .wz-recovery ol')), /下方选择.*应用内登录/);
+    assert.equal(el('#wizardBody .wz-recovery details').open, false);
+    assert.equal(el('#wzBrowserLink'), null);
+    el('[data-plat="哔哩哔哩"]').click();
+    assert.equal(scans, 1);
+    assert.equal(text(el('#wzEmbedded')), '应用内登录');
+    assert.ok(el('#wzEmbedded').classList.contains('primary'));
+    assert.equal(el('#wzSystem'), null);
+    assert.equal(el('#wzReadLocal'), null);
+    assert.match(text(el('#wizardBody .wz-recovery ol')), /立即读取/);
+    el('#wzEmbedded').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(started, 1);
+    assert.ok(el('#wzReopen'));
+    assert.ok(el('#wzManualLink'));
+    assert.equal(el('#wzSystem'), null);
+    assert.match(text(el('#wizardBody')), /先不要关闭/);
+  } finally {
+    T.closeLoginWizard(); T.state.boot = oldBoot; mockApi.browser_login_scan = oldScan;
+    mockApi.embedded_login_start = oldStart; mockApi.auto_login = oldRead;
   }
 });
 

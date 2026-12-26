@@ -94,7 +94,7 @@ from core.auth import (
 )
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -1289,7 +1289,7 @@ class DownloadManager:
                     continue
                 j = {k: v for k, v in raw.items() if not str(k).startswith("_")}
                 if channels.share_url(j.get("url")) and j.get("status") in ("queued", "running", "paused", "error"):
-                    j.update(status="error", error="请重新确认解析视频号链接。", error_kind="channel",
+                    j.update(status="error", error="临时地址已过期，请点「重新解析」。", error_kind="channel",
                              error_action="channel", stage="", detail="", speed="", eta="")
                 elif j.get("status") == "queued" and j.get("wait_live") and (j.get("scheduled_at") or 0) > time.time():
                     self.pending.append(j["id"])
@@ -1791,7 +1791,7 @@ class DownloadManager:
                     return
                 if channel and not channel_info:
                     job.update(status="error", retrying=False, error_kind="channel", error_action="channel",
-                               error="临时地址未保留。请重新确认解析视频号链接。", stage="")
+                               error="临时地址未保留，请点「重新解析」。", stage="")
                     return
                 expected_bytes = 0 if job.get("mode") in ("subs", "thumb") else int(job.get("expected_bytes") or 0)
             out_dir = choices.job_settings(job, getattr(self.api, "_settings", None) or {}).get("output_dir") or DEFAULT_OUTPUT_DIR
@@ -2018,7 +2018,7 @@ class DownloadManager:
                     job.pop("_pause", None)
                 elif channel and rc != 0:
                     job.update(status="error", stage="", speed="", eta="", retrying=False,
-                               error="视频号下载未完成，临时地址可能已过期。请重新确认解析。",
+                               error="视频号下载未完成，临时地址可能已过期。请点「重新解析」。",
                                error_kind="channel", error_action="channel", detail="")
                     job.pop("_channel_info", None)
                     notify = ("下载失败", job["error"])
@@ -3701,7 +3701,7 @@ class Api:
                 group["items"].insert(2, {
                     "name": "微信视频号", "short": "视频号", "color": "#07c160",
                     "domain": "weixin.qq.com/sph", "match": ["微信视频号", "WeChatChannels"],
-                    "note": "公开作品 · 逐条确认后由 MTO 解析",
+                    "note": "点击解析或按回车会把本条公开链接交给 MTO（v.mtotech.com）和腾讯元宝解析。可能记录链接及 IP，不发送账号或 Cookie。",
                 })
         return data
 
@@ -4616,7 +4616,7 @@ class Api:
     def _parse_channel(self, share, confirmed_share, token):
         if confirmed_share != share:
             return {"ok": False, "confirm_channel": True, "error_kind": "channel",
-                    "error": "视频号需单独确认发送，尚未提交给第三方。"}
+                    "error": "请单条打开链接，点击「解析」或按回车。"}
         try:
             record = channels.resolve_public_share(share)
         except channels.ChannelError as exc:
@@ -4640,10 +4640,21 @@ class Api:
         return {
             "ok": True, "kind": "video", "url": share, "extractor": "微信视频号",
             "media_id": record["id"], "title": record["title"], "uploader": record["uploader"],
-            "channel_ref": ref, "has_subtitles": False, "has_thumbnail": False, "thumbnail": record.get("cover", ""),
+            "channel_ref": ref, "has_subtitles": False, "has_thumbnail": False, "thumbnail": "",
             "qualities": [{"label": ("H.264" if codec == "h264" else "H.265") + " · MP4",
                            "channel_codec": codec, "selector": "b", "height": 0} for codec in record["sources"]],
         }
+
+    def channel_preview(self, ref):
+        # Accept only an existing in-memory reference, not an arbitrary URL from the page.
+        with self._parse_lock:
+            saved = self._channel_sources.get(str(ref or ""))
+            if not saved or saved[0] <= time.monotonic():
+                return ""
+            record = saved[2]
+        if "preview" not in record:
+            record["preview"] = channels.preview_image(record, FFMPEG)
+        return record["preview"]
 
     def parse_url(self, url, token=None, episode_range=None, confirmed_share=None):
         if not bool(YTDLP):
@@ -4870,7 +4881,7 @@ class Api:
                 with self._parse_lock:
                     saved = self._channel_sources.get(str(it.get("channel_ref") or ""))
                 if not saved or saved[0] <= time.monotonic() or saved[1] != share:
-                    return {"ok": False, "error": "视频号地址已失效，请再次确认并解析。"}
+                    return {"ok": False, "error": "视频地址已过期，请点击「解析」刷新后再下载。"}
                 if it.get("is_live") or it.get("mode") not in ("video", "audio"):
                     return {"ok": False, "error": "视频号公开分享仅支持视频或音频下载。"}
                 codec = "h264" if it.get("editing") and "h264" in saved[2]["sources"] else it.get("channel_codec")
@@ -7008,7 +7019,7 @@ try {
 
 
 JS_API_WHITELIST = (
-    "bootstrap", "env_status", "save_last_page", "poll", "parse_url", "cancel_parse", "extract_batch_links",
+    "bootstrap", "env_status", "save_last_page", "poll", "parse_url", "cancel_parse", "extract_batch_links", "channel_preview",
     "start_downloads", "pause_job", "resume_job", "stop_live_job", "cancel_job", "dismiss_job",
     "bulk_job_action", "save_settings", "choose_folder", "choose_cookies_file",
     "validate_cookies_file", "open_url", "logout", "set_autostart", "pin_taskbar", "check_update",
