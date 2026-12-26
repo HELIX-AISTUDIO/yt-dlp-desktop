@@ -124,6 +124,7 @@ def test_worker_downloads_verifies_sha_and_requires_version_file(dummy_api, monk
     stage = Path(api._update_state["stage"])
     assert stage.parent == (app.DATA_DIR / "updates").resolve()
     assert (stage / "version.txt").read_text(encoding="utf-8") == "9.9.0"
+    assert not list(stage.parent.glob("update-*.zip"))
 
     # missing version.txt must fail
     api._update_state = {"phase": "idle"}
@@ -133,6 +134,7 @@ def test_worker_downloads_verifies_sha_and_requires_version_file(dummy_api, monk
     monkeypatch.setattr(app, "_http_download", lambda url, progress=None, timeout=480, expected_size=0: data2)
     app.Api._update_worker(api)
     assert api._update_state["phase"] == "error"
+    assert not (stage.parent / "stage-9.9.1").exists()
 
     # sha mismatch must fail before extraction
     api._update_state = {"phase": "idle"}
@@ -142,6 +144,67 @@ def test_worker_downloads_verifies_sha_and_requires_version_file(dummy_api, monk
     app.Api._update_worker(api)
     assert api._update_state["phase"] == "error"
     assert "sha256" in api._update_state["message"]
+
+
+def test_many_update_downloads_keep_at_most_one_stage(dummy_api, api_env, monkeypatch):
+    import hashlib
+    updates = api_env / "updates"
+    updates.mkdir()
+    (updates / "update-1.3.9.zip").write_bytes(b"old")
+    (updates / "keep.zip").write_bytes(b"manual")
+    monkeypatch.setattr(dummy_api, "_update_proxy_candidates", lambda: [""])
+    monkeypatch.setattr(app, "_http_download", lambda *a, **kw: data)
+    for n in range(50):
+        version = f"9.0.{n}"
+        data = _zip_bytes(version)
+        info = _manifest(version=version, sha256=hashlib.sha256(data).hexdigest(), update_size=len(data))
+        # Previous process exited after extraction, before the installer took over.
+        dummy_api._update_state = {"phase": "checking"}
+        dummy_api._update_worker(info)
+        assert dummy_api.update_poll()["phase"] == "ready"
+        assert list(updates.glob("stage-*")) == [updates / f"stage-{version}"]
+        assert not list(updates.glob("update-*.zip"))
+    dummy_api._update_state = {"phase": "idle"}
+    monkeypatch.setattr(app, "_app_exe", lambda: "")
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    dummy_api._delayed_cleanup()
+    assert list(updates.iterdir()) == [updates / "keep.zip"]
+
+
+def test_cleanup_only_counts_finished_items_and_guards_active_update(dummy_api, api_env, monkeypatch):
+    updates = api_env / "updates"
+    stage = updates / "stage-1.2.3"
+    stage.mkdir(parents=True)
+    (stage / "yt-dlp.exe").write_bytes(b"test")
+    (updates / "update-1.2.3.zip").write_bytes(b"test")
+    protected = ("apply_update.ps1", "apply_update.log", "last_update_error.txt", "notes.txt",
+                 "update-personal.zip", "video.mp4")
+    for name in protected:
+        (updates / name).write_bytes(b"keep")
+    output = updates / "stage-1.0.0" / "downloads"
+    output.mkdir(parents=True)
+    (output / "keep.mp4").write_bytes(b"video")
+    dummy_api._settings["output_dir"] = str(output)
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    monkeypatch.setattr(app, "_app_exe", lambda: "")
+    for phase in app.BUSY_UPDATE_PHASES:
+        dummy_api._update_state = {"phase": phase}
+        dummy_api._delayed_cleanup()
+        assert not dummy_api.cleanup_cache()["ok"]
+        assert (stage / "yt-dlp.exe").exists()
+    dummy_api._update_state = {"phase": "idle"}
+    marker = updates / "pending_version.txt"
+    marker.write_text("9.9.9", encoding="utf8")
+    assert not dummy_api.cleanup_cache()["ok"]
+    marker.unlink()
+    with monkeypatch.context() as m:
+        m.setattr(app.shutil, "rmtree", lambda p: (_ for _ in ()).throw(PermissionError("locked")))
+        partial = dummy_api.cleanup_cache()
+        assert partial["freed_bytes"] == 4 and partial["removed"] == 1 and stage.exists()
+    assert dummy_api.cleanup_cache()["freed_bytes"] == 4
+    assert dummy_api.cleanup_cache()["freed_bytes"] == 0
+    assert all((updates / name).read_bytes() == b"keep" for name in protected)
+    assert (output / "keep.mp4").read_bytes() == b"video"
 
 
 def test_worker_uses_cached_manifest_without_refetch(dummy_api, monkeypatch):
@@ -250,13 +313,19 @@ def test_apply_ps1_real_rollback_preserves_all_core_binaries(dummy_api, api_env,
     assert not (api_env / "updates" / "pending_version.txt").exists(), "rollback must clear pending marker"
     log = (api_env / "updates" / "apply_update.log").read_text(encoding="utf-8-sig", errors="replace")
     assert "rolled back _internal (with bin)" in log
+    assert not _stage.exists()
 
 
 @pytest.mark.skipif(app.os.name != "nt", reason="PowerShell update script is Windows-only")
-def test_apply_ps1_success_keeps_bin_and_removes_backup(dummy_api, api_env, monkeypatch):
+@pytest.mark.parametrize("force_copy", [False, True])
+def test_apply_ps1_success_keeps_bin_and_removes_backup(dummy_api, api_env, monkeypatch, force_copy):
     import subprocess as real_sp
     script_path, app_dir, _stage = _generate_apply_ps1(dummy_api, api_env, monkeypatch)
     txt = script_path.read_text(encoding="utf-8-sig")
+    core = app_dir / "_internal" / "bin" / "ffmpeg.exe"
+    old_id = core.stat().st_ino
+    if force_copy:
+        txt = txt.replace("New-Item -ItemType HardLink", 'throw "unsupported"; New-Item -ItemType HardLink')
     # Replace Start-AppProcess launch with a no-op + fake running process for deterministic health check.
     txt = txt.replace(
         "$newProc = Start-AppProcess $exe $appDir",
@@ -275,6 +344,12 @@ def test_apply_ps1_success_keeps_bin_and_removes_backup(dummy_api, api_env, monk
         assert f.is_file() and f.read_bytes() == f"OLD_{name}".encode()
     assert not (app_dir / "_internal.bak").exists()
     assert not (api_env / "updates" / "pending_version.txt").exists()
+    assert not _stage.exists()
+    assert core.stat().st_nlink == 1
+    if force_copy:
+        assert core.stat().st_ino != old_id
+    elif "Core copy fallback" not in (api_env / "updates" / "apply_update.log").read_text(encoding="utf-8-sig"):
+        assert core.stat().st_ino == old_id
 
 
 def test_apply_launch_failure_leaves_no_pending_skip_marker(dummy_api, api_env, monkeypatch):
@@ -323,6 +398,16 @@ def test_release_skips_runtime_artifacts(tmp_path):
     assert not any("downloads" in n or n.endswith("app.log") for n in names)
     assert release._skip_rel("downloads/private.mp4") is True
     assert release._skip_rel("_internal/web/index.html") is False
+    for artifact in ("_internal.bak/bin/ffmpeg.exe", ".upd-stage-tmp/_internal/bin/deno.exe",
+                     "_internal/bin/yt-dlp.exe.backup", "_internal/bin/yt-dlp.update.abc.exe",
+                     "_internal.failed-20261226/bin/ffmpeg.exe", "_bin_keep/deno.exe"):
+        f = app_dir / artifact
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"stale")
+    release.make_full_zip(app_dir, tmp_path / "full.zip")
+    with zipfile.ZipFile(tmp_path / "full.zip") as z:
+        assert set(z.namelist()) == {"yt-dlp-desktop/yt-dlp.exe", "yt-dlp-desktop/_internal/bin/ffmpeg.exe",
+                                    "yt-dlp-desktop/_internal/web/index.html"}
 
 
 def test_build_assets_lock_validation(tmp_path):

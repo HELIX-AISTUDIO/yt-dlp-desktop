@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import re
 import signal
 import time
 from pathlib import Path
+
+from core.choices import canonical_sections
 
 # Only allow opening passive media / subtitle / cover files directly; NEVER executables/scripts/shortcuts.
 SAFE_MEDIA_OPEN_EXTS = frozenset({
@@ -15,6 +19,56 @@ SAFE_MEDIA_OPEN_EXTS = frozenset({
     ".srt", ".vtt", ".ass", ".ssa", ".lrc",
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
 })
+
+
+def sidecar_output(payload, mode, output_dir):
+    """Return a real file reported by this yt-dlp run, never a guessed video stem."""
+    extensions = {"subs": {".srt"}, "thumb": {".jpg", ".jpeg"}}.get(mode)
+    if not extensions:
+        return ""
+    try:
+        paths = json.loads(payload)
+        root = Path(output_dir).resolve()
+    except (ValueError, TypeError, OSError, RuntimeError):
+        return ""
+    if not isinstance(paths, list):
+        return ""
+    for raw in paths:
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            path = (root / raw).resolve()
+            if (path.is_relative_to(root) and path.suffix.lower() in extensions
+                    and path.is_file() and path.stat().st_size > 0):
+                return str(path)
+        except (ValueError, OSError, RuntimeError):
+            continue
+    return ""
+
+
+def variant_template(template, mode, sections, audio_format, *, editing=False, chapter="", duplicate="", preset=""):
+    """Keep clips and audio conversion inputs separate from full-length video files."""
+    tags = []
+    if mode == "audio":
+        tags.append("M4A" if audio_format == "m4a" else "MP3")
+    elif mode == "video" and editing:
+        tags.append("剪辑")
+    if preset:
+        tags.append(preset)
+    if chapter:
+        clean = re.sub(r'[\\/:*?"<>|%\x00-\x1f]+', "_", chapter).replace("..", "_")
+        tags.append(clean.strip(" .")[:28])
+    if sections and mode in ("video", "audio"):
+        tags.append(canonical_sections(sections).replace("-", "_").replace(":", "-").replace(".", "-"))
+    if duplicate:
+        tags.append("副本-" + duplicate)
+    if not tags:
+        return template
+    suffix = " [" + " ".join(tags) + "]"
+    stem, dot, ext = template.rpartition(".")
+    if dot and (ext == "%(ext)s" or "." + ext.lower() in SAFE_MEDIA_OPEN_EXTS):
+        return stem + suffix + dot + ext
+    return template + suffix + ".%(ext)s"
 
 
 def validate_safe_media_path(raw_path: str) -> tuple[bool, Path | None, str]:

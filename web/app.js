@@ -11,7 +11,9 @@ const state = {
   selected: new Set(),
   parseOpts: { qualityIdx: 0, mode: 'video', subs: false, sections: '' },
   parseToken: null,
+  parseInput: '',
   parseCancel: false,
+  pausingAll: false,
   jobs: [],
   jobsJson: '',
   prevStatus: {},
@@ -168,7 +170,7 @@ const SUPPORTED_VIDEO_HOSTS = [
   'music.163.com', '163.com', 'soundcloud.com', 'bandcamp.com', 'kuaishou.com', 'pipix.com',
   'pearvideo.com', 'miaopai.com', 'hongguoduanju.com', 'novelquickapp.com',
 ];
-const SUPPORTED_MEDIA_EXT_RE = /\.(mp4|m3u8|webm|flv|mkv|mov|ts)$/i;
+const SUPPORTED_MEDIA_EXT_RE = /\.(mp4|m3u8|mpd|webm|flv|mkv|mov|ts)$/i;
 function isLocalSupportedUrl(rawUrl) {
   let host = '';
   try { host = (new URL(rawUrl).hostname || '').toLowerCase(); } catch (_) { return false; }
@@ -190,7 +192,7 @@ function extractLocalSupportedLinks(text) {
   const seen = new Set();
   const seenBv = new Set();
   const urlRe = /https?:\/\/[^\s<>"'，。；！？、）】》\[\]]+/gi;
-  const bvRe = /\b(BV[0-9A-Za-z]{10})\b/g;
+  const bvRe = /\b(BV[0-9A-Za-z]{10})\b(\?[^\s<>"'，。；！？、）】》\[\]]+)?/g;
   let m;
   while ((m = urlRe.exec(raw)) !== null) {
     const u = m[0].replace(/[).,;:!?\]}>'"，。；：！？）】》]+$/g, '');
@@ -200,17 +202,18 @@ function extractLocalSupportedLinks(text) {
     const bm = u.match(/\b(BV[0-9A-Za-z]{10})\b/);
     if (bm) seenBv.add(bm[1]);
   }
-  while ((m = bvRe.exec(raw)) !== null) {
+  const outsideUrls = raw.replace(urlRe, ' ');
+  while ((m = bvRe.exec(outsideUrls)) !== null) {
     const bv = m[1];
-    if (seenBv.has(bv)) continue;
+    if (!m[2] && seenBv.has(bv)) continue;
     seenBv.add(bv);
-    const u = 'https://www.bilibili.com/video/' + bv;
+    const u = 'https://www.bilibili.com/video/' + bv + (m[2] || '').replace(/[).,;:!?]+$/, '');
     if (!seen.has(u)) { seen.add(u); urls.push(u); }
   }
   return urls;
 }
 
-const QUICK_PLATFORMS = ['哔哩哔哩', 'YouTube', '抖音', '小红书', '微博', 'TikTok', 'X（Twitter）', '网易云音乐'];
+const QUICK_PLATFORMS = ['哔哩哔哩', 'YouTube', '抖音', '微信视频号', '小红书', '微博', 'TikTok', 'X（Twitter）', '网易云音乐'];
 const PAGE_CRUMBS = { download: '下载', platforms: '支持平台', settings: '设置' };
 const PAGE_TITLES = { download: 'yt-dlp', platforms: '支持平台 - yt-dlp', settings: '设置 - yt-dlp' };
 const CRUMB_ICONS = {
@@ -535,23 +538,9 @@ function bindNav() {
   $$('.nav-item').forEach((b) => { b.onclick = () => switchPage(b.dataset.page); });
   const toggle = $('#btnSideToggle');
   if (toggle) toggle.onclick = async () => {
-    const prev = !!state.settings.sidebar_collapsed;
-    const next = !prev;
-    state.settings.sidebar_collapsed = next;
+    const saving = setSetting('sidebar_collapsed', !state.settings.sidebar_collapsed, { silent: true });
     applySidebar();
-    try {
-      const r = await api('save_settings', { sidebar_collapsed: next });
-      if (r && r.ok) { state.settings = r.settings; }
-      else {
-        state.settings.sidebar_collapsed = prev;
-        applySidebar();
-        toast((r && (r.error || r.message)) || '保存侧栏状态失败', 'err');
-      }
-    } catch (e) {
-      state.settings.sidebar_collapsed = prev;
-      applySidebar();
-      toast('保存侧栏状态失败：' + e, 'err');
-    }
+    if (!await saving) applySidebar();
   };
   const st = $('#sideStatus');
   if (st) st.addEventListener('click', (e) => {
@@ -608,15 +597,26 @@ function isExpiredPlatform(name) {
   const h = (state.health || {})[name];
   return !!(h && h.checked && h.valid === false);
 }
+let healthRequest = 0;
+let accountRevision = 0;
+function invalidateLoginHealth() {
+  accountRevision++;
+  healthRequest++;
+  state.health = {};
+  const out = $('#loginHealth');
+  if (out) { out.className = 'hint-inline'; out.textContent = ''; }
+}
 async function refreshLoginOverview() {
+  invalidateLoginHealth();
+  const revision = accountRevision;
   try {
     const ov = await api('login_overview');
+    if (revision !== accountRevision) return;
     if (ov) {
       state.loginInfo = ov;
       if (ov.settings) state.settings = ov.settings;
     }
   } catch (e) { /* ignore */ }
-  state.health = {};
   renderLoginStatus();
   renderPlatforms();
   if (WIZ.open && WIZ.step === 'pick') renderWizard();
@@ -730,7 +730,7 @@ function renderQuickPlatforms() {
   const chips = QUICK_PLATFORMS.map((name) => {
     const it = all.find((x) => x.name === name);
     if (!it) return '';
-    const label = it.name === '哔哩哔哩' ? 'B站' : it.name.replace('（Twitter）', '');
+    const label = it.name === '哔哩哔哩' ? 'B站' : it.name === '微信视频号' ? '视频号' : it.name.replace('（Twitter）', '');
     return `<button type="button" class="hint-chip" data-quick="${esc(it.name)}" title="查看 ${esc(it.name)} 支持情况"><span class="p-dot" data-dot-color="${safeColor(it.color)}"></span><span>${esc(label)}</span></button>`;
   }).join('');
   const qp = $('#quickPlatforms');
@@ -810,10 +810,86 @@ function showParseError(res) {
     }, 120);
   };
 }
+function channelShare(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port) return '';
+    let id = '';
+    if (u.hostname === 'weixin.qq.com') id = (u.pathname.match(/^\/sph\/([a-zA-Z0-9_-]{1,96})\/?$/) || [])[1];
+    if (u.hostname === 'channels.weixin.qq.com' && /^\/finder-preview\/pages\/sph\/?$/.test(u.pathname)) id = u.searchParams.get('id');
+    return id && /^[a-zA-Z0-9_-]{1,96}$/.test(id) ? 'https://weixin.qq.com/sph/' + id : '';
+  } catch (_) { return ''; }
+}
+
+function showSchedule(show, when = 0) {
+  $('#liveSchedule').classList.toggle('hidden', !show);
+  $('#btnSchedule').setAttribute('aria-expanded', String(show));
+  if (show) {
+    if (when && Number.isFinite(Number(when))) {
+      const t = new Date(Number(when) * 1000);
+      if (Number.isFinite(t.getTime())) $('#liveAt').value = new Date(t.getTime() - t.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    }
+    $('#liveAt').focus();
+  }
+}
+
+function invalidateSingle() {
+  const oldToken = state.parseToken;
+  state.parseToken = null;
+  state.parseInput = '';
+  state.parsing = false;
+  state.parseCancel = false;
+  state.result = null;
+  $('#parseLoading').classList.add('hidden');
+  $('#parseError').classList.add('hidden');
+  $('#btnParse').disabled = false;
+  renderResult();
+  if (oldToken) api('cancel_parse', oldToken).catch(() => {});
+}
+
+function syncSharePrompt() {
+  const raw = $('#urlInput').value.trim();
+  const share = state.urlMode === 'batch' ? '' : channelShare(raw);
+  const button = $('#btnParse');
+  if (state.parseInput && state.parseInput !== raw) invalidateSingle();
+  $('#channelNotice').classList.toggle('hidden', !share);
+  $('#channelURL').textContent = share;
+  $('#btnSchedule').classList.toggle('hidden', !!share || state.urlMode === 'batch');
+  if (share || state.urlMode === 'batch') showSchedule(false);
+  button.dataset.share = share;
+  if (!state.parsing) button.textContent = share ? '确认发送至 MTO 解析' : '解析';
+  return share;
+}
+
+async function scheduleLive() {
+  const url = $('#urlInput').value.trim();
+  if (!/^https?:\/\/\S+$/i.test(url) || channelShare(url)) { toast('请先输入直播间的完整链接', 'warn'); return; }
+  const field = $('#liveAt');
+  const at = field.value ? Math.floor(new Date(field.value).getTime() / 1000) : 0;
+  if (!field.validity.valid || (field.value && (!at || at <= Date.now() / 1000))) {
+    toast('请选择未来的时间，或清空时间立即等待', 'warn'); return;
+  }
+  const btn = $('#btnScheduleGo');
+  btn.disabled = true;
+  try {
+    const previous = state.result;
+    const known = previous && previous.url === url && previous.is_live;
+    const title = known ? previous.title : '预约直播 · ' + new URL(url).hostname;
+    const r = await api('start_downloads', [{ url, title, mode: 'video', is_live: true, wait_live: true,
+      scheduled_at: at, subtitles: false, quality_label: '直播录制', selector: 'bv*+ba/b' }]);
+    if (r && r.ok) {
+      toast(r.skipped_existing ? '该直播已预约' : '已加入直播录制队列', 'ok');
+      showSchedule(false); field.value = ''; pollOnce();
+    } else toast(r?.error || '预约失败', 'err');
+  } catch (_) { toast('预约失败，请检查链接', 'err'); }
+  finally { btn.disabled = false; }
+}
+
 function setParseBtnLoading(on) {
   const btn = $('#btnParse');
   btn.disabled = on;
   btn.innerHTML = on ? '<span class="spinner"></span>解析中' : '解析';
+  if (!on) syncSharePrompt();
 }
 
 function cancelParse() {
@@ -825,11 +901,22 @@ function cancelParse() {
   if (token) { try { api('cancel_parse', token); } catch (_) { /* ignore */ } }
 }
 
-async function doParse() {
-  if (state.parsing) return;
+async function doParse(confirmedShare = '') {
   const url = $('#urlInput').value.trim();
+  if (state.parsing && url === state.parseInput) return;
   if (!url) { toast('请先粘贴视频链接', 'warn'); $('#urlInput').focus(); return; }
+  ++batchRequest;
+  const share = syncSharePrompt();
+  // Automatic paste, Enter, login callbacks and retries can only reveal the prompt.
+  if (share && confirmedShare !== share) {
+    state.result = null; renderResult();
+    $('#parseError').classList.add('hidden');
+    $('#btnParse').focus();
+    return;
+  }
   state.parsing = true;
+  state.parseInput = url;
+  state.result = null;
   state.parseCancel = false;
   const token = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   state.parseToken = token;
@@ -840,7 +927,8 @@ async function doParse() {
   if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.textContent = '取消解析'; }
   setParseBtnLoading(true);
   try {
-    const res = await api('parse_url', url, token);
+    const res = share ? await api('parse_url', share, token, null, share) : await api('parse_url', url, token);
+    if (state.parseToken !== token || $('#urlInput').value.trim() !== url) return;
     if (state.parseCancel || (res && res.cancelled)) {
       state.result = null;
       $('#resultArea').innerHTML = '';
@@ -851,19 +939,23 @@ async function doParse() {
       if (res.kind === 'playlist') res.entries.forEach((_, i) => state.selected.add(i));
       const prefMode = resolvePreferredMode(res.kind === 'video' ? res.has_subtitles !== false : true);
       const prefQIdx = pickPreferredQualityIdx(res.qualities || [], state.settings.preferred_quality);
-      state.parseOpts = { qualityIdx: prefQIdx, mode: prefMode, subs: !!state.settings.subtitles, sections: '' };
+      state.parseOpts = { qualityIdx: prefQIdx, mode: res.has_thumbnail === false && prefMode === 'thumb' ? 'video' : prefMode,
+        subs: !!state.settings.subtitles, sections: '', editing: false, skip: true };
       renderResult();
       const area = $('#resultArea');
       if (area && area.scrollIntoView) area.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } else {
       state.result = null;
       showParseError(res || { error: '解析失败', detail: '' });
+      if (res?.error_kind === 'live' && !share) showSchedule(true);
     }
   } catch (e) {
+    if (state.parseToken !== token || $('#urlInput').value.trim() !== url) return;
     state.result = null;
     if (state.parseCancel) toast('已取消解析', 'info');
     else showParseError({ error: '解析过程出现异常：' + e, detail: '' });
   } finally {
+    if (state.parseToken !== token) return;
     state.parsing = false;
     state.parseToken = null;
     state.parseCancel = false;
@@ -886,6 +978,45 @@ function renderResult() {
     applyDynamicStyles(area);
     bindPlaylistEvents();
   }
+}
+
+function outputControls(opts, prefix = '', res = null) {
+  if (res?.is_live) return '';
+  return `<div class="output-controls">
+    <label class="check" title="按作品、画质和时间段去重。取消勾选时已有文件将另存副本。">
+      <input type="checkbox" id="${prefix}skipExisting" ${opts.skip === false ? '' : 'checked'}>跳过重复下载
+    </label>
+    <label class="check ${opts.mode === 'video' ? '' : 'hidden'}" id="${prefix}editGroup" title="优先选择 H.264 画面和 AAC 音频，封装为 MP4。源没有兼容编码时保留原编码。">
+      <input type="checkbox" id="${prefix}editing" ${opts.editing ? 'checked' : ''}>剪辑兼容优先 · MP4
+    </label>
+    ${res?.chapters?.length ? `<label class="check" id="chapterChoice"><input id="byChapter" type="checkbox">按章节拆分（${res.chapters.length}）</label>` : ''}
+  </div>`;
+}
+
+function bindOutputControls(opts, prefix = '') {
+  const skip = $('#' + prefix + 'skipExisting');
+  if (skip) skip.onchange = () => { opts.skip = skip.checked; };
+  const edit = $('#' + prefix + 'editing');
+  if (edit) edit.onchange = () => {
+    opts.editing = edit.checked;
+    if (!prefix && state.result?.channel_ref) {
+      const q = $('#qualitySel');
+      const idx = state.result.qualities.findIndex((item) => item.channel_codec === 'h264');
+      if (edit.checked && idx >= 0) { opts.qualityIdx = idx; q.value = String(idx); }
+      q.disabled = edit.checked && idx >= 0;
+    }
+  };
+}
+
+function chapterRows(res) {
+  if (!res.chapters?.length) return '';
+  return `<div class="chapter-panel hidden" id="chapterPanel">
+    <div class="chapter-tools"><span>每章单独保存</span><button type="button" class="link-btn" id="chapterAll">全选</button><button type="button" class="link-btn" id="chapterNone">取消全选</button></div>
+    <div class="chapter-list">${res.chapters.map((c, n) => `<label class="check">
+      <input type="checkbox" data-chapter="${n}" checked>
+      <span>${c.index} · ${esc(c.title)}</span><time>${esc(c.sections)}</time>
+    </label>`).join('')}</div>
+  </div>`;
 }
 
 function videoResultHtml(res) {
@@ -924,7 +1055,7 @@ function videoResultHtml(res) {
             <button type="button" data-mode="video" class="${mode === 'video' ? 'active' : ''}">视频</button>
             <button type="button" data-mode="audio" class="${mode === 'audio' ? 'active' : ''}">仅音频</button>
             <button type="button" data-mode="subs" class="${mode === 'subs' ? 'active' : ''}" ${hasSubs ? '' : 'disabled title="该视频没有可用字幕"'}>仅字幕</button>
-            <button type="button" data-mode="thumb" class="${mode === 'thumb' ? 'active' : ''}">仅封面</button>
+            <button type="button" data-mode="thumb" class="${mode === 'thumb' ? 'active' : ''}" ${res.has_thumbnail === false ? 'disabled title="该来源未提供独立封面下载"' : ''}>仅封面</button>
           </div>
         </div>
         <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="qualityGroup">
@@ -932,8 +1063,8 @@ function videoResultHtml(res) {
           <select class="input" id="qualitySel">${opts}</select>
         </div>
         <div class="opt-group ${mode === 'audio' || mode === 'video' ? '' : 'hidden'}" id="sectionGroup">
-          <span class="opt-label">片段</span>
-          <input class="input section-input" id="sectionInput" placeholder="00:30-02:10" value="${esc(state.parseOpts.sections || '')}" spellcheck="false">
+          <label class="opt-label" for="sectionInput">片段 · 多段用逗号分隔</label>
+          <input class="input section-input" id="sectionInput" placeholder="00:10-00:30, 01:00-01:20" value="${esc(state.parseOpts.sections || '')}" spellcheck="false">
           <span class="field-err hidden" id="sectionErr"></span>
         </div>
         <div class="opt-group ${mode === 'video' ? '' : 'hidden'}" id="subsGroup">
@@ -944,12 +1075,15 @@ function videoResultHtml(res) {
         </div>
         <div class="opt-group ${mode === 'audio' ? '' : 'hidden'}" id="audioHintGroup">
           <span class="opt-label">音频格式</span>
-          <div class="audio-hint">${esc(afmt)}${state.settings.embed_thumbnail !== false ? ' · 内嵌封面' : ''}</div>
+          <div class="audio-hint">${esc(afmt)}${state.settings.embed_thumbnail !== false && res.has_thumbnail !== false ? ' · 内嵌封面' : ''}</div>
         </div>
         <div class="result-action">
           <button type="button" class="btn primary big" id="btnDownload">${res.is_live && mode === 'video' ? '录制直播' : mode === 'subs' ? '下载字幕' : mode === 'thumb' ? '下载封面' : mode === 'audio' ? '下载音频' : '下载'}</button>
         </div>
       </div>
+      ${outputControls(state.parseOpts, '', res)}
+      ${chapterRows(res)}
+      ${res.channel_ref ? '<div class="channel-note">视频源由腾讯提供，临时地址过期后需要重新确认解析。</div>' : ''}
     </div>
   </div>`;
 }
@@ -957,15 +1091,17 @@ function videoResultHtml(res) {
 function parseSections(raw) {
   const s = String(raw || '').trim();
   if (!s) return { ok: true, value: '' };
-  const m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*-\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-  if (!m) return { ok: false, msg: '片段格式示例：00:30-02:10' };
-  const validPart = (a, b, c) => Number(b) < 60 && (c === undefined || Number(c) < 60);
-  if (!validPart(m[1], m[2], m[3]) || !validPart(m[4], m[5], m[6])) return { ok: false, msg: '时间无效：分和秒需小于 60' };
-  const toSec = (a, b, c) => (c !== undefined ? Number(a) * 3600 + Number(b) * 60 + Number(c) : Number(a) * 60 + Number(b));
-  const a = toSec(m[1], m[2], m[3]);
-  const b = toSec(m[4], m[5], m[6]);
-  if (a >= b) return { ok: false, msg: '结束时间必须晚于开始时间' };
-  return { ok: true, value: s.replace(/\s+/g, '') };
+  const ranges = s.split(/[,，;；\n]/).map((part) => part.trim().replace(/\s*-\s*/g, '-'));
+  const seconds = (value) => {
+    if (!/^\d{1,2}:[0-5]\d(?::[0-5]\d)?(?:\.\d{1,3})?$/.test(value)) return NaN;
+    return value.split(':').reduce((t, n) => t * 60 + Number(n), 0);
+  };
+  for (const [i, range] of ranges.entries()) {
+    const times = range.split('-').map(seconds);
+    if (times.length !== 2 || times.some(Number.isNaN)) return { ok: false, msg: `第 ${i + 1} 段格式有误，例如 00:30-02:10` };
+    if (times[0] >= times[1]) return { ok: false, msg: `第 ${i + 1} 段的结束时间必须晚于开始时间` };
+  }
+  return { ok: true, value: [...new Set(ranges)].join(',') };
 }
 
 function applyModeUI() {
@@ -974,17 +1110,37 @@ function applyModeUI() {
   const mode = state.parseOpts.mode;
   $$('#modeSeg button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
   const qg = $('#qualityGroup'); if (qg) qg.classList.toggle('hidden', mode !== 'video' || (res.kind === 'video' && res.is_live));
-  const sg = $('#sectionGroup'); if (sg) sg.classList.toggle('hidden', !(mode === 'audio' || mode === 'video'));
+  const media = ['audio', 'video'].includes(mode);
+  const split = media && !!$('#byChapter')?.checked;
+  $('#editGroup')?.classList.toggle('hidden', mode !== 'video');
+  $('#chapterChoice')?.classList.toggle('hidden', !media);
+  $('#chapterPanel')?.classList.toggle('hidden', !split);
+  $('#sectionGroup')?.classList.toggle('hidden', !media || split || !!res.is_live);
   const subg = $('#subsGroup'); if (subg) subg.classList.toggle('hidden', mode !== 'video');
   const ah = $('#audioHintGroup'); if (ah) ah.classList.toggle('hidden', mode !== 'audio');
   if (res.kind === 'video') {
     const dl = $('#btnDownload');
-    if (dl) dl.textContent = res.is_live && mode === 'video' ? '录制直播' : mode === 'subs' ? '下载字幕' : mode === 'thumb' ? '下载封面' : mode === 'audio' ? '下载音频' : '下载';
+    if (dl) {
+      const count = split ? $$('[data-chapter]:checked').length : 0;
+      dl.disabled = split && count === 0;
+      dl.textContent = split ? `下载 ${count} 章` : res.live_status === 'is_upcoming' && mode === 'video' ? '预约录制' : res.is_live && mode === 'video' ? '录制直播' : mode === 'subs' ? '下载字幕' : mode === 'thumb' ? '下载封面' : mode === 'audio' ? '下载音频' : '下载';
+    }
   }
 }
 
 function bindVideoEvents() {
   const res = state.result;
+  bindOutputControls(state.parseOpts);
+  if ($('#byChapter')) {
+    $('#byChapter').onchange = applyModeUI;
+    $('#chapterPanel').onchange = applyModeUI;
+    for (const id of ['chapterAll', 'chapterNone']) {
+      $('#' + id).onclick = () => {
+        $$('[data-chapter]').forEach((c) => { c.checked = id === 'chapterAll'; });
+        applyModeUI();
+      };
+    }
+  }
   const seg = $('#modeSeg');
   if (seg) seg.addEventListener('click', (e) => {
     const b = e.target.closest('button');
@@ -1011,9 +1167,14 @@ function bindVideoEvents() {
     validate();
   }
   const go = $('#btnGotoLogin');
-  if (go) go.onclick = () => openLoginWizard();
+  if (go) go.onclick = () => openLoginWizard(res.login_platform);
   const dl = $('#btnDownload');
-  if (dl) dl.onclick = () => queueDownload();
+  if (dl) dl.onclick = () => {
+    if (res.live_status === 'is_upcoming' && state.parseOpts.mode === 'video') {
+      $('#urlInput').value = res.url;
+      showSchedule(true, res.release_timestamp);
+    } else return queueDownload();
+  };
   applyModeUI();
 }
 
@@ -1042,7 +1203,7 @@ function playlistResultHtml(res) {
         <div class="badges">
           <span class="badge badge-plat">${logoImg(plat)}<span>${esc(plat.name)}</span></span>
           <span class="badge">合集 / 播放列表</span>
-          <span class="badge">共 ${esc(res.total || res.count)} 个${res.truncated ? ` · 列出前 ${res.count} 个` : ''}</span>
+          <span class="badge">共 ${esc(res.total || res.count)} 个${res.truncated ? ` · 可选 ${res.count} 个` : ''}</span>
           ${res.uploader ? `<span class="badge">${esc(res.uploader)}</span>` : ''}
         </div>
         <h2 class="result-title clamp-1" title="${esc(res.title)}">${esc(res.title)}</h2>
@@ -1069,16 +1230,25 @@ function playlistResultHtml(res) {
       <div class="result-action">
         <button type="button" class="btn ghost sm" id="btnSelAll">全选</button>
         <button type="button" class="btn ghost sm" id="btnSelNone">取消全选</button>
-        <input class="input pl-range" id="plRange" placeholder="1-10,15" spellcheck="false" title="按序号区间选择">
-        <button type="button" class="btn ghost sm" id="btnRangeSel">区间</button>
+        <input class="input pl-range" id="plRange" placeholder="101-120,125" spellcheck="false" aria-label="按序号区间选择" title="可选第 100 集以后的内容，每次最多 200 集">
+        <button type="button" class="btn ghost sm" id="btnRangeSel">选取区间</button>
         <button type="button" class="btn primary big" id="btnDownload" ${selectedCount ? '' : 'disabled'}>下载所选 (${selectedCount})</button>
       </div>
     </div>
+    ${outputControls(state.parseOpts)}
+    ${res.more || res.range ? `<div class="playlist-pages">
+      <span>选择范围会替换当前选集，每次最多 200 集</span>
+      ${res.range ? '<button class="link-btn" type="button" id="plFirst">返回前 100 集</button>' : ''}
+      ${res.more ? '<button class="link-btn" type="button" id="plNext">下一批</button>' : ''}
+    </div>` : ''}
     <div class="pl-list" id="plList">${rows}</div>
   </div>`;
 }
 
 function bindPlaylistEvents() {
+  bindOutputControls(state.parseOpts);
+  const opts = state.parseOpts;
+  let rangeToken = null;
   const seg = $('#modeSeg');
   if (seg) seg.addEventListener('click', (e) => {
     const b = e.target.closest('button');
@@ -1094,7 +1264,8 @@ function bindPlaylistEvents() {
     const btn = $('#btnDownload');
     if (!btn) return;
     btn.textContent = `下载所选 (${state.selected.size})`;
-    btn.disabled = state.selected.size === 0;
+    if (opts.rangeDirty) btn.textContent = '请先选取区间';
+    btn.disabled = !!rangeToken || opts.rangeDirty || opts.submitting || state.selected.size === 0;
   };
   const list = $('#plList');
   if (list) list.addEventListener('change', (e) => {
@@ -1116,21 +1287,89 @@ function bindPlaylistEvents() {
     updateDownloadBtn();
   };
   const rangeBtn = $('#btnRangeSel');
+  const fetchRange = async (raw) => {
+    const before = state.result;
+    if (!before?.url || rangeBtn.disabled) return;
+    const token = 'range-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+    rangeToken = token;
+    state.selected.clear();
+    $$('#plList input[type=checkbox]').forEach((box) => { box.checked = false; });
+    const btn = $('#btnDownload');
+    rangeBtn.disabled = btn.disabled = true;
+    rangeBtn.textContent = '加载中…';
+    try {
+      const result = await api('parse_url', before.url, token, raw);
+      if (rangeToken !== token || state.result !== before || !rangeBtn.isConnected) return;
+      const wanted = raw ? raw.replace(/\s*-\s*/g, '-').split(/[,，\s]+/).filter(Boolean).map((part) => part.split('-').map(Number)) : [];
+      const matches = !wanted.length || result?.entries?.every((entry) =>
+        wanted.some(([a, b = a]) => entry.index >= Math.min(a, b) && entry.index <= Math.max(a, b)));
+      if (!result?.ok || result.kind !== 'playlist' || !matches) {
+        state.selected.clear();
+        $$('#plList input[type=checkbox]').forEach((box) => { box.checked = false; });
+        toast(result?.error || '未返回指定集数，请核对序号后重试', 'warn');
+        return;
+      }
+      if (before.total > result.total) {
+        result.total = before.total;
+        result.more = result.entries.every((e) => e.index < result.total);
+        result.truncated = result.total > result.count;
+      }
+      opts.rangeDirty = false;
+      state.result = result;
+      state.selected = new Set(result.entries.map((_, i) => i));
+      renderResult();
+    } catch (_) {
+      if (rangeToken === token && rangeBtn.isConnected) toast('加载选集失败，请重试', 'err');
+    } finally {
+      if (rangeToken === token && rangeBtn.isConnected) {
+        rangeToken = null;
+        rangeBtn.disabled = false;
+        rangeBtn.textContent = '选取区间';
+        updateDownloadBtn();
+      }
+    }
+  };
+  const next = $('#plNext');
+  if (next) next.onclick = () => {
+    const last = Math.max(...state.result.entries.map((entry) => entry.index));
+    return fetchRange(`${last + 1}-${last + 100}`);
+  };
+  const first = $('#plFirst');
+  if (first) first.onclick = () => fetchRange('');
+  $('#plRange').oninput = () => {
+    if (rangeToken) {
+      api('cancel_parse', rangeToken).catch(() => {});
+      rangeToken = null;
+      rangeBtn.disabled = false;
+      rangeBtn.textContent = '选取区间';
+    }
+    opts.rangeDirty = !!$('#plRange').value.trim();
+    updateDownloadBtn();
+  };
+  $('#plRange').onkeydown = (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); rangeBtn.click(); }
+  };
   if (rangeBtn) rangeBtn.onclick = () => {
     if (!state.result || !state.result.entries) return;
     const raw = (($('#plRange') || {}).value || '').trim();
     if (!raw) return;
-    const n = state.result.entries.length;
+    const ranges = raw.replace(/\s*-\s*/g, '-').split(/[,，\s]+/).filter(Boolean)
+      .map((part) => part.match(/^(\d+)(?:-(\d+))?$/));
+    if (!ranges.length || ranges.some((r) => !r)) {
+      toast('区间格式示例：1-10,15', 'warn');
+      return;
+    }
+    if (state.result.url && (state.result.range || ranges.some(([, a, b = a]) => Math.max(a, b) > 100))) {
+      return fetchRange(raw);
+    }
     const sel = new Set();
-    raw.split(/[,，\s]+/).forEach((part) => {
-      const m = part.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
-      if (!m) return;
-      let a = parseInt(m[1], 10);
-      let b = m[2] ? parseInt(m[2], 10) : a;
-      if (a > b) { const t = a; a = b; b = t; }
-      for (let i = Math.max(1, a); i <= Math.min(n, b); i++) sel.add(i - 1);
+    // Missing/private entries leave gaps. Match the number printed on each row.
+    state.result.entries.forEach((entry, i) => {
+      const n = entry.index || (i + 1);
+      if (ranges.some(([, a, b = a]) => n >= Math.min(a, b) && n <= Math.max(a, b))) sel.add(i);
     });
-    if (!sel.size) { toast('区间格式示例：1-10,15', 'warn'); return; }
+    if (!sel.size) toast('该区间没有可下载的条目，请核对列表中的序号', 'warn');
+    opts.rangeDirty = false;
     state.selected = sel;
     $$('#plList input[type=checkbox]').forEach((cb) => { cb.checked = sel.has(Number(cb.dataset.idx)); });
     updateDownloadBtn();
@@ -1138,15 +1377,26 @@ function bindPlaylistEvents() {
   const dl = $('#btnDownload'); if (dl) dl.onclick = () => queueDownload();
 }
 
+function queueSummary(r, total) {
+  if (r.warning) { toast(r.warning, 'warn'); return; }
+  const skipped = Number(r.skipped_existing || 0);
+  const count = Array.isArray(r.ids) ? r.ids.length : total - skipped;
+  const notice = skipped ? `已跳过 ${skipped} 个重复任务` : '';
+  toast([count ? `已加入下载队列（${count} 个任务）` : '', notice].filter(Boolean).join('，'), count ? 'ok' : 'info');
+}
+
 async function queueDownload() {
   const res = state.result;
   if (!res) return;
+  const opts = state.parseOpts;
+  if (opts.submitting || opts.rangeDirty || $('#btnRangeSel')?.disabled) return;
   const mode = state.parseOpts.mode;
-  const subs = state.parseOpts.subs;
+  const subs = mode === 'video' && state.parseOpts.subs;
   const q = (res.qualities && res.qualities[state.parseOpts.qualityIdx]) || (res.qualities && res.qualities[0]) || { selector: 'bv*+ba/b', label: '最佳画质' };
   const audioLabel = '音频 · ' + (state.settings.audio_format || 'mp3').toUpperCase();
   let sections = '';
-  if (res.kind === 'video' && (mode === 'video' || mode === 'audio')) {
+  const split = $('#byChapter')?.checked && ['video', 'audio'].includes(mode);
+  if (!split && !res.is_live && res.kind === 'video' && (mode === 'video' || mode === 'audio')) {
     const rawSec = String(state.parseOpts.sections || '').trim();
     if (rawSec) {
       const sec = parseSections(rawSec);
@@ -1159,15 +1409,26 @@ async function queueDownload() {
     return;
   }
   const hasSubs = res.has_subtitles !== false;
-  const secTxt = sections ? ` · 片段 ${sections}` : '';
-  const qualityLabel = mode === 'audio' ? audioLabel + secTxt : mode === 'subs' ? '仅字幕' : mode === 'thumb' ? '仅封面' : q.label + secTxt;
+  const editing = mode === 'video' && !res.is_live && !!state.parseOpts.editing;
+  const qualityLabel = mode === 'audio' ? audioLabel : mode === 'subs' ? '仅字幕' : mode === 'thumb' ? '仅封面'
+    : editing ? `剪辑优先 · ${q.height ? q.height + 'p · ' : ''}MP4` : q.label;
+  const output = { skip_existing: state.parseOpts.skip !== false, editing, height: q.height || 0 };
   const items = [];
   if (res.kind === 'video') {
-    items.push({
-      url: res.url, title: res.title, uploader: res.uploader, thumbnail: res.thumbnail,
-      mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs && hasSubs, has_subtitles: hasSubs, sections, extractor: res.extractor,
-      is_live: !!res.is_live,
-    });
+    const parts = split ? $$('[data-chapter]:checked').map((c) => res.chapters[Number(c.dataset.chapter)])
+      : sections.split(',').map((section) => ({ sections: section }));
+    if (!parts.length) { toast('请勾选要下载的章节', 'warn'); return; }
+    for (const p of parts) {
+      const chapter = p.index ? `${String(p.index).padStart(2, '0')} ${p.title}` : '';
+      items.push({
+        ...output, url: res.url, title: chapter ? chapter + ' · ' + res.title : res.title,
+        uploader: res.uploader, thumbnail: res.thumbnail, media_id: res.media_id, chapter,
+        channel_ref: res.channel_ref, channel_codec: q.channel_codec, mode, selector: q.selector,
+        quality_label: qualityLabel + (p.sections ? ' · ' + p.sections : ''),
+        subtitles: subs && hasSubs, has_subtitles: hasSubs, sections: p.sections, extractor: res.extractor,
+        is_live: !!res.is_live, expected_bytes: mode === 'video' && !p.sections ? q.size || 0 : 0,
+      });
+    }
   } else {
     const sel = Array.from(state.selected).sort((a, b) => a - b);
     if (!sel.length) { toast('请先勾选要下载的视频', 'warn'); return; }
@@ -1176,16 +1437,18 @@ async function queueDownload() {
       if (!e) return;
       items.push({
         url: e.url, title: e.title, uploader: e.uploader, thumbnail: e.thumbnail,
-        mode, selector: q.selector, quality_label: qualityLabel, subtitles: subs, has_subtitles: e.has_subtitles !== false, sections: '', extractor: res.extractor,
+        ...output, media_id: e.media_id, mode, selector: q.selector, quality_label: qualityLabel,
+        subtitles: subs, has_subtitles: e.has_subtitles !== false, sections: '', extractor: e.extractor || res.extractor,
       });
     });
   }
   const btn = $('#btnDownload');
+  opts.submitting = true;
   if (btn) btn.disabled = true;
   try {
     const r = await api('start_downloads', items);
     if (r && r.ok) {
-      toast(`已加入下载队列（${items.length} 个任务）`, 'ok');
+      queueSummary(r, items.length);
       pollOnce();
       setTimeout(() => { const jl = $('#jobList'); if (jl && jl.scrollIntoView) jl.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, 120);
     } else {
@@ -1194,17 +1457,26 @@ async function queueDownload() {
   } catch (e) {
     toast('加入下载队列失败：' + e, 'err');
   } finally {
-    if (btn) btn.disabled = res.kind === 'playlist' ? state.selected.size === 0 : false;
+    opts.submitting = false;
+    if (btn?.isConnected && res === state.result) {
+      if (res.kind === 'playlist') btn.disabled = !!opts.rangeDirty || $('#btnRangeSel').disabled || state.selected.size === 0;
+      else applyModeUI();
+    }
   }
 }
 
 /* ============================================================
    jobs
    ============================================================ */
+let pollSequence = 0;
+let latestPoll = 0;
 async function pollOnce() {
   if (!state.boot) return;
+  const request = ++pollSequence;
   try {
     const snap = await api('poll');
+    if (request < latestPoll) return;
+    latestPoll = request;
     const jobs = (snap && snap.jobs) || [];
     const json = JSON.stringify(jobs);
     if (json !== state.jobsJson) {
@@ -1241,17 +1513,22 @@ async function pollOnce() {
   } catch (e) { /* transient */ }
 }
 
-function updateBulkButtons(jobs) {
-  const has = (fn) => (jobs || []).some(fn);
-  const map = {
-    pause_all: has((j) => ['running', 'queued'].includes(j.status)),
-    resume_all: has((j) => j.status === 'paused'),
-    retry_failed: has((j) => j.status === 'error'),
-    clear_failed: has((j) => j.status === 'error'),
-    clear_canceled: has((j) => j.status === 'canceled'),
-    clear_finished: has((j) => j.status === 'done'),
-  };
-  $$('.jobs-bulk [data-bulk]').forEach((b) => { b.disabled = !map[b.dataset.bulk]; });
+const canBulk = {
+  pause_all: (j) => ['running', 'queued'].includes(j.status) || j.retrying,
+  resume_all: (j) => j.status === 'paused',
+  retry_failed: (j) => j.status === 'error' && !j.retrying && j.error_action !== 'channel',
+  clear_failed: (j) => j.status === 'error' && !j.retrying,
+  clear_canceled: (j) => j.status === 'canceled',
+  clear_finished: (j) => j.status === 'done',
+};
+function updateBulkButtons(shown) {
+  const settling = state.pausingAll || shown.some((j) => j.pausing);
+  $$('.jobs-bulk [data-bulk]').forEach((b) => {
+    const count = shown.filter(canBulk[b.dataset.bulk]).length;
+    b.disabled = !count || (settling && ['pause_all', 'resume_all'].includes(b.dataset.bulk));
+    if (b.dataset.bulk === 'pause_all') b.textContent = settling ? '暂停中…' : '暂停';
+    b.title = count ? `仅处理当前列表中符合条件的 ${count} 个任务` : '当前列表没有符合条件的任务';
+  });
 }
 
 function cardStructSig(job) {
@@ -1262,6 +1539,7 @@ function cardStructSig(job) {
     st,
     job.retrying ? '1' : '0',
     job.is_live ? '1' : '0',
+    job.wait_live && job.stage === '等待开播…' ? 'waiting' : '',
     job.error_action || '',
     job.detail ? '1' : '0',
     job.error || '',
@@ -1277,7 +1555,7 @@ function jobSubText(job) {
   const st = job.status;
   let sub = [job.quality_label, job.uploader].filter(Boolean).join(' · ');
   if (st === 'running') sub = [sub, job.stage || (job.is_live ? '正在录制直播…' : '下载中…')].filter(Boolean).join(' · ');
-  else if (st === 'queued') sub += ' · 排队中';
+  else if (st === 'queued') sub = [sub, job.wait_live && job.stage || '排队中'].filter(Boolean).join(' · ');
   else if (st === 'paused') sub = [sub, job.stage || '已暂停（可点击继续续传）'].filter(Boolean).join(' · ');
   else if (st === 'done') sub = [sub, job.stage || '已完成'].filter(Boolean).join(' · ');
   else if (st === 'canceled') sub = [sub, job.stage || '已取消'].filter(Boolean).join(' · ');
@@ -1294,13 +1572,13 @@ function jobMetaHtml(job) {
     else if (job.downloaded) meta.push(`<span>已下载 ${humanBytes(job.downloaded)}</span>`);
   } else if (st === 'done') {
     const base = job.filepath ? String(job.filepath).split(/[\\/]/).pop() : '';
-    meta.push(`<span title="${esc(job.filepath || '')}">已保存：${esc(base || '文件已生成')}</span>`);
+    meta.push(`<span title="${esc(job.filepath || '')}">${base ? '已保存：' + esc(base) : '未记录文件路径，请查看下载目录'}</span>`);
   } else if (st === 'error') {
     const errText = job.error || '下载失败';
     if (job.stage) meta.push(`<span>${esc(errText)} · ${esc(job.stage)}</span>`);
     else meta.push(`<span>${esc(errText)}</span>`);
   } else if (st === 'queued') {
-    meta.push('<span>等待空闲下载通道…</span>');
+    meta.push(job.wait_live && job.scheduled_at > Date.now() / 1000 ? '<span>预约尚未到时，未占用下载通道</span>' : '<span>等待空闲下载通道…</span>');
   }
   return meta.join('');
 }
@@ -1308,7 +1586,7 @@ function jobMetaHtml(job) {
 function patchRunningCard(card, job) {
   const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
   const pctEl = card.querySelector('.job-pct');
-  if (pctEl) pctEl.textContent = job.is_live && pct <= 0 ? '录制中' : (pct.toFixed(0) + '%');
+  if (pctEl) pctEl.textContent = job.wait_live && job.stage === '等待开播…' ? '等待中' : job.is_live && pct <= 0 ? '录制中' : (pct.toFixed(0) + '%');
   const subEl = card.querySelector('.job-sub');
   if (subEl) subEl.textContent = jobSubText(job);
   const barEl = card.querySelector('.bar-fill');
@@ -1323,23 +1601,28 @@ function patchRunningCard(card, job) {
   }
 }
 
+function visibleJobs() {
+  const filter = state.jobFilter || 'all';
+  const query = String(state.jobQuery || '').trim().toLowerCase();
+  return (state.jobs || []).filter((x) => {
+    const okF = filter === 'all' ? true
+      : filter === 'active' ? ['running', 'queued', 'paused'].includes(x.status) || x.retrying
+      : filter === 'done' ? x.status === 'done'
+      : x.status === 'error' && !x.retrying;
+    if (!okF) return false;
+    if (!query) return true;
+    const hay = [x.title, x.uploader, x.filepath, x.quality_label, x.extractor].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(query);
+  });
+}
+
 function renderJobs() {
   const box = $('#jobList');
   if (!box) return;
   const jobs = state.jobs || [];
   const filter = state.jobFilter || 'all';
-  const query = String(state.jobQuery || '').trim().toLowerCase();
-  const matchFilter = (x) => {
-    const okF = filter === 'all' ? true
-      : filter === 'active' ? ['running', 'queued', 'paused'].includes(x.status)
-      : filter === 'done' ? x.status === 'done'
-      : x.status === 'error';
-    if (!okF) return false;
-    if (!query) return true;
-    const hay = [x.title, x.uploader, x.filepath, x.quality_label, x.extractor].filter(Boolean).join(' ').toLowerCase();
-    return hay.includes(query);
-  };
-  const shown = jobs.filter(matchFilter);
+  const query = String(state.jobQuery || '').trim();
+  const shown = visibleJobs();
   const countEl = $('#jobCount');
   if (countEl) {
     const filtered = filter !== 'all' || !!query;
@@ -1347,7 +1630,7 @@ function renderJobs() {
     countEl.title = filtered ? `当前显示 ${shown.length} 个 · 共 ${jobs.length} 个` : `共 ${jobs.length} 个任务`;
   }
   const nav = $('#navJobs'); if (nav) nav.textContent = jobs.length ? String(jobs.length) : '';
-  updateBulkButtons(jobs);
+  updateBulkButtons(shown);
   const summary = $('#jobSummary');
   if (summary) {
     const running = jobs.filter((j) => j.status === 'running');
@@ -1431,12 +1714,12 @@ function renderJobs() {
 
 function jobHtml(job) {
   const st = job.status;
-  const retrying = st === 'error' && (!!job.retrying || (job.stage || '').includes('秒后自动重试'));
+  const retrying = st === 'error' && (job.retrying ?? (job.stage || '').includes('秒后自动重试'));
   const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
   let pctText = '—';
-  if (st === 'running') pctText = job.is_live && pct <= 0 ? '录制中' : (pct.toFixed(0) + '%');
+  if (st === 'running') pctText = job.wait_live && job.stage === '等待开播…' ? '等待中' : job.is_live && pct <= 0 ? '录制中' : (pct.toFixed(0) + '%');
   else if (st === 'done') pctText = '100%';
-  else if (st === 'queued') pctText = '…';
+  else if (st === 'queued') pctText = job.wait_live && job.scheduled_at ? '已预约' : '…';
   else if (st === 'paused') pctText = '暂停';
   else if (st === 'error') pctText = retrying ? '重试中' : '失败';
   else if (st === 'canceled') pctText = '已取消';
@@ -1444,7 +1727,9 @@ function jobHtml(job) {
   const metaHtml = jobMetaHtml(job);
 
   const actions = [];
-  if (st === 'running' && job.is_live) {
+  if (st === 'running' && job.wait_live && job.stage === '等待开播…') {
+    actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">取消等待</button>`);
+  } else if (st === 'running' && job.is_live) {
     actions.push(`<button type="button" class="btn primary sm" data-job-action="stop_live" data-id="${esc(job.id)}">停止并保存</button>`);
     actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">取消</button>`);
   } else if (st === 'running' || st === 'queued') {
@@ -1457,7 +1742,8 @@ function jobHtml(job) {
   }
   if (st === 'done') {
     if (job.filepath) {
-      actions.push(`<button type="button" class="btn primary sm" data-job-action="play" data-id="${esc(job.id)}" data-path="${esc(job.filepath)}">播放</button>`);
+      const label = job.mode === 'thumb' ? '打开封面' : job.mode === 'subs' ? '打开字幕' : '播放';
+      actions.push(`<button type="button" class="btn primary sm" data-job-action="play" data-id="${esc(job.id)}" data-path="${esc(job.filepath)}">${label}</button>`);
     }
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="reveal" data-id="${esc(job.id)}" data-path="${esc(job.filepath || '')}">打开文件夹</button>`);
   }
@@ -1469,7 +1755,8 @@ function jobHtml(job) {
     else if (job.error_action === 'output') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="output" data-id="${esc(job.id)}">更改保存位置</button>`);
     else if (job.error_action === 'settings') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-id="${esc(job.id)}">去设置</button>`);
     else if (job.error_action === 'proxy') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="proxy" data-id="${esc(job.id)}">去设置代理</button>`);
-    actions.push(`<button type="button" class="btn primary sm" data-job-action="resume" data-id="${esc(job.id)}">重试</button>`);
+    if (job.error_action === 'channel') actions.push(`<button type="button" class="btn primary sm" data-job-action="reparse" data-id="${esc(job.id)}">重新解析</button>`);
+    else actions.push(`<button type="button" class="btn primary sm" data-job-action="resume" data-id="${esc(job.id)}">重试</button>`);
   }
   if (st === 'done' || st === 'error' || st === 'canceled') {
     actions.push(`<button type="button" class="btn ghost sm" data-job-action="dismiss" data-id="${esc(job.id)}">移除</button>`);
@@ -1497,7 +1784,12 @@ function jobHtml(job) {
 }
 
 function bindDownload() {
-  $('#btnParse').onclick = doParse;
+  $('#btnParse').onclick = () => doParse($('#btnParse').dataset.share || '');
+  $('#urlInput').addEventListener('input', syncSharePrompt);
+  $('#btnSchedule').onclick = () => showSchedule($('#liveSchedule').classList.contains('hidden'));
+  $('#btnScheduleClose').onclick = () => showSchedule(false);
+  $('#btnScheduleGo').onclick = scheduleLive;
+  syncSharePrompt();
   $('#urlInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') doParse(); });
   const cp = $('#btnCancelParse'); if (cp) cp.onclick = () => cancelParse();
   $('#btnPaste').onclick = async () => {
@@ -1528,6 +1820,7 @@ function bindDownload() {
       }
       const singleVal = links.length === 1 ? links[0] : trimmed.replace(/[\r\n]+/g, ' ').trim();
       $('#urlInput').value = singleVal;
+      syncSharePrompt();
       $('#urlInput').focus();
       const pb = $('#btnPaste');
       if (pb) { pb.textContent = '已粘贴'; setTimeout(() => { pb.textContent = '粘贴'; }, 1100); }
@@ -1576,6 +1869,13 @@ function bindDownload() {
         if (res === false || (res && typeof res === 'object' && res.ok === false)) {
           toast((res && res.message) || '原文件已不存在或已被移动，已为你打开下载目录', 'warn');
         }
+      } else if (action === 'reparse') {
+        const job = state.jobs.find((j) => j.id === id);
+        if (job && channelShare(job.url)) {
+          setUrlMode('single'); $('#urlInput').value = job.url;
+          await doParse();
+          $('#singleRow').scrollIntoView?.({ block: 'center' });
+        }
       } else if (action === 'login') {
         openLoginWizard();
       } else if (action === 'settings') {
@@ -1594,53 +1894,73 @@ function bindDownload() {
 /* ============================================================
    settings
    ============================================================ */
+const pendingSaves = new Map();
 async function setSetting(key, value, opts = {}) {
-  const prev = state.settings[key];
+  // Different controls may finish in any order. Serialize edits to the same key only.
+  const queue = pendingSaves.get(key) || { confirmed: state.settings[key], tail: null };
   state.settings[key] = value;
-  let ok = false;
-  let res = null;
-  try {
-    res = await api('save_settings', { [key]: value });
-    if (res && res.ok) { state.settings = res.settings; ok = true; }
-    else { state.settings[key] = prev; toast((res && res.error) || '保存设置失败，已恢复原值', 'err'); }
-  } catch (e) {
-    state.settings[key] = prev;
-    toast('保存设置失败，已恢复原值：' + e, 'err');
-  }
-  applyTheme();
-  applySettingsToUI();
-  if (ok && res && Array.isArray(res.warnings) && res.warnings.length) {
+  const save = async () => {
+    try {
+      const res = await api('save_settings', { [key]: value });
+      if (res && res.ok) queue.confirmed = res.settings?.[key] ?? value;
+      return res;
+    } catch (e) { return { ok: false, error: '保存设置失败，已恢复原值：' + e }; }
+  };
+  const write = queue.tail ? queue.tail.then(save) : save();
+  queue.tail = write;
+  pendingSaves.set(key, queue);
+  const res = await write;
+  const ok = !!(res && res.ok);
+  if (queue.tail !== write) return ok;
+  pendingSaves.delete(key);
+  state.settings[key] = queue.confirmed;
+  if (!ok) toast((res && (res.error || res.message)) || '保存设置失败，已恢复原值', 'err');
+  if (key === 'theme') applyTheme();
+  applySettingsToUI(key, value);
+  if (ok && Array.isArray(res.warnings) && res.warnings.length) {
     toast('部分设置已自动规范化：' + res.warnings.join('、'), 'warn');
   }
   if (ok && !opts.silent) toastThrottled('设置已保存', 'ok');
   return ok;
 }
 
-function applySettingsToUI() {
+function applySettingsToUI(changed, submitted) {
   const s = state.settings || {};
-  const setVal = (id, v) => { const el = $(id); if (el) el.value = v; };
-  const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
-  setVal('#setOutputDir', s.output_dir || '');
-  setVal('#setPreferredMode', s.preferred_mode || 'video');
-  setVal('#setPreferredQuality', String(s.preferred_quality || 'best'));
-  setVal('#setMaxConcurrent', String(s.max_concurrent || 2));
-  setVal('#setFragments', String(s.fragments || 16));
-  setVal('#setDownloadEngine', s.download_engine === 'native' ? 'native' : 'auto');
-  setVal('#setAudioFormat', s.audio_format || 'mp3');
-  setVal('#setTheme', s.theme === 'dark' ? 'dark' : 'light');
-  setVal('#setProxy', s.proxy || '');
-  const pr = $('#setProxy'); if (pr) pr.classList.remove('invalid');
-  setVal('#setRateLimit', s.rate_limit || '');
-  setVal('#setSubLangs', s.sub_langs || 'zh.*,en.*');
-  setVal('#setFilename', s.filename_template || '');
-  setChk('#setSubtitles', s.subtitles);
-  setChk('#setEmbedSubs', s.embed_subs);
-  const es = $('#setEmbedSubs'); if (es) es.disabled = !s.subtitles;
-  setChk('#setEmbedThumb', s.embed_thumbnail !== false);
-  setChk('#setAutoRetry', s.auto_retry !== false);
-  setChk('#setAutostart', !!(state.boot && state.boot.autostart_enabled));
-  setChk('#setAutoUpdate', s.auto_check_update !== false);
-  setChk('#setClipboardWatch', s.clipboard_watch !== false);
+  const setVal = (key, id, v) => {
+    if (changed && changed !== key) return;
+    const el = $(id);
+    if (!el) return;
+    if (changed && el === document.activeElement && el.matches('input:not([readonly])') &&
+        el.value.trim() !== String(submitted).trim()) return;
+    el.value = v;
+    if (key === 'proxy') el.classList.remove('invalid');
+  };
+  const setChk = (key, id, v) => {
+    if (changed && changed !== key) return;
+    const el = $(id); if (el) el.checked = !!v;
+  };
+  setVal('output_dir', '#setOutputDir', s.output_dir || '');
+  setVal('preferred_mode', '#setPreferredMode', s.preferred_mode || 'video');
+  setVal('preferred_quality', '#setPreferredQuality', String(s.preferred_quality || 'best'));
+  setVal('max_concurrent', '#setMaxConcurrent', String(s.max_concurrent || 2));
+  setVal('fragments', '#setFragments', String(s.fragments || 16));
+  setVal('download_engine', '#setDownloadEngine', s.download_engine === 'native' ? 'native' : 'auto');
+  setVal('audio_format', '#setAudioFormat', s.audio_format || 'mp3');
+  setVal('theme', '#setTheme', s.theme === 'dark' ? 'dark' : 'light');
+  setVal('proxy', '#setProxy', s.proxy || '');
+  setVal('rate_limit', '#setRateLimit', s.rate_limit || '');
+  setVal('sub_langs', '#setSubLangs', s.sub_langs || 'zh.*,en.*');
+  setVal('filename_template', '#setFilename', s.filename_template || '');
+  setChk('subtitles', '#setSubtitles', s.subtitles);
+  setChk('embed_subs', '#setEmbedSubs', s.embed_subs);
+  if (!changed || changed === 'subtitles') {
+    const es = $('#setEmbedSubs'); if (es) es.disabled = !s.subtitles;
+  }
+  setChk('embed_thumbnail', '#setEmbedThumb', s.embed_thumbnail !== false);
+  setChk('auto_retry', '#setAutoRetry', s.auto_retry !== false);
+  setChk('autostart', '#setAutostart', !!(state.boot && state.boot.autostart_enabled));
+  setChk('auto_check_update', '#setAutoUpdate', s.auto_check_update !== false);
+  setChk('clipboard_watch', '#setClipboardWatch', s.clipboard_watch !== false);
 }
 
 function bindSettings() {
@@ -1665,7 +1985,6 @@ function bindSettings() {
       const r = await api('logout');
       if (r && r.ok) {
         state.settings = r.settings;
-        state.health = {};
         await refreshLoginOverview();
         applySettingsToUI();
         toast('已清除登录数据', 'ok');
@@ -2399,7 +2718,7 @@ async function wizardChooseFile() {
     const saved = await api('save_settings', { cookie_mode: 'file', cookies_file: f, login_origin: 'file' });
     if (saved && saved.ok) {
       state.settings = saved.settings;
-      state.health = {};
+      invalidateLoginHealth();
       WIZ.result = {
         ok: true, unverified: true, browser_name: 'cookies.txt', cookies: check.count,
         message: (check.message || '已读取 cookies.txt') + '。仅表示文件格式与平台域可识别，是否有效请在设置中检查登录态。',
@@ -2527,6 +2846,7 @@ function bindKeys() {
       if (k === '1') { e.preventDefault(); switchPage('download'); return; }
       if (k === '2') { e.preventDefault(); switchPage('platforms'); return; }
       if (k === '3') { e.preventDefault(); switchPage('settings'); return; }
+      if (k === 'q') { e.preventDefault(); openCloseModal(); return; }
       if (k === 'b') {
         e.preventDefault();
         const next = state.urlMode === 'batch' ? 'single' : 'batch';
@@ -2637,6 +2957,7 @@ function bindPlatforms() {
    ============================================================ */
 function setUrlMode(mode) {
   state.urlMode = mode === 'batch' ? 'batch' : 'single';
+  syncSharePrompt();
   const single = state.urlMode === 'single';
   const sr = $('#singleRow'); if (sr) sr.classList.toggle('hidden', !single);
   const br = $('#batchRow'); if (br) br.classList.toggle('hidden', single);
@@ -2672,6 +2993,13 @@ function bindUrlModes() {
       if (ta) { ta.value = txt.trim(); ta.focus(); }
       toast(`检测到 ${links.length} 条视频链接，已切换到批量模式并开始解析`, 'ok');
       runBatchFromText(txt.trim());
+    } else if (links.length === 1 && (!ui.value || (ui.selectionStart === 0 && ui.selectionEnd === ui.value.length))) {
+      // Only strip share text when replacing the whole field. Keep native editing and URL parameters.
+      const raw = txt.trim();
+      if (/^BV[0-9A-Za-z]{10}(?:\?\S*)?$/.test(raw) || raw === links[0]) return;
+      e.preventDefault();
+      ui.value = links[0];
+      ui.dispatchEvent(new Event('input', { bubbles: true }));
     }
   });
   const card = document.querySelector('.url-card');
@@ -2734,15 +3062,19 @@ async function cancelBatchParsing(batchRef) {
   }
 }
 
+let batchRequest = 0;
 async function runBatchFromText(text) {
   const t = String(text || '').trim();
   if (!t) { toast('请先粘贴链接或网页文本', 'warn'); const ta = $('#urlBatch'); if (ta) ta.focus(); return; }
   if (t.length > 2 * 1024 * 1024) { toast('文本超过 2MB，请拆分后再解析', 'warn'); return; }
+  const request = ++batchRequest;
   if (state.batch && state.batch.busy) {
     try { await cancelBatchParsing(state.batch); } catch (_) { /* ignore */ }
   }
   let r = null;
   try { r = await api('extract_batch_links', t); } catch (e) { r = null; }
+  if (request !== batchRequest) return;
+  if (state.parsing) { invalidateSingle(); syncSharePrompt(); }
   if (!r || !r.ok || !r.urls || !r.urls.length) {
     state.batch = null; renderBatch();
     state.result = null;
@@ -2764,7 +3096,9 @@ async function runBatchFromText(text) {
   };
   const bp = $('#btnBatchParse'); if (bp) bp.disabled = true;
   if (r.truncated) toast(`共识别到 ${r.total} 条链接，仅解析前 ${r.urls.length} 条`, 'warn');
-  renderBatch();
+  // This is a new list, so discard the old controls, scroll position and open details.
+  $('#batchArea').replaceChildren();
+  renderBatch(true);
   const batchRef = state.batch;
   let idx = 0;
   const worker = async () => {
@@ -2785,6 +3119,9 @@ async function runBatchFromText(text) {
       }
       if (res && res.ok && res.kind === 'video') {
         it.status = 'ok'; it.data = res; it.detail = ''; it.checked = true;
+      } else if (res && res.confirm_channel) {
+        it.status = 'error'; it.kind = 'channel'; it.error = '视频号需逐条确认，尚未外发';
+        it.detail = ''; it.checked = false;
       } else if (res && res.ok && res.kind === 'playlist') {
         it.status = 'error'; it.kind = 'playlist';
         it.error = '合集链接，请用单条解析';
@@ -2922,7 +3259,7 @@ function renderBatch(rebuildControls = false) {
       if (detailText) {
         detailHtml = detailBlockHtml('batch-err-detail', '查看技术详情', detailText, ` data-bidx="${i}"`);
       }
-      if (it.kind === 'playlist') {
+      if (it.kind === 'playlist' || it.kind === 'channel') {
         rowActions = `<div class="pl-row-actions"><button type="button" class="btn ghost sm" data-batch-open="${i}">单条打开</button></div>`;
       }
     }
@@ -2983,8 +3320,8 @@ function renderBatch(rebuildControls = false) {
         <select class="input" id="batchQuality">${qopts}</select>
       </div>
       <div class="opt-group ${bo.mode === 'video' || bo.mode === 'audio' ? '' : 'hidden'}" id="batchSectionGroup">
-        <span class="opt-label">片段</span>
-        <input class="input section-input" id="batchSection" placeholder="00:30-02:10" value="${esc(bo.sections || '')}" spellcheck="false">
+        <label class="opt-label" for="batchSection">片段 · 多段用逗号分隔</label>
+        <input class="input section-input" id="batchSection" placeholder="00:10-00:30, 01:00-01:20" value="${esc(bo.sections || '')}" spellcheck="false">
         <span class="field-err hidden" id="batchSectionErr"></span>
       </div>
       <div class="opt-group ${bo.mode === 'video' ? '' : 'hidden'}" id="batchSubsGroup">
@@ -2995,6 +3332,7 @@ function renderBatch(rebuildControls = false) {
         <button type="button" class="btn primary big" id="btnBatchDownload" ${dlUi.disabled ? 'disabled' : ''}${dlUi.title ? ` title="${esc(dlUi.title)}"` : ''}>${esc(dlUi.label)}</button>
       </div>
     </div>
+    ${outputControls(bo, 'batch')}
     <div class="batch-subs-hint ${dlUi.hint ? '' : 'hidden'}" id="batchSubsHint">${esc(dlUi.hint)}</div>
     <div class="pl-list batch-list" id="batchList">${rows}</div>
   </div>`;
@@ -3051,6 +3389,7 @@ function renderBatch(rebuildControls = false) {
     };
   }
   const q = $('#batchQuality');
+  bindOutputControls(bo, 'batch');
   if (q) q.onchange = () => { state.batchOpts.quality = q.value || 'auto'; };
   const bm = $('#batchMode');
   if (bm) bm.onchange = () => {
@@ -3142,9 +3481,9 @@ async function queueBatchDownload() {
     effective = eligible;
   }
   const afmt = (state.settings.audio_format || 'mp3').toUpperCase();
-  const secTxt = sections ? ` · 片段 ${sections}` : '';
-  const qualityLabel = mode === 'audio' ? `音频 · ${afmt}${secTxt}` : mode === 'subs' ? '仅字幕' : mode === 'thumb' ? '仅封面' : qsel.label + secTxt;
-  const items = effective.map((it) => {
+  const qualityLabel = mode === 'audio' ? `音频 · ${afmt}` : mode === 'subs' ? '仅字幕' : mode === 'thumb' ? '仅封面' : qsel.label;
+  if (sections && effective.some((it) => it.data.is_live)) { toast('直播不能按时间段截取，请先取消勾选直播', 'warn'); return; }
+  const items = effective.flatMap((it) => sections.split(',').map((section) => {
     const hasSubs = it.data.has_subtitles !== false;
     return {
       url: it.data.url || it.url,
@@ -3153,19 +3492,22 @@ async function queueBatchDownload() {
       thumbnail: it.data.thumbnail || '',
       mode,
       selector: qsel.selector,
-      quality_label: qualityLabel,
+      quality_label: qualityLabel + (bo.editing && mode === 'video' && !it.data.is_live ? ' · 剪辑优先' : '') + (section ? ' · ' + section : ''),
+      media_id: it.data.media_id, height: Number(qsel.id.replace('h', '')) || 0,
+      skip_existing: bo.skip !== false, editing: mode === 'video' && !it.data.is_live && !!bo.editing,
       subtitles: mode === 'video' && !!bo.subs && hasSubs,
       has_subtitles: hasSubs,
-      sections,
+      sections: section,
+      is_live: !!it.data.is_live,
       extractor: it.data.extractor || '',
     };
-  });
+  }));
   const btn = $('#btnBatchDownload');
   if (btn) btn.disabled = true;
   try {
     const r = await api('start_downloads', items);
     if (r && r.ok) {
-      toast(`已加入下载队列（${items.length} 个任务）`, 'ok');
+      queueSummary(r, items.length);
       pollOnce();
       setTimeout(() => { const jl = $('#jobList'); if (jl && jl.scrollIntoView) jl.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, 120);
     } else {
@@ -3598,7 +3940,20 @@ function bindJobTools() {
     const b = e.target.closest('[data-bulk]');
     if (!b || b.disabled) return;
     let r = null;
-    try { r = await api('bulk_job_action', b.dataset.bulk); } catch (err) { r = { ok: false, message: '批量操作失败：' + err }; }
+    const ids = visibleJobs().filter(canBulk[b.dataset.bulk]).map((j) => j.id);
+    if (!ids.length) return;
+    const pausing = b.dataset.bulk === 'pause_all';
+    if (pausing) {
+      state.pausingAll = true;
+      updateBulkButtons(visibleJobs());
+    }
+    b.disabled = true;
+    try { r = await api('bulk_job_action', b.dataset.bulk, ids); } catch (err) { r = { ok: false, message: '批量操作失败：' + err }; }
+    if (pausing) {
+      await pollOnce();
+      state.pausingAll = false;
+    }
+    updateBulkButtons(visibleJobs());
     if (r && r.ok === false) {
       toast(r.message || r.error || '批量操作失败', 'err');
       pollOnce();
@@ -3607,7 +3962,7 @@ function bindJobTools() {
     const n = (r && r.count) || 0;
     const label = { pause_all: '已暂停', resume_all: '已继续', retry_failed: '已重新排队', clear_failed: '已清除失败任务', clear_canceled: '已清除已取消任务', clear_finished: '已清除完成任务' }[b.dataset.bulk] || '已处理';
     if (n) toast(`${label} ${n} 个`, 'ok');
-    pollOnce();
+    if (!pausing) pollOnce();
     });
   }
 }
@@ -3651,9 +4006,15 @@ let closeModalOpen = false;
 function openCloseModal() {
   const m = $('#closeModal');
   if (!m) return;
-  const active = (state.jobs || []).filter((x) => ['running', 'queued'].includes(x.status)).length;
+  const active = (state.jobs || []).filter(canBulk.pause_all).length;
+  const title = m.querySelector('.clip-title');
+  if (title) title.textContent = active ? '下载还在进行' : '退出 yt-dlp？';
+  const quit = $('#btnCloseQuit');
+  if (quit) quit.textContent = active ? '暂停并退出' : '退出程序';
   const sub = $('#closeSub');
-  if (sub) sub.textContent = `${active} 个任务进行中 · 最小化到托盘后台继续；暂停并退出会保留临时文件，重启后点击「继续」续传`;
+  if (sub) sub.textContent = active
+    ? `${active} 个任务进行中。最小化到托盘后继续下载，暂停并退出会保留临时文件。`
+    : '最小化到托盘可在后台运行。选择退出程序会完全关闭 yt-dlp。';
   closeModalOpen = true;
   pushModal(m, $('#btnCloseTray'));
 }
@@ -3694,7 +4055,9 @@ async function renderLoginProfiles() {
   const box = $('#loginProfiles');
   if (!box) return;
   let r = null;
+  const revision = accountRevision;
   try { r = await api('login_profiles'); } catch (e) { r = null; }
+  if (revision !== accountRevision) return;
   const plats = (r && r.platforms) || [];
   if (!plats.length) { box.innerHTML = ''; return; }
   box.innerHTML = plats.map((p) => {
@@ -3714,7 +4077,7 @@ async function renderLoginProfiles() {
       if (rr && rr.ok) {
         if (rr.settings) state.settings = rr.settings;
         if (rr.overview) state.loginInfo = rr.overview;
-        state.health = {};
+        invalidateLoginHealth();
         renderLoginStatus();
         renderPlatforms();
         await renderLoginProfiles();
@@ -3745,7 +4108,7 @@ async function renderLoginProfiles() {
       if (rr && rr.ok) {
         if (rr.settings) state.settings = rr.settings;
         if (rr.overview) state.loginInfo = rr.overview;
-        state.health = {};
+        invalidateLoginHealth();
         renderLoginStatus();
         renderPlatforms();
         await renderLoginProfiles();
@@ -3758,10 +4121,12 @@ async function renderLoginProfiles() {
 }
 
 async function checkLoginHealth() {
+  const request = ++healthRequest;
   const out = $('#loginHealth');
   if (out) { out.className = 'hint-inline'; out.textContent = '检查中…'; }
   let r = null;
   try { r = await api('check_login_health'); } catch (e) { r = null; }
+  if (request !== healthRequest) return;
   if (!r || !r.ok) {
     state.health = {};
     renderLoginStatus();
@@ -3824,6 +4189,10 @@ function bindExtraSettings() {
       const inp = $('#setProxy');
       if (inp) { inp.value = r.proxy; inp.classList.remove('invalid'); }
       const saved = await setSetting('proxy', r.proxy, { silent: true });
+      if (!saved) {
+        if (out) { out.className = 'hint-inline err'; out.textContent = '系统代理未能保存，已保留原设置'; }
+        return;
+      }
       if (out) { out.className = 'hint-inline ok'; out.textContent = r.message || ('已填入 ' + r.proxy); }
       if (saved) toast('已读取并填入系统代理', 'ok');
     } else if (r && r.ok && r.mode === 'tun') {

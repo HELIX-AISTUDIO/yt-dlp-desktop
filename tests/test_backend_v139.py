@@ -933,15 +933,39 @@ def test_b12_cleanup_on_exit_and_on_closing_isolated(dummy_api, api_env, monkeyp
     assert app.main() == 0
 
     on_closing = fake_win.events.closing.handlers[0]
-    for quitting in (False, True):
+    dummy_api._tray = types.SimpleNamespace(visible=True)
+    for active in (False, True):
         called.clear()
-        dummy_api._quitting = quitting
-        on_closing()
+        fake_win.hidden = False
+        monkeypatch.setattr(dummy_api._manager, "has_active", lambda: active)
+        monkeypatch.setattr(fake_win, "evaluate_js", lambda code: called.append("dialog"))
+        assert on_closing() is False
+        assert fake_win.hidden and not dummy_api._quitting and not called
+    dummy_api._quitting = True
+    assert on_closing() is None
+    assert called == ["pause", "kill", "login_cancel", "tray_stop"]
+
+    if os.name == "nt":
+        # Simulate the actual WinForms callbacks, including an OS shutdown, without signing out.
+        fake_win.native = types.SimpleNamespace(FormClosing=_FakeEvents())
+        fake_win.events.before_show = _FakeEvents()
+        dummy_api._quitting = False
+        assert app.main() == 0
+        fake_win.events.before_show.handlers[0]()
+        native_close = fake_win.native.FormClosing.handlers[0]
+        called.clear()
+        event = types.SimpleNamespace(Cancel=False, CloseReason="UserClosing")
+        native_close(fake_win, event)
+        assert event.Cancel and not called
+        event = types.SimpleNamespace(Cancel=False, CloseReason="WindowsShutDown")
+        native_close(fake_win, event)
+        assert not event.Cancel and dummy_api._quitting
         assert called == ["pause", "kill", "login_cancel", "tray_stop"]
 
 
 def test_b12_close_action_tray_verifies_hide(dummy_api, monkeypatch):
     notified = []
+    dummy_api._tray = types.SimpleNamespace(visible=True)
     monkeypatch.setattr(dummy_api, "_tray_notify", lambda t, m: notified.append((t, m)))
 
     # 1. Window unavailable
@@ -969,7 +993,18 @@ def test_b12_close_action_tray_verifies_hide(dummy_api, monkeypatch):
     dummy_api._window = types.SimpleNamespace(hide=lambda: None)
     r4 = dummy_api.close_action("tray")
     assert r4 == {"ok": True}
-    assert len(notified) == 1
+    assert notified == []
+
+
+def test_close_falls_back_to_taskbar_if_tray_not_ready_or_hide_fails(dummy_api):
+    events = []
+    dummy_api._window = types.SimpleNamespace(
+        hide=lambda: events.append("hide") or False, minimize=lambda: events.append("minimize"))
+    for tray in (None, types.SimpleNamespace(visible=False), types.SimpleNamespace(visible=True)):
+        dummy_api._tray = tray
+        assert dummy_api.close_action("tray") == {"ok": True}
+        assert not dummy_api._quitting
+    assert events == ["minimize", "minimize", "hide", "minimize"]
 
 
 # ============================================================

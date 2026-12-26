@@ -48,6 +48,13 @@ def app_version() -> str:
 
 def _skip_rel(rel: str) -> bool:
     parts = [p.lower() for p in rel.replace("\\", "/").split("/") if p]
+    if parts and (parts[0] in {"_internal.bak", "_internal.old_bak", "_internal.uninst_probe",
+                              ".upd-stage-tmp", "_bin_keep", "yt-dlp.exe.old_bak"}
+                  or parts[0].startswith(("_internal.failed-", "yt-dlp.exe.failed-"))):
+        return True
+    if parts[:2] == ["_internal", "bin"] and (
+            parts[-1] == "yt-dlp.exe.backup" or parts[-1].startswith("yt-dlp.update.")):
+        return True
     if any(p in ("downloads", "__pycache__", ".git", ".pytest_cache") for p in parts):
         return True
     if parts and parts[-1].endswith((".log", ".part", ".tmp", ".bak")):

@@ -13,6 +13,7 @@ except Exception:  # noqa: BLE001
 import glob
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -33,6 +34,8 @@ import zipfile
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+
+from core import channels, choices
 
 from core.errors import (
     ANSI_RE,
@@ -79,8 +82,10 @@ from core.win32 import (
 )
 from core.media import (
     SAFE_MEDIA_OPEN_EXTS,
+    sidecar_output,
     stop_live_process_gracefully,
     validate_safe_media_path,
+    variant_template,
 )
 from core.auth import (
     ONLINE_VERIFY_PLATFORMS,
@@ -99,6 +104,7 @@ MAX_ZIP_TOTAL = 600 * 1024 * 1024
 MAX_ZIP_MEMBER = 200 * 1024 * 1024
 MAX_EXTRACT_TEXT = 2 * 1024 * 1024
 MAX_WS_FRAME = 4 * 1024 * 1024
+BUSY_UPDATE_PHASES = {"checking", "downloading", "verifying", "extracting", "ready", "applying"}
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -335,6 +341,53 @@ def _safe_extract_zip(zip_path, dest, max_total=MAX_ZIP_TOTAL, max_members=MAX_Z
                         raise RuntimeError("更新包解压体积超过限制")
                     out.write(chunk)
     return dest
+
+
+def _update_cache_items():
+    """Only versioned artifacts created by our updater, never a user-selected directory."""
+    base = DATA_DIR / "updates"
+    if not base.is_dir() or base.is_symlink() or base.is_junction():
+        return
+    root = base.resolve()
+    for item in root.iterdir():
+        match = re.fullmatch(r"(stage-|update-)(v?\d+(?:\.\d+){2,3})(\.zip)?", item.name)
+        if not match:
+            continue
+        try:
+            if item.is_symlink() or item.is_junction() or item.resolve().parent != root:
+                continue
+            if match[1] == "update-" and match[3] and item.is_file():
+                yield item
+            elif match[1] == "stage-" and not match[3] and item.is_dir():
+                yield item
+        except (OSError, RuntimeError):
+            continue
+
+
+def _prune_update_cache(output_dir):
+    """Caller holds the update lock or owns the only running update worker."""
+    removed = freed = 0
+    if (DATA_DIR / "updates" / "pending_version.txt").exists():
+        return removed, freed
+    try:
+        output = Path(output_dir or DEFAULT_OUTPUT_DIR).resolve()
+        for path in _update_cache_items():
+            try:
+                if output.is_relative_to(path):
+                    continue
+                if path.is_dir():
+                    size = sum(f.stat().st_size for f in path.rglob("*") if f.is_file() and not f.is_symlink())
+                    shutil.rmtree(path)
+                else:
+                    size = path.stat().st_size
+                    path.unlink()
+                freed += size
+                removed += 1
+            except OSError as e:
+                log("deferred update cache cleanup:", path.name, str(e)[:80])
+    except (OSError, RuntimeError) as e:
+        log("cannot enumerate update cache:", str(e)[:80])
+    return removed, freed
 
 
 def load_ui_state():
@@ -1229,13 +1282,21 @@ class DownloadManager:
             data = json.loads(self._persist_path.read_text(encoding="utf-8"))
             if not isinstance(data, list):
                 return
-            for raw in data[:60]:
+            for raw in data:
                 if not isinstance(raw, dict) or not raw.get("id") or not raw.get("url"):
                     continue
+                if not isinstance(raw["id"], str) or raw["id"] in self.jobs:
+                    continue
                 j = {k: v for k, v in raw.items() if not str(k).startswith("_")}
-                if j.get("status") in ("running", "queued"):
+                if channels.share_url(j.get("url")) and j.get("status") in ("queued", "running", "paused", "error"):
+                    j.update(status="error", error="请重新确认解析视频号链接。", error_kind="channel",
+                             error_action="channel", stage="", detail="", speed="", eta="")
+                elif j.get("status") == "queued" and j.get("wait_live") and (j.get("scheduled_at") or 0) > time.time():
+                    self.pending.append(j["id"])
+                elif self._is_active(j):
                     j["status"] = "paused"
                     j["stage"] = "已暂停（上次退出时中断，点击继续可恢复）"
+                    j["speed"] = j["eta"] = ""
                     self.restored_count += 1
                 j.setdefault("error_kind", "")
                 j.setdefault("error_action", "")
@@ -1249,43 +1310,71 @@ class DownloadManager:
         except Exception as e:  # noqa: BLE001
             log("load job history failed:", e)
 
+    @staticmethod
+    def _is_active(job):
+        return job.get("status") in ("running", "queued") or (job.get("status") == "error" and bool(job.get("retrying")))
+
+    def _public_jobs_locked(self, history_limit):
+        # Bound completed history only. A playlist may itself contain 100 unfinished jobs.
+        items = []
+        for jid in self.order:
+            job = self.jobs.get(jid)
+            if not job:
+                continue
+            if job.get("status") in ("done", "canceled"):
+                if history_limit <= 0:
+                    continue
+                history_limit -= 1
+            items.append({k: v for k, v in job.items() if not str(k).startswith("_")})
+        return items
+
     def _persist_locked(self):
         try:
-            items = []
-            for jid in self.order[:60]:
-                j = self.jobs.get(jid)
-                if j:
-                    items.append({k: v for k, v in j.items() if not str(k).startswith("_")})
+            items = self._public_jobs_locked(60)
             tmp = self._persist_path.with_name(self._persist_path.name + ".tmp")
             tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self._persist_path)
+            # Windows readers may briefly deny replacement of the old history file.
+            for delay in (0.02, 0.05, 0.1, None):
+                try:
+                    os.replace(tmp, self._persist_path)
+                    break
+                except PermissionError:
+                    if delay is None:
+                        raise
+                    time.sleep(delay)
             _restrict_acl(self._persist_path)
+            return True
         except Exception as e:  # noqa: BLE001
             log("persist jobs failed:", str(e)[:80])
+            return False
 
     def persist_now(self):
         with self.lock:
-            self._persist_locked()
+            return self._persist_locked()
 
     def pause_all_for_exit(self):
         with self.lock:
             for j in self.jobs.values():
-                if j.get("status") == "queued":
-                    j["status"] = "paused"
-                    j["stage"] = "已暂停（重启后可继续）"
-                elif j.get("status") == "running":
+                if not self._is_active(j):
+                    continue
+                if j.get("status") == "queued" and j.get("wait_live") and j.get("scheduled_at", 0) > time.time():
+                    continue
+                if j.get("status") == "running":
                     j["_pause"] = True
-                    j["status"] = "paused"
-                    j["stage"] = "已暂停（重启后可继续）"
+                self._cancel_retry_timer(j["id"])
+                j["retrying"] = False
+                j["status"] = "paused"
+                j["stage"] = "已暂停（重启后可继续）"
+                j["speed"] = j["eta"] = ""
             self._persist_locked()
 
     def has_active(self):
         with self.lock:
-            return any(j.get("status") in ("running", "queued") for j in self.jobs.values())
+            return any(self._is_active(j) for j in self.jobs.values())
 
     def active_count(self):
         with self.lock:
-            return sum(1 for j in self.jobs.values() if j.get("status") in ("running", "queued"))
+            return sum(1 for j in self.jobs.values() if self._is_active(j))
 
     def _max_concurrent(self):
         try:
@@ -1293,19 +1382,36 @@ class DownloadManager:
         except Exception:  # noqa: BLE001
             return 2
 
+    def _next_due_locked(self, now):
+        # A future live recording must not consume a download slot or block ordinary jobs.
+        for jid in list(self.pending):
+            job = self.jobs.get(jid)
+            if not job or job.get("status") != "queued":
+                self.pending.remove(jid)
+            elif (job.get("scheduled_at") or 0) <= now:
+                self.pending.remove(jid)
+                return jid
+        return None
+
     def _schedule_loop(self):
         while True:
             with self.cv:
                 while True:
-                    while self.pending and self.jobs.get(self.pending[0], {}).get("status") != "queued":
-                        self.pending.popleft()
+                    if getattr(self.api, "_quitting", False):
+                        return
                     if self.pending and self.running < self._max_concurrent():
-                        break
+                        jid = self._next_due_locked(time.time())
+                        if jid:
+                            break
                     self.cv.wait(timeout=0.5)
-                jid = self.pending.popleft()
                 self.running += 1
                 self._sync_sleep_guard_locked()
             threading.Thread(target=self._run_job, args=(jid,), daemon=True).start()
+
+    def _completed_files(self):
+        if not hasattr(self, "_completed_index"):
+            self._completed_index = choices.CompletedFiles(self._persist_path.with_name("completed-files.json"))
+        return self._completed_index
 
     def add_job(self, spec, persist=True):
         if not isinstance(spec, dict):
@@ -1342,6 +1448,13 @@ class DownloadManager:
             "extractor": str(spec.get("extractor") or "")[:100],
             "expected_bytes": est_size,
             "is_live": bool(spec.get("is_live")),
+            "media_id": str(spec.get("media_id") or "")[:180],
+            "editing": mode == "video" and not spec.get("is_live") and bool(spec.get("editing")),
+            "height": int(spec["height"]) if re.fullmatch(r"[0-9]{1,5}", str(spec.get("height"))) else 0,
+            "chapter": str(spec.get("chapter") or "")[:80] if spec.get("sections") else "",
+            "channel_codec": spec.get("channel_codec") if spec.get("channel_codec") in ("h264", "h265") else "",
+            "wait_live": bool(spec.get("is_live") and spec.get("wait_live")),
+            "scheduled_at": choices.schedule_time(spec.get("scheduled_at")) if spec.get("wait_live") else 0,
             "status": "queued",
             "stage": "",
             "percent": 0.0,
@@ -1359,6 +1472,26 @@ class DownloadManager:
             "created": time.time(),
         }
         with self.cv:
+            if job["wait_live"] and job["scheduled_at"]:
+                job["stage"] = datetime.fromtimestamp(job["scheduled_at"]).strftime("预约录制 · %m-%d %H:%M")
+            if spec.get("_channel_info"):
+                job["_channel_info"] = spec["_channel_info"]
+            settings = getattr(getattr(self, "api", None), "_settings", {}) or {}
+            job["output_options"] = {k: settings[k] for k in choices.OUTPUT_OPTIONS if k in settings}
+            if not job["is_live"]:
+                key = choices.download_key(job, settings)
+                job["download_key"] = key
+                active = any((self._is_active(other) or other.get("status") == "paused")
+                             and other.get("download_key") == key for other in self.jobs.values())
+                saved = self._completed_files().lookup(key, settings.get("output_dir") or DEFAULT_OUTPUT_DIR)
+                if active or saved:
+                    if spec.get("skip_existing", True):
+                        return ""
+                    job["copy_suffix"] = jid[:6]
+            elif job["wait_live"] and any(self._is_active(other) and other.get("url") == url
+                                           and other.get("wait_live") and other.get("scheduled_at") == job["scheduled_at"]
+                                           for other in self.jobs.values()):
+                return ""
             self.jobs[jid] = job
             self.order.insert(0, jid)
             self.pending.append(jid)
@@ -1383,7 +1516,8 @@ class DownloadManager:
             if j.get("status") in ("paused", "error", "canceled"):
                 return jid if self.resume_job(jid) else None
             spec = {k: j.get(k) for k in ("url", "title", "uploader", "thumbnail", "mode",
-                                          "selector", "quality_label", "subtitles", "sections", "extractor", "expected_bytes", "is_live")}
+                                          "selector", "quality_label", "subtitles", "sections", "extractor", "expected_bytes", "is_live",
+                                          "media_id", "editing", "height", "chapter", "wait_live", "scheduled_at", "channel_codec", "_channel_info")}
         return self.add_job(spec)
 
     def stop_live_job(self, jid):
@@ -1469,26 +1603,9 @@ class DownloadManager:
             _terminate_process(proc)
 
     def pause_job(self, jid):
-        proc = None
-        with self.cv:
-            job = self.jobs.get(jid)
-            if not job:
-                return False
-            if job["status"] == "queued":
-                job["status"] = "paused"
-                job["stage"] = "已暂停"
-                self._persist_locked()
-                self.cv.notify_all()
-                return True
-            if job["status"] != "running":
-                return False
-            job["_pause"] = True
-            proc = job.get("_proc")
-        if proc is not None:
-            _terminate_process(proc)
-        return True
+        return bool(self.bulk_action("pause_all", [jid]))
 
-    def resume_job(self, jid):
+    def resume_job(self, jid, persist=True):
         with self.cv:
             job = self.jobs.get(jid)
             if not job:
@@ -1496,9 +1613,20 @@ class DownloadManager:
             if job["status"] not in ("paused", "error", "canceled"):
                 return False
             was = job["status"]
+            if job.get("error_kind") == "disk" and job.get("output_options"):
+                # A user who changed the destination to recover from a full disk expects the new location.
+                job["output_options"]["output_dir"] = self.api._settings["output_dir"]
+                if job.get("download_key"):
+                    job["download_key"] = choices.download_key(job, self.api._settings)
+            key = job.get("download_key")
+            if key and any(other is not job and self._is_active(other) and other.get("download_key") == key
+                           and other.get("copy_suffix") == job.get("copy_suffix") for other in self.jobs.values()):
+                return False
             self._cancel_retry_timer(jid)
             job["status"] = "queued"
             job["stage"] = "排队中…"
+            if job.get("wait_live") and job.get("scheduled_at", 0) > time.time():
+                job["stage"] = datetime.fromtimestamp(job["scheduled_at"]).strftime("预约录制 · %m-%d %H:%M")
             job["error"] = ""
             job["error_kind"] = ""
             job["error_action"] = ""
@@ -1519,18 +1647,23 @@ class DownloadManager:
             job.pop("_auto", None)
             if jid not in self.pending:
                 self.pending.appendleft(jid)
-            self._persist_locked()
-            self.cv.notify_all()
+            if persist:
+                self._persist_locked()
+                self.cv.notify_all()
         return True
 
     def _fire_auto_requeue(self, jid):
-        self._cancel_retry_timer(jid)
-        self._auto_requeue(jid)
+        with self.cv:
+            # A canceled timer may already be waiting on the lock. Never consume a newer retry.
+            if self._retry_timers.get(jid) is not threading.current_thread():
+                return
+            self._retry_timers.pop(jid)
+            self._auto_requeue(jid)
 
     def _auto_requeue(self, jid):
         with self.cv:
             job = self.jobs.get(jid)
-            if not job or job.get("status") != "error" or job.get("_remove") or job.get("_cancel"):
+            if not job or job.get("status") != "error" or not job.get("retrying") or job.get("_remove") or job.get("_cancel"):
                 return
             job["attempts"] = int(job.get("attempts") or 0) + 1
             job["status"] = "queued"
@@ -1545,49 +1678,49 @@ class DownloadManager:
             self._persist_locked()
             self.cv.notify_all()
 
-    def bulk_action(self, action):
+    def bulk_action(self, action, job_ids=None):
+        if job_ids is not None and not isinstance(job_ids, list):
+            return 0
+        selected = None if job_ids is None else {jid for jid in job_ids if isinstance(jid, str)}
+        clear_status = {"clear_finished": "done", "clear_failed": "error", "clear_canceled": "canceled"}.get(action)
         count = 0
-        with self.lock:
-            jobs = list(self.jobs.values())
-        if action == "pause_all":
-            for j in jobs:
-                if j["status"] in ("running", "queued") and self.pause_job(j["id"]):
+        procs = []
+        # Recheck eligibility atomically. Do not wait on child processes or write the file per row.
+        with self.cv:
+            for jid in self.order:
+                if selected is not None and jid not in selected:
+                    continue
+                j = self.jobs.get(jid)
+                if not j or j.get("_remove"):
+                    continue
+                status = j.get("status")
+                if action == "pause_all" and self._is_active(j):
+                    if status == "running":
+                        j["_pause"] = True
+                        if j.get("_proc") is not None:
+                            procs.append(j["_proc"])
+                    else:
+                        self._cancel_retry_timer(jid)
+                        j.update(status="paused", stage="已暂停", retrying=False, speed="", eta="")
                     count += 1
-        elif action == "resume_all":
-            for j in jobs:
-                if j["status"] == "paused" and self.resume_job(j["id"]):
+                elif ((action == "resume_all" and status == "paused") or
+                      (action == "retry_failed" and status == "error" and not j.get("retrying")
+                       and j.get("error_action") != "channel")):
+                    count += int(self.resume_job(jid, persist=False))
+                elif clear_status and status == clear_status and not j.get("retrying"):
+                    self.jobs.pop(jid)
                     count += 1
-        elif action == "retry_failed":
-            for j in jobs:
-                if j["status"] == "error" and self.resume_job(j["id"]):
-                    count += 1
-        elif action == "clear_failed":
-            for j in jobs:
-                if j["status"] == "error":
-                    self.dismiss_job(j["id"])
-                    count += 1
-        elif action == "clear_canceled":
-            for j in jobs:
-                if j["status"] == "canceled":
-                    self.dismiss_job(j["id"])
-                    count += 1
-        elif action == "clear_finished":
-            count = self.clear_finished()
-        with self.lock:
-            self._persist_locked()
+            if count:
+                if clear_status:
+                    self.order = [jid for jid in self.order if jid in self.jobs]
+                self._persist_locked()
+                self.cv.notify_all()
+        for proc in procs:
+            _terminate_process(proc)
         return count
 
     def clear_finished(self):
-        n = 0
-        with self.cv:
-            for jid in list(self.order):
-                j = self.jobs.get(jid)
-                if j and j["status"] == "done" and not j.get("_remove"):
-                    self.jobs.pop(jid, None)
-                    self.order.remove(jid)
-                    n += 1
-            self._persist_locked()
-        return n
+        return self.bulk_action("clear_finished")
 
     def kill_all(self):
         with self.lock:
@@ -1650,12 +1783,18 @@ class DownloadManager:
         audio_bak = None
         audio_bak_target = None
         audio_state = ""
+        channel = channels.share_url(job.get("url"))
+        channel_info = job.get("_channel_info") if channel else None
         try:
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
                     return
+                if channel and not channel_info:
+                    job.update(status="error", retrying=False, error_kind="channel", error_action="channel",
+                               error="临时地址未保留。请重新确认解析视频号链接。", stage="")
+                    return
                 expected_bytes = 0 if job.get("mode") in ("subs", "thumb") else int(job.get("expected_bytes") or 0)
-            out_dir = (getattr(self.api, "_settings", None) or {}).get("output_dir") or DEFAULT_OUTPUT_DIR
+            out_dir = choices.job_settings(job, getattr(self.api, "_settings", None) or {}).get("output_dir") or DEFAULT_OUTPUT_DIR
             ok_space, free_b, need_b = _check_disk_space(out_dir, expected_bytes=expected_bytes)
             if not ok_space:
                 msg = (
@@ -1709,15 +1848,21 @@ class DownloadManager:
                         return
                     job["status"] = "running"
                     job["retrying"] = False
-                    job["stage"] = "正在录制直播…" if is_live else ("正在补拉音轨…" if attempt_no else "正在连接…")
+                    job["stage"] = ("等待开播…" if job.get("wait_live") else "正在录制直播…") if is_live else ("正在补拉音轨…" if attempt_no else "正在连接…")
                     job["started"] = time.time()
                 cflags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if is_live else CREATE_NO_WINDOW
                 proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE if channel_info else subprocess.DEVNULL,
                     text=True, encoding="utf-8", errors="replace", bufsize=1,
                     creationflags=cflags, env=_child_env(),
                 )
                 _attach_proc_job(proc)
+                if channel_info:
+                    try:
+                        proc.stdin.write(json.dumps(channel_info, ensure_ascii=True) + "\n")
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
                 with self.lock:
                     job["_proc"] = proc
                     need_stop = bool(job.get("_cancel") or job.get("_pause") or job.get("_remove")
@@ -1732,6 +1877,7 @@ class DownloadManager:
                         daemon=True,
                     ).start()
                 tail = deque(maxlen=40)
+                sidecar = ""
                 assert proc.stdout is not None
                 for raw in iter(proc.stdout.readline, ""):
                     with self.lock:
@@ -1742,7 +1888,7 @@ class DownloadManager:
                     line = raw.rstrip("\r\n")
                     if not line:
                         continue
-                    tail.append(line)
+                    tail.append(re.sub(r"https?://\S+", "[视频地址]", line) if channel else line)
                     if line.startswith("@PROG|"):
                         parts = line.split("|")
                         if len(parts) >= 7:
@@ -1772,6 +1918,10 @@ class DownloadManager:
                             if base and base != "NA":
                                 with self.lock:
                                     job["_tmp_target"] = base
+                                    if is_live:
+                                        job["stage"] = "正在录制直播…"
+                    elif line.startswith("@SIDE|") and job.get("mode") in ("thumb", "subs"):
+                        sidecar = sidecar_output(line.split("|", 1)[1], job["mode"], out_dir) or sidecar
                     elif line.startswith("@FILE|"):
                         p = line.split("|", 1)[1].strip()
                         with self.lock:
@@ -1785,8 +1935,11 @@ class DownloadManager:
                                 job["speed"] = ""
                                 job["eta"] = ""
                 rc = proc.wait()
+                if channel and rc == 0 and job["mode"] == "video" and _media_audio_stream_present(job.get("filepath")) is None:
+                    rc = 1
+                    tail.append("ERROR: 视频文件无法读取")
                 if (
-                    rc == 0 and not is_live and job.get("mode") == "video"
+                    rc == 0 and not is_live and not channel and job.get("mode") == "video"
                     and not (job.get("_cancel") or job.get("_pause") or job.get("_remove") or job.get("_stop_live"))
                 ):
                     with self.lock:
@@ -1863,7 +2016,25 @@ class DownloadManager:
                     job["eta"] = ""
                     job["retrying"] = False
                     job.pop("_pause", None)
+                elif channel and rc != 0:
+                    job.update(status="error", stage="", speed="", eta="", retrying=False,
+                               error="视频号下载未完成，临时地址可能已过期。请重新确认解析。",
+                               error_kind="channel", error_action="channel", detail="")
+                    job.pop("_channel_info", None)
+                    notify = ("下载失败", job["error"])
+                elif rc == 0 and job.get("wait_live") and not job.get("filepath"):
+                    job.update(status="error", stage="", speed="", eta="", retrying=False,
+                               error="没有录到直播内容。请确认这是支持预约的直播间链接。", error_kind="live")
+                    notify = ("预约录制未完成", job["error"])
+                elif rc == 0 and job.get("mode") in ("subs", "thumb") and not sidecar:
+                    reason = ("没有生成 SRT 字幕，请检查视频是否有字幕以及所选字幕语言。"
+                              if job["mode"] == "subs" else "没有生成 JPG 封面，请检查视频是否提供可用封面。")
+                    job.update(status="error", error=reason, error_kind="no_output", error_action="",
+                               filepath="", stage="", speed="", eta="", percent=0.0, retrying=False)
+                    notify = ("下载失败", reason)
                 elif rc == 0:
+                    if sidecar:
+                        job["filepath"] = sidecar
                     job["status"] = "done"
                     job["percent"] = 100.0
                     job["stage"] = ""
@@ -1871,6 +2042,12 @@ class DownloadManager:
                     job["eta"] = ""
                     job["retrying"] = False
                     job["finished"] = time.time()
+                    job.pop("_channel_info", None)
+                    if job.get("download_key") and job.get("filepath"):
+                        try:
+                            self._completed_files().remember(job["download_key"], job["filepath"], out_dir)
+                        except (OSError, ValueError) as e:
+                            log("could not save download record:", type(e).__name__)
                     if audio_state == "healed":
                         job["stage"] = "已自动补全音轨"
                         notify = ("下载完成（已补全音轨）", job.get("title") or "")
@@ -1932,13 +2109,16 @@ class DownloadManager:
                     self.api._tray_notify(notify[0], notify[1])
                 except Exception:  # noqa: BLE001
                     pass
-            if retry_delay and not job.get("_remove") and not job.get("_cancel"):
-                timer = threading.Timer(retry_delay, self._fire_auto_requeue, args=(jid,))
-                timer.daemon = True
+            if retry_delay:
                 with self.lock:
+                    if (self.jobs.get(jid) is not job or job.get("status") != "error"
+                            or not job.get("retrying") or job.get("_cancel") or job.get("_remove")):
+                        return
+                    timer = threading.Timer(retry_delay, self._fire_auto_requeue, args=(jid,))
+                    timer.daemon = True
                     self._cancel_retry_timer(jid)
                     self._retry_timers[jid] = timer
-                timer.start()
+                    timer.start()
         except Exception as e:  # noqa: BLE001
             log("job exception:", repr(e))
             with self.lock:
@@ -1977,14 +2157,13 @@ class DownloadManager:
 
     def snapshot(self):
         with self.lock:
-            jobs = []
-            for jid in self.order[:80]:
-                j = self.jobs.get(jid)
-                if not j:
-                    continue
-                jobs.append({k: v for k, v in j.items() if not k.startswith("_")})
+            jobs = self._public_jobs_locked(80)
+            for item in jobs:
+                item.pop("output_options", None)
+                if self.jobs[item["id"]].get("_pause") and item.get("status") == "running":
+                    item["pausing"] = True
             queued = sum(1 for i in self.pending if self.jobs.get(i, {}).get("status") == "queued")
-            active = sum(1 for j in self.jobs.values() if j.get("status") in ("running", "queued"))
+            active = sum(1 for j in self.jobs.values() if self._is_active(j))
             return {"jobs": jobs, "queued": queued, "running": self.running, "active": active}
 
 
@@ -2502,10 +2681,10 @@ VIDEO_HOSTS = (
     "music.163.com", "163.com", "soundcloud.com", "bandcamp.com", "kuaishou.com", "pipix.com",
     "pearvideo.com", "miaopai.com", "hongguoduanju.com", "novelquickapp.com",
 )
-_MEDIA_EXTS = (".mp4", ".m3u8", ".webm", ".flv", ".mkv", ".mov", ".ts")
+_MEDIA_EXTS = (".mp4", ".m3u8", ".mpd", ".webm", ".flv", ".mkv", ".mov", ".ts")
 HONGGUO_PAGE_HOSTS = ("hongguoduanju.com", "novelquickapp.com")
-_URL_RE = re.compile(r"https?://[^\s<>\"'，。；！？、）】》\[\]]+")
-_BV_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。；！？、）】》\[\]]+", re.I)
+_BV_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b(\?[^\s<>\"'，。；！？、）】》\[\]]+)?")
 _CLIP_ALIASES = {
     "b23.tv": "哔哩哔哩", "bili2233.cn": "哔哩哔哩", "bilibili.tv": "哔哩哔哩", "youtu.be": "YouTube",
     "v.douyin.com": "抖音", "xhslink.com": "小红书", "t.co": "X（Twitter）", "vm.tiktok.com": "TikTok",
@@ -2557,12 +2736,12 @@ def _extract_supported_links(text, limit=30):
             seen_bv.add(bm.group(1))
         if len(urls) >= limit:
             return urls
-    for m in _BV_RE.finditer(text or ""):
+    for m in _BV_RE.finditer(_URL_RE.sub(" ", text or "")):
         bv = m.group(1)
-        if bv in seen_bv:
+        if not m.group(2) and bv in seen_bv:
             continue
         seen_bv.add(bv)
-        u = "https://www.bilibili.com/video/" + bv
+        u = "https://www.bilibili.com/video/" + bv + (m.group(2) or "").rstrip(").,;:!?")
         if u not in seen:
             seen.add(u)
             urls.append(u)
@@ -3091,6 +3270,7 @@ def _pending_update_guard(api):
             clean_err = re.sub(r"\s+", " ", raw_err).strip()
             safe_err = _redact_text(clean_err)[:160].strip()
             if safe_err.startswith("ROLLBACK_FAILED:"):
+                api._rollback_failed = True
                 detail = safe_err[len("ROLLBACK_FAILED:"):].strip()
                 msg = (
                     f"上次自动更新失败且回滚未完成，如程序异常请重新安装：{detail}"
@@ -3391,6 +3571,7 @@ class Api:
         self._parse_lock = threading.RLock()
         self._parse_procs = {}
         self._parse_cancelled = set()
+        self._channel_sources = {}
         self._settings = load_settings()
         self._env_probe_lock = threading.Lock()
         self._env_probe_done = False
@@ -3461,10 +3642,10 @@ class Api:
     def _delayed_cleanup(self):
         try:
             time.sleep(25)
-            upd = DATA_DIR / "updates"
-            if upd.exists():
-                now = time.time()
-                pf = upd / "pending_version.txt"
+            with self._update_lock:
+                if self._update_state.get("phase") in BUSY_UPDATE_PHASES:
+                    return
+                pf = DATA_DIR / "updates" / "pending_version.txt"
                 if pf.is_file():
                     try:
                         pending = pf.read_text(encoding="utf-8-sig", errors="replace").strip().lstrip("vV")
@@ -3472,25 +3653,10 @@ class Api:
                             pf.unlink(missing_ok=True)
                     except Exception:  # noqa: BLE001
                         pass
-                for pth in list(upd.iterdir()):
-                    try:
-                        if pth.name in ("pending_version.txt", "last_update_error.txt"):
-                            continue
-                        if now - pth.stat().st_mtime < 3600:
-                            continue
-                        if pth.is_dir():
-                            shutil.rmtree(pth, ignore_errors=True)
-                        else:
-                            pth.unlink(missing_ok=True)
-                    except Exception:  # noqa: BLE001
-                        pass
+                _prune_update_cache(self._settings.get("output_dir"))
             # After 25s of stable runtime on a packaged build, clean up any stale updater leftovers if idle.
-            with self._update_lock:
-                upd_active = self._update_state.get("phase") in (
-                    "checking", "downloading", "verifying", "extracting", "ready", "applying"
-                )
             exe = _app_exe()
-            if exe and not upd_active:
+            if exe and not pf.exists() and not getattr(self, "_rollback_failed", False):
                 app_dir = Path(exe).parent
                 for name in ("_internal.bak", ".upd-stage-tmp"):
                     p = app_dir / name
@@ -3530,6 +3696,13 @@ class Api:
         except Exception as e:  # noqa: BLE001
             log("load platforms failed:", e)
             return {"groups": []}
+        for group in data.get("groups", []):
+            if group.get("id") == "cn" and not any(i.get("name") == "微信视频号" for i in group.get("items", [])):
+                group["items"].insert(2, {
+                    "name": "微信视频号", "short": "视频号", "color": "#07c160",
+                    "domain": "weixin.qq.com/sph", "match": ["微信视频号", "WeChatChannels"],
+                    "note": "公开作品 · 逐条确认后由 MTO 解析",
+                })
         return data
 
     def _load_extractors(self):
@@ -3721,7 +3894,7 @@ class Api:
         return args
 
     def build_download_cmd(self, job):
-        s = self._settings
+        s = choices.job_settings(job, self._settings)
         out_dir = Path(s.get("output_dir") or DEFAULT_OUTPUT_DIR)
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -3734,6 +3907,19 @@ class Api:
         template = str(s.get("filename_template") or "")
         if not _validate_filename_template(template):
             template = DEFAULT_SETTINGS["filename_template"]
+        mode = job.get("mode") or "video"
+        sections = _parse_sections_strict(job.get("sections") or "") or ""
+        preset = ""
+        if mode == "video" and not job.get("is_live"):
+            if job.get("channel_codec"):
+                preset = str(job["channel_codec"]).upper()
+            elif job.get("height"):
+                preset = f"{int(job['height'])}p"
+        elif job.get("wait_live"):
+            preset = datetime.fromtimestamp(job.get("scheduled_at") or job.get("created") or time.time()).strftime("%Y%m%d-%H%M%S")
+        template = variant_template(template, mode, sections, s.get("audio_format"), editing=job.get("editing"),
+                                    chapter=job.get("chapter"), duplicate=job.get("copy_suffix"), preset=preset)
+        channel = bool(job.get("_channel_info"))
         args = [
             str(YTDLP), "--ignore-config", "--encoding", "utf-8",
             "--newline", "--progress", "--no-simulate",
@@ -3752,12 +3938,11 @@ class Api:
         rl = str(s.get("rate_limit") or "").strip()
         if rl:
             args += ["--limit-rate", rl]
-        args += self.net_args(s, url=job.get("url"), disable_proxy=bool(job.get("_direct")))
-        mode = job.get("mode") or "video"
+        if channel:
+            args += ["--no-plugin-dirs", "--no-cache-dir", "--ffmpeg-location", str(FFMPEG_DIR)]
+        else:
+            args += self.net_args(s, url=job.get("url"), disable_proxy=bool(job.get("_direct")))
         langs = str(s.get("sub_langs") or "zh.*,en.*").strip() or "zh.*,en.*"
-        sections = _parse_sections_strict(job.get("sections") or "")
-        if sections is None:
-            sections = ""
         # Multi-connection HTTP downloader (aria2c): saturate bandwidth on direct/HTTP progressive
         # media; DASH/HLS stay native with --concurrent-fragments. Never used for live/sections,
         # and SOCKS proxies stay on native yt-dlp (aria2c only supports HTTP proxy options).
@@ -3766,7 +3951,7 @@ class Api:
         if (
             s.get("download_engine", "auto") != "native"
             and not job.get("is_live") and not job.get("_no_aria2")
-            and not sections and not socks_proxy and mode in ("video", "audio")
+            and not channel and not sections and not socks_proxy and mode in ("video", "audio")
         ):
             aria = _find_aria2c()
             if aria:
@@ -3776,15 +3961,17 @@ class Api:
                     args += ["--downloader-args", f"aria2c:-x{conns} -s{conns} -j{conns}"]
         if mode == "subs":
             args += ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
+            args += ["--print", "after_video:@SIDE|%(requested_subtitles.:.filepath)j"]
         elif mode == "thumb":
             args += ["--skip-download", "--write-thumbnail", "--convert-thumbnails", "jpg"]
+            args += ["--print", "after_video:@SIDE|%(thumbnails.:.filepath)j"]
         elif mode == "audio":
             afmt = s.get("audio_format", "mp3")
             if afmt == "m4a":
                 args += ["-f", "ba[ext=m4a]/ba/b", "-x", "--audio-format", "m4a"]
             else:
                 args += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
-            if s.get("embed_thumbnail", True):
+            if s.get("embed_thumbnail", True) and not channel:
                 args += ["--embed-thumbnail"]
             if sections:
                 args += ["--download-sections", "*" + sections, "--force-keyframes-at-cuts"]
@@ -3792,16 +3979,23 @@ class Api:
             selector = str(job.get("selector") or "bv*+ba/b")
             if not re.fullmatch(r"[A-Za-z0-9_.,:=<>\-\+\[\]/*() ]{1,300}", selector):
                 selector = "bv*+ba/b"
+            if job.get("editing") and not job.get("is_live"):
+                height = job.get("height") or 0
+                cap = f"[height<=?{height}]" if height else ""
+                selector = "b" if channel else f"bv*{cap}+ba/b{cap}"
+                args += ["-S", "vcodec:h264,acodec:aac,res,fps", "--remux-video", "mp4"]
             args += ["-f", selector, "--merge-output-format", "mp4"]
             if job.get("is_live"):
                 args += ["--hls-use-mpegts", "--no-part"]
+                if job.get("wait_live"):
+                    args += ["--wait-for-video", "30-60", "--match-filters", "is_live"]
             if sections:
                 args += ["--download-sections", "*" + sections, "--force-keyframes-at-cuts"]
             if job.get("subtitles", s.get("subtitles")):
                 args += ["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
                 if s.get("embed_subs"):
                     args += ["--embed-subs"]
-        args += ["--", job["url"]]
+        args += ["--load-info-json", "-"] if channel else ["--", job["url"]]
         return args
 
     # ---------- job controls / bulk ----------
@@ -3814,8 +4008,8 @@ class Api:
     def stop_live_job(self, job_id):
         return {"ok": bool(self._manager.stop_live_job(job_id))}
 
-    def bulk_job_action(self, action):
-        n = self._manager.bulk_action(str(action or ""))
+    def bulk_job_action(self, action, job_ids=None):
+        n = self._manager.bulk_action(str(action or ""), job_ids)
         return {"ok": True, "count": int(n or 0)}
 
     def clipboard_read(self, user_initiated=False):
@@ -3930,44 +4124,21 @@ class Api:
     def cleanup_cache(self):
         with self._update_lock:
             phase = self._update_state.get("phase")
-        if phase in ("checking", "downloading", "verifying", "extracting", "ready", "applying"):
-            return {"ok": False, "message": "更新进行中，暂不能清理更新缓存"}
-        freed = 0
-        removed = 0
-        now = time.time()
-        protected = {"pending_version.txt", "last_update_error.txt", "apply_update.ps1", "apply_update.log"}
-        upd = DATA_DIR / "updates"
-        try:
-            if upd.exists():
-                for pth in list(upd.iterdir()):
-                    try:
-                        if pth.name in protected:
-                            continue
-                        if now - pth.stat().st_mtime < 3600:
-                            continue
-                        if pth.is_dir():
-                            for f in pth.rglob("*"):
-                                if f.is_file():
-                                    freed += f.stat().st_size
-                            shutil.rmtree(pth, ignore_errors=True)
-                        else:
-                            freed += pth.stat().st_size
-                            pth.unlink(missing_ok=True)
-                        removed += 1
-                    except Exception:  # noqa: BLE001
-                        pass
-        except Exception:  # noqa: BLE001
-            pass
+            if phase in BUSY_UPDATE_PHASES or (DATA_DIR / "updates" / "pending_version.txt").exists():
+                return {"ok": False, "message": "更新进行中，暂不能清理更新缓存"}
+            removed, freed = _prune_update_cache(self._settings.get("output_dir"))
         for name in ("app.log.1", "app.log.2"):
             f = DATA_DIR / name
             if f.is_file():
                 try:
-                    freed += f.stat().st_size
+                    size = f.stat().st_size
                     f.unlink()
+                    freed += size
                     removed += 1
                 except Exception:  # noqa: BLE001
                     pass
-        return {"ok": True, "message": f"已清理 {removed} 项 · {max(1, freed // 1024)} KB"}
+        return {"ok": True, "removed": removed, "freed_bytes": freed,
+                "message": f"已清理 {removed} 项 · {human_size(freed) if freed else '0 B'}"}
 
     def export_diagnostics(self):
         try:
@@ -4335,16 +4506,19 @@ class Api:
             if win is None:
                 log("close_action(tray) failed: window unavailable")
                 return {"ok": False, "message": "最小化到托盘失败"}
+            # An early X can arrive before pystray has registered its icon.
+            # Keep a taskbar button until there is a reliable way to restore the window.
             try:
-                hidden = win.hide()
-                if hidden is False:
-                    log("close_action(tray) failed: window.hide returned False")
-                    return {"ok": False, "message": "最小化到托盘失败"}
+                if getattr(self._tray, "visible", False) and win.hide() is not False:
+                    return {"ok": True}
             except Exception as e:  # noqa: BLE001
                 log("close_action(tray) hide failed:", repr(e))
-                return {"ok": False, "message": "最小化到托盘失败"}
-            self._tray_notify("yt-dlp 仍在后台运行", "下载将在后台继续，点击托盘图标恢复窗口")
-            return {"ok": True}
+            try:
+                if win.minimize() is not False:
+                    return {"ok": True}
+            except Exception as e:  # noqa: BLE001
+                log("close_action(tray) minimize failed:", repr(e))
+            return {"ok": False, "message": "最小化到托盘失败"}
         if action == "quit":
             self._quitting = True
             try:
@@ -4439,7 +4613,39 @@ class Api:
             _terminate_process(proc)
         return {"ok": True}
 
-    def parse_url(self, url, token=None):
+    def _parse_channel(self, share, confirmed_share, token):
+        if confirmed_share != share:
+            return {"ok": False, "confirm_channel": True, "error_kind": "channel",
+                    "error": "视频号需单独确认发送，尚未提交给第三方。"}
+        try:
+            record = channels.resolve_public_share(share)
+        except channels.ChannelError as exc:
+            return {"ok": False, "error_kind": "channel", "error": str(exc)}
+        finally:
+            with self._parse_lock:
+                cancelled = token in self._parse_cancelled
+                self._parse_cancelled.discard(token)
+        if cancelled:
+            return {"ok": False, "cancelled": True}
+        ref = uuid.uuid4().hex
+        with self._parse_lock:
+            cache = self._channel_sources
+            now = time.monotonic()
+            for key in list(cache):
+                if cache[key][0] <= now:
+                    cache.pop(key)
+            if len(cache) >= 32:
+                cache.pop(next(iter(cache)))
+            cache[ref] = (now + 1800, share, record)
+        return {
+            "ok": True, "kind": "video", "url": share, "extractor": "微信视频号",
+            "media_id": record["id"], "title": record["title"], "uploader": record["uploader"],
+            "channel_ref": ref, "has_subtitles": False, "has_thumbnail": False, "thumbnail": record.get("cover", ""),
+            "qualities": [{"label": ("H.264" if codec == "h264" else "H.265") + " · MP4",
+                           "channel_codec": codec, "selector": "b", "height": 0} for codec in record["sources"]],
+        }
+
+    def parse_url(self, url, token=None, episode_range=None, confirmed_share=None):
         if not bool(YTDLP):
             return {"ok": False, "error": "未找到 yt-dlp.exe，无法解析。", "detail": f"期望位置：{YTDLP}"}
         url = normalize_url(url)
@@ -4451,6 +4657,13 @@ class Api:
                 self._parse_cancelled.discard(token)
                 return {"ok": False, "error": "已取消解析", "detail": "", "login": False,
                         "error_kind": "cancelled", "error_action": "", "cancelled": True}
+        share = channels.share_url(url)
+        if share:
+            return self._parse_channel(share, confirmed_share, token)
+        try:
+            requested = choices.playlist_items(episode_range)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         if _is_hongguo_page_url(url):
             return {
                 "ok": False,
@@ -4483,7 +4696,8 @@ class Api:
                     self._parse_procs[token] = proc
 
         def _run_parse(net_args):
-            cmd = [str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-J", "--flat-playlist", "--playlist-end", "100",
+            selection = ["--playlist-items", ",".join(map(str, requested))] if requested else ["--playlist-end", "100"]
+            cmd = [str(YTDLP), "--ignore-config", "--encoding", "utf-8", "-J", "--flat-playlist", *selection,
                    "--no-warnings", *net_args, "--", url]
             try:
                 c, o = run_capture(cmd, timeout=40, on_start=_on_start)
@@ -4535,15 +4749,17 @@ class Api:
             return {"ok": False, "error": friendly, "detail": detail, "login": login,
                     "error_kind": kind, "error_action": action}
         if info.get("_type") in ("playlist", "multi_video"):
-            return self._parse_playlist(info, url)
+            return self._parse_playlist(info, url, requested)
         return self._parse_video(info, url)
 
-    def _parse_playlist(self, info, url):
+    def _parse_playlist(self, info, url, requested=None):
         entries = []
         for idx, e in enumerate(info.get("entries") or []):
             if not isinstance(e, dict):
                 continue
             raw = e.get("webpage_url") or e.get("url")
+            if raw == url and e.get("url"):
+                raw = e["url"]
             if not raw and e.get("id"):
                 raw = e.get("id")
             if not raw:
@@ -4556,21 +4772,29 @@ class Api:
                 th = e["thumbnails"][-1].get("url")
             if th and th.startswith("http://"):
                 th = "https://" + th[len("http://"):]
+            number = e.get("playlist_index")
+            if not isinstance(number, int) or number < 1:
+                number = requested[idx] if requested and idx < len(requested) else idx + 1
             entries.append({
                 "url": u,
+                "media_id": str(e.get("id") or ""),
+                "extractor": e.get("ie_key") or e.get("extractor_key") or "",
                 "title": e.get("title") or "未命名视频",
                 "uploader": e.get("uploader") or e.get("channel") or "",
                 "duration": e.get("duration"),
                 "duration_text": fmt_duration(e.get("duration")),
                 "thumbnail": th or "",
-                "index": idx + 1,
+                "index": number,
             })
         if not entries:
             return {"ok": False, "error": "该列表中没有可下载的视频条目（可能是频道主页/纯列表页）。", "detail": ""}
-        total = info.get("playlist_count") or info.get("n_entries") or len(entries)
+        last = max(e["index"] for e in entries)
+        total = max(last, int(info.get("playlist_count") or info.get("n_entries") or 0))
         return {
             "ok": True,
             "kind": "playlist",
+            "url": url, "range": bool(requested),
+            "more": last < total or (not info.get("playlist_count") and len(entries) >= 100),
             "title": info.get("title") or "播放列表 / 合集",
             "uploader": info.get("uploader") or info.get("channel") or "",
             "count": len(entries),
@@ -4600,6 +4824,9 @@ class Api:
             "ok": True,
             "kind": "video",
             "url": info.get("webpage_url") or url,
+            "media_id": str(info.get("id") or ""),
+            "chapters": [] if live else choices.chapters(info),
+            "release_timestamp": info.get("release_timestamp") if live else None,
             "title": info.get("title") or "未命名视频",
             "uploader": info.get("uploader") or info.get("channel") or info.get("creator") or "",
             "duration": dur,
@@ -4623,10 +4850,45 @@ class Api:
             return {"ok": False, "error": "没有可下载的任务。"}
         if len(items) > 200:
             return {"ok": False, "error": "一次最多添加 200 个下载任务，请分批提交。"}
+        prepared = []
+        for it in items:
+            if not isinstance(it, dict) or not isinstance(it.get("url"), str) or not it["url"].strip():
+                continue
+            it = dict(it)
+            it.pop("_channel_info", None)
+            if it.get("wait_live"):
+                try:
+                    it["scheduled_at"] = choices.schedule_time(it.get("scheduled_at"))
+                except (ValueError, TypeError, OverflowError):
+                    return {"ok": False, "error": "请检查预约日期和时间。"}
+                live_url = normalize_url(it["url"])
+                if not live_url or not it.get("is_live") or it.get("mode") != "video" or it.get("sections"):
+                    return {"ok": False, "error": "请使用有效的直播间链接预约录制。"}
+                it["url"] = live_url
+            share = channels.share_url(it["url"])
+            if share:
+                with self._parse_lock:
+                    saved = self._channel_sources.get(str(it.get("channel_ref") or ""))
+                if not saved or saved[0] <= time.monotonic() or saved[1] != share:
+                    return {"ok": False, "error": "视频号地址已失效，请再次确认并解析。"}
+                if it.get("is_live") or it.get("mode") not in ("video", "audio"):
+                    return {"ok": False, "error": "视频号公开分享仅支持视频或音频下载。"}
+                codec = "h264" if it.get("editing") and "h264" in saved[2]["sources"] else it.get("channel_codec")
+                try:
+                    it["_channel_info"] = channels.media_info(saved[2], str(codec or ""))
+                except channels.ChannelError as exc:
+                    return {"ok": False, "error": str(exc)}
+                it.update(url=share, channel_codec=codec, selector="b", media_id=saved[2]["id"],
+                          extractor="微信视频号", subtitles=False, thumbnail="")
+            if (isinstance(it, dict) and it.get("mode") not in ("thumb", "subs")
+                    and _parse_sections_strict(it.get("sections")) is None):
+                return {"ok": False, "error": "片段时间无效，未添加任务。示例 00:30-02:10，结束时间须晚于开始时间。"}
+            prepared.append(it)
         ids = []
+        duplicates = 0
         skipped_no_subs = 0
         default_subs = bool(self._settings.get("subtitles"))
-        for it in items:
+        for it in prepared:
             if not isinstance(it, dict) or not it.get("url"):
                 continue
             spec = dict(it)
@@ -4636,11 +4898,12 @@ class Api:
                 continue
             spec.setdefault("subtitles", default_subs)
             jid = self._manager.add_job(spec, persist=False)
+            if jid == "":
+                duplicates += 1
             if jid:
                 ids.append(jid)
-        if ids:
-            self._manager.persist_now()
-        if not ids:
+        saved_queue = self._manager.persist_now() if ids else None
+        if not ids and not duplicates:
             if skipped_no_subs:
                 msg = "所选条目均无可用字幕，未创建下载任务"
                 return {
@@ -4652,6 +4915,10 @@ class Api:
                 }
             return {"ok": False, "error": "没有可下载的任务。"}
         res = {"ok": True, "ids": ids}
+        if saved_queue is False:
+            res["warning"] = "任务已入队，但历史记录暂时无法保存。请勿立即退出。"
+        if duplicates:
+            res["skipped_existing"] = duplicates
         if skipped_no_subs:
             res["skipped_no_subs"] = skipped_no_subs
         return res
@@ -4847,7 +5114,7 @@ class Api:
                     "message": "有下载任务正在进行。继续更新会暂停并中断当前下载，请确认后再继续。"}
         with self._update_lock:
             st = self._update_state
-            if st.get("phase") in ("checking", "downloading", "verifying", "extracting", "ready", "applying"):
+            if st.get("phase") in BUSY_UPDATE_PHASES:
                 return {"ok": True}
             cached = dict(self._last_update_info) if isinstance(getattr(self, "_last_update_info", None), dict) else None
             self._update_state = {"phase": "checking", "message": "正在获取最新版本信息…"}
@@ -4858,6 +5125,7 @@ class Api:
         return {"ok": True}
 
     def _update_worker(self, info=None):
+        incomplete_stage = None
         try:
             if info is None:
                 for proxy in self._update_proxy_candidates():
@@ -4882,13 +5150,17 @@ class Api:
             if not _valid_update_url(url) or not re.fullmatch(r"[0-9a-f]{64}", want_sha) or total_hint <= 0:
                 self._set_update(phase="error", message="更新清单字段不完整或不受信任，已取消更新。")
                 return
-            up_dir = (DATA_DIR / "updates").resolve()
+            up_dir = DATA_DIR / "updates"
+            if up_dir.is_junction() or up_dir.is_symlink():
+                self._set_update(phase="error", message="更新缓存目录不可用。")
+                return
+            up_dir = up_dir.resolve()
             up_dir.mkdir(parents=True, exist_ok=True)
-            zip_path = (up_dir / f"update-{latest}.zip").resolve()
-            stage = (up_dir / f"stage-{latest}").resolve()
-            if zip_path.parent != up_dir or stage.parent != up_dir or stage == up_dir:
+            stage = up_dir / f"stage-{latest}"
+            if stage.is_symlink() or stage.is_junction() or stage.resolve().parent != up_dir:
                 self._set_update(phase="error", message="更新包路径越界，已取消更新。")
                 return
+            _prune_update_cache(self._settings.get("output_dir"))
             self._set_update(phase="downloading", version=latest, percent=0, downloaded=0, total=total_hint,
                              message=f"正在下载 v{latest} 更新包…")
 
@@ -4927,15 +5199,13 @@ class Api:
             if not hmac.compare_digest(got_sha, want_sha):
                 self._set_update(phase="error", message="更新包校验失败（sha256 不匹配），已取消更新。")
                 return
-            zip_path.write_bytes(data)
-            if stage.exists():
-                shutil.rmtree(stage, ignore_errors=True)
-            stage.mkdir(parents=True, exist_ok=True)
+            stage.mkdir(exist_ok=False)
+            incomplete_stage = stage
             self._set_update(phase="extracting", version=latest, percent=100, message="正在解压更新包…")
             try:
-                _safe_extract_zip(zip_path, stage)
+                with io.BytesIO(data) as archive:
+                    _safe_extract_zip(archive, stage)
             except Exception as e:  # noqa: BLE001
-                shutil.rmtree(stage, ignore_errors=True)
                 self._set_update(phase="error", message="更新包解压失败：" + str(e)[:100])
                 return
             root = stage
@@ -4959,10 +5229,14 @@ class Api:
             if not _valid_version(pkg_ver) or _ver_key(pkg_ver) != _ver_key(latest):
                 self._set_update(phase="error", message=f"更新包版本不一致（包内 v{pkg_ver or '空'} ≠ 清单 v{latest}），已取消更新。")
                 return
+            incomplete_stage = None
             self._set_update(phase="ready", version=latest, percent=100, stage=str(root),
                              message=f"v{latest} 已就绪，正在重启更新…")
         except Exception as e:  # noqa: BLE001
             self._set_update(phase="error", message="更新失败：" + _redact_text(str(e))[:120])
+        finally:
+            if incomplete_stage is not None:
+                shutil.rmtree(incomplete_stage, ignore_errors=True)
 
     def update_poll(self):
         with self._update_lock:
@@ -4980,7 +5254,10 @@ class Api:
                 return {"ok": False, "message": "仅正式版支持自动更新。"}
             up_dir_real = (DATA_DIR / "updates").resolve()
             stage = Path(str(st["stage"])).resolve()
-            if stage != up_dir_real and up_dir_real not in stage.parents:
+            version = str(st.get("version") or "")
+            stage_root = up_dir_real / f"stage-{version}"
+            if (not _valid_version(version) or stage_root.is_junction() or stage_root.is_symlink()
+                    or not stage.is_relative_to(stage_root)):
                 return {"ok": False, "message": "更新暂存路径越界，已取消应用。"}
             if not (stage / "yt-dlp.exe").is_file() or not (stage / "_internal").is_dir():
                 self._update_state = {"phase": "error", "version": st.get("version") or "",
@@ -5038,6 +5315,18 @@ function Remove-PathWithRetry($path, [switch]$Recurse) {
     }
   }
   return (-not (Test-Path -LiteralPath $path))
+}
+function Clear-DownloadedStage {
+  # Only the verified updater directory, never the app or an unrelated sibling.
+  try {
+    $root = [IO.Path]::GetFullPath($updDir)
+    $container = [IO.Path]::GetFullPath((Join-Path $root 'stage-@VER@'))
+    if ([IO.Path]::GetDirectoryName($container) -ine $root) { return }
+    $prefix = $container + [IO.Path]::DirectorySeparatorChar
+    if ($stage -ine $container -and -not $stage.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return }
+    if ((Get-Item -LiteralPath $container -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    [void](Remove-PathWithRetry $container -Recurse)
+  } catch { Log ("Deferred stage cleanup: " + $_.Exception.Message) }
 }
 function Start-AppProcess($exePath, $workDir) {
   # Use ProcessStartInfo directly to avoid PS 5.1 Start-Process wildcard expansion on [brackets] in WorkingDirectory
@@ -5136,7 +5425,7 @@ try {
       Copy-Item -LiteralPath $newVerFile -Destination $localVer -Force
     }
 
-    # Copy preserved core binaries from old _internal\\bin (or _bin_keep) into same-volume staged _internal\\bin.
+    # Unchanged core binaries share disk blocks during the swap. Fall back to a copy on other filesystems.
     $srcBin = $null
     if (Test-Path -LiteralPath $curBin) { $srcBin = $curBin; $hadOldBin = $true }
     elseif (Test-Path -LiteralPath $keepBin) { $srcBin = $keepBin; $hadOldBin = $true }
@@ -5146,7 +5435,23 @@ try {
         Remove-Item -LiteralPath $stagedBin -Recurse -Force
         if (Test-Path -LiteralPath $stagedBin) { throw "cannot clear staged bin directory" }
       }
-      Copy-Item -LiteralPath $srcBin -Destination $stagedBin -Recurse -Force
+      [void][IO.Directory]::CreateDirectory($stagedBin)
+      foreach ($entry in (Get-ChildItem -LiteralPath $srcBin -Force -ErrorAction Stop)) {
+        $dest = Join-Path $stagedBin $entry.Name
+        if ($entry.PSIsContainer) {
+          Copy-Item -LiteralPath $entry.FullName -Destination $dest -Recurse -Force
+          continue
+        }
+        if ($entry.Name -in @('ffmpeg.exe','ffprobe.exe','deno.exe','yt-dlp.exe') -and
+            -not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            -not [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($dest)) {
+          try {
+            New-Item -ItemType HardLink -Path $dest -Target $entry.FullName -ErrorAction Stop | Out-Null
+            continue
+          } catch { Log ("Core copy fallback: " + $entry.Name) }
+        }
+        Copy-Item -LiteralPath $entry.FullName -Destination $dest -Force
+      }
       if (Test-Path -LiteralPath (Join-Path $stagedBin 'bin')) { throw "nested bin directory detected in staged _internal" }
       $srcFiles = @(Get-ChildItem -LiteralPath $srcBin -File -ErrorAction Stop)
       foreach ($sf in $srcFiles) {
@@ -5231,6 +5536,7 @@ try {
     }
     if (-not $alive) { throw "new process exited early" }
     Log "launched ok"
+    Clear-DownloadedStage
     if ($movedOld -and (Test-Path -LiteralPath $bakInt)) { Remove-Item -LiteralPath $bakInt -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $exeBak) { Remove-Item -LiteralPath $exeBak -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $verBak) { Remove-Item -LiteralPath $verBak -Force -ErrorAction SilentlyContinue }
@@ -5336,6 +5642,7 @@ try {
       Write-ErrFile ("ROLLBACK_FAILED: " + $(if ($rollbackDetail) { $rollbackDetail } else { $errMsg }))
       exit 1
     }
+    Clear-DownloadedStage
     Write-ErrFile $errMsg
     try { [void](Start-AppProcess $exe $appDir) } catch { Log ("RESTART ERR: " + $_.Exception.Message) }
   }
@@ -6820,15 +7127,6 @@ def main():
             _cleanup_on_exit(api)
             return None
         try:
-            if api._manager.has_active():
-                try:
-                    api._window.evaluate_js("window.__onCloseRequest && window.__onCloseRequest()")
-                except Exception as e:  # noqa: BLE001
-                    log("close hook js failed:", str(e)[:80])
-                return False
-        except Exception as e:  # noqa: BLE001
-            log("close hook failed:", str(e)[:80])
-        try:
             w = api._window
             g = {"width": int(w.width), "height": int(w.height)}
             try:
@@ -6836,13 +7134,26 @@ def main():
                 g["y"] = int(w.y)
             except Exception:  # noqa: BLE001
                 pass
-            if g["width"] >= MIN_WINDOW_WIDTH and g["height"] >= MIN_WINDOW_HEIGHT:
-                api.save_settings({"window_geom": g})
+            if g != api._settings.get("window_geom"):
+                api.save_window_geom(g)
         except Exception as e:  # noqa: BLE001
             log("save window_geom on closing failed:", repr(e))
-        api._quitting = True
-        _cleanup_on_exit(api)
-        return None
+        api._close_action("tray")
+        return False
+
+    def on_form_closing(sender, event):
+        # WinForms also raises this event on logoff/shutdown. Only intercept a user close.
+        if event.Cancel:
+            return
+        if str(event.CloseReason) != "UserClosing":
+            api._quitting = True
+        event.Cancel = on_closing() is False
+
+    def attach_close_handler():
+        try:
+            api._window.native.FormClosing += on_form_closing
+        except (AttributeError, TypeError):
+            api._window.events.closing += on_closing
 
     def _post_start():
         try:
@@ -6859,7 +7170,10 @@ def main():
         window = webview.create_window(APP_NAME, **create_kwargs)
         api._window = window
         try:
-            window.events.closing += on_closing
+            if os.name == "nt" and hasattr(window.events, "before_show"):
+                window.events.before_show += attach_close_handler
+            else:
+                window.events.closing += on_closing
         except Exception as e:  # noqa: BLE001
             log("attach closing event failed:", repr(e))
         try:

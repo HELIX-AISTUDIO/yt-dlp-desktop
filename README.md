@@ -9,7 +9,9 @@
 
 ## 功能特性
 
-- **支持 1600+ 站点与 50 个精选平台**：B 站、YouTube、抖音、小红书、微博、红果短剧、TikTok、X、Instagram、网易云音乐等；支持任意含 `mp4 / m3u8 / mpd` 视频流的通用解析。其中红果短剧支持官网与分享短链识别（含剪贴板与批量提取）、官网直达与专属说明；其正片采用签名加密流分发，不做绕过破解，详情页/分享页链接会明确提示官方观看与公开直链替代方式。
+- **支持 1600+ 站点与 51 个精选平台**，包括 B 站、YouTube、抖音、小红书等。红果短剧提供链接识别和官网入口，受保护正片不支持下载。
+- **微信视频号**可粘贴公开作品链接。需在界面逐条确认发送给 [MTO](https://v.mtotech.com/privacy.html)，由腾讯元宝解析。服务可能记录链接和 IP。只发去掉查询参数的作品链接，不发账号、Cookie 或剪贴板其他内容。解析结果留在本窗口。临时视频地址只在内存和下载进程的标准输入中传递，过期后须重新确认。仅用于获准保存的内容。
+- **下载选项**包括按作品和输出条件跳过重复下载、多时间段独立保存、按章节选择、跨 100 集选取区间、优先 H.264/AAC 的 MP4 封装、按本机时间等待开播。剪辑模式不会强制转码，直播预约需要保持电脑唤醒和程序运行。
 - **快速上手内置依赖检查**：欢迎引导第 1 步实时展示随包内置的 yt-dlp / FFmpeg / Deno 与系统 WebView2 运行时状态，区分「已内置无需安装」与「按需官方下载」，提供核心在线更新、WebView2 官方下载与代理设置直达；说明浏览器仅按需用于 Cookie 导入。
 - **清晰度与模式可选**：解析后按实际 formats 列出分辨率 / 编码 / 格式 / 预估体积；支持视频、仅音频（MP3 / M4A 内嵌封面）、仅字幕（SRT）、仅封面（JPG）与片段截取（`00:30-02:10`，前后端双重校验）。视频模式自动识别 `acodec=None` 的 HLS 分离音轨组并合并音轨，降级链中所有 `/` 兜底项均保证带音频（`+ba` 或渐进流 `best`）；成品落盘后通过 `ffprobe` 检测音轨，意外无声自动补拉音轨一次（失败恢复原文件并报错），源本身无音轨时明确标注「源无音轨」。
 - **应用内登录更安全、更顺手**：登录窗口运行在独立 helper 子进程中，主窗口不开放 WebView2 调试端口；登录窗口关闭后进程树立即退出。点击登录先自动扫描本机浏览器已登录账号，可一键复用；也支持用系统浏览器登录并自动识别本次新登录（Google / Apple 第三方验证跳转后关闭浏览器即可回传），后台仅在本机登录 Cookie 相对登录前发生变化时自动完成，避免误用旧账号；导入会合并到账号档案、保留已有平台账号。Chromium App-Bound 加密无法直读时明确引导 cookies.txt，不再反复提示关闭浏览器；YouTube 仅认 youtube.com 域有效 Cookie。账号档案使用 Windows DPAPI 加密保存，临时导出文件随机命名并强制清理。
@@ -33,6 +35,8 @@
 
 ```
 app.py                     主程序（Python 3.12 + pywebview / WebView2）
+core/channels.py           视频号分享地址校验、第三方解析和临时媒体信息
+core/choices.py            选集、章节、预约时间和已下载文件索引
 web/                       前端界面（index.html / style.css / app.js）
 web/logos/                 精选平台的品牌 Logo
 platforms.json             精选平台目录数据（国内平台 / 海外平台 / 通用解析）
@@ -44,8 +48,8 @@ tools/prepare_build_assets.py  按资产锁下载并校验 yt-dlp / ffmpeg / den
 tools/build_assets.lock.json   固定版本 + SHA-256 的构建资产锁
 tools/requirements-build.txt   带哈希锁定的构建/测试依赖
 tools/check_release.py     版本一致性检查（tag == APP_VERSION == version.json）
-tests/                     pytest 后端/安全/更新/任务测试（218 项）
-tests/frontend.test.mjs    jsdom 前端 DOM/交互测试（46 项）
+tests/                     pytest 后端/安全/更新/任务测试
+tests/frontend.test.mjs    jsdom 前端 DOM/交互测试
 package.json / package-lock.json  前端测试依赖（jsdom）
 .github/workflows/         GitHub Actions：推送 v* 标签自动构建并发布
 使用说明.txt               最终用户说明文档
@@ -145,7 +149,9 @@ yt-dlp-desktop/
 2. `https://raw.githubusercontent.com/HELIX-AISTUDIO/yt-dlp-desktop/main/version.json`
 3. `https://cdn.jsdelivr.net/gh/HELIX-AISTUDIO/yt-dlp-desktop@main/version.json`（CI 发布成功后会自动触发 `purge.jsdelivr.net` 刷新 `@main` 缓存）
 
-更新流程：`check_update` 拉取并校验清单并缓存；`start_update` 复用缓存，下载更新包（有活跃任务会先确认），校验字节数、`sha256`、解压限制、`version.txt` 与 `_internal` 结构后进入 `ready`；`apply_update` 原子置 `applying`，由 `%LOCALAPPDATA%\yt-dlp-desktop\updates\apply_update.ps1` 在确认旧进程退出（最长等待 20 秒）后完整备份旧 `_internal`（含 `bin`）并替换文件、复制保留 `bin` 核心组件，替换完成后才写入 `pending_version.txt`；若替换异常或新版启动存活检查失败，会回滚完整旧 `_internal`（含 `bin`）与旧 exe 并清除 `pending_version.txt`。正常更新保留大组件 `_internal/bin`，用户设置与登录态不受影响。
+有活跃任务时，开始更新前会先确认。客户端在内存中校验更新包大小和 SHA-256，解压时检查路径、大小、版本号和目录结构。更新脚本等待旧进程退出，最长 20 秒，然后在安装盘暂存新版并备份旧程序。未变化的四个核心工具优先使用同卷硬链接，不支持时回退到复制。
+
+替换完成后才写入 `pending_version.txt`。如果替换或启动检查失败，更新器会尝试恢复原程序和核心工具。更新成功或回滚完成后会清理本次解压目录。下次空闲启动和下一次更新前还会检查遗留的更新包和暂存目录。用户下载和登录数据不参与更新清理。
 
 ### 发布新版本
 

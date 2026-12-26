@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
+import io
 import json
 import sys
 import threading
 import time
 from collections import deque
 from pathlib import Path
+
+import pytest
 
 import app
 
@@ -64,6 +67,181 @@ def _mk_manager(tmp_path):
     mgr.restored_count = 0
     mgr._persist_path = tmp_path / "jobs.json"
     return mgr
+
+
+def test_share_text_keeps_part_numbers_and_does_not_duplicate_urls():
+    bv = "BV1234567890"
+    base = "https://www.bilibili.com/video/" + bv
+    text = f"分享 {base}?p=2，{bv}?p=3 {bv} https://example.test/dash.mpd?foo=1"
+    assert app._extract_supported_links(text) == [base + "?p=2", "https://example.test/dash.mpd?foo=1", base + "?p=3"]
+
+
+def test_playlist_keeps_original_indices_across_unavailable_items(dummy_api):
+    page = "https://example.test/list"
+    parsed = dummy_api._parse_playlist({"entries": [
+        {"url": "/one"}, None, {"url": "/three"}, {"url": "/eight", "playlist_index": 8}
+    ], "playlist_count": 8}, page)
+    assert [(e["index"], e["url"].split("/")[-1]) for e in parsed["entries"]] == [
+        (1, "one"), (3, "three"), (8, "eight")]
+    assert parsed["count"] == 3 and parsed["truncated"]
+
+
+def test_pause_during_retry_cancels_timer_without_touching_permanent_failures(tmp_path):
+    mgr = _mk_manager(tmp_path)
+    q, r, failed = [mgr.add_job({"url": f"https://example.test/{i}"}, persist=False) for i in range(3)]
+    mgr.pending = deque([q])
+    mgr.jobs[r].update(status="error", retrying=True, attempts=1, percent=35, stage="3 秒后自动重试")
+    mgr.jobs[failed].update(status="error", error="no access")
+    timer = threading.Timer(5, mgr._fire_auto_requeue, args=(r,))
+    mgr._retry_timers[r] = timer
+    assert mgr.active_count() == 2
+    assert mgr.bulk_action("clear_failed", [r]) == 0
+    assert mgr.bulk_action("pause_all") == 2
+    assert not mgr.has_active() and mgr.snapshot()["active"] == 0
+    assert timer.finished.is_set() and not mgr._retry_timers
+    mgr._fire_auto_requeue(r)
+    assert mgr.jobs[r]["status"] == "paused" and mgr.jobs[r]["percent"] == 35
+    assert not mgr.jobs[r]["retrying"] and mgr.jobs[r]["attempts"] == 1
+    assert mgr.jobs[failed]["status"] == "error"
+    assert mgr.bulk_action("resume_all") == 2
+    assert sorted(mgr.pending) == sorted([q, r])
+
+
+def test_retry_runs_once_and_obsolete_callback_cannot_steal_it(tmp_path):
+    mgr = _mk_manager(tmp_path)
+    jid = mgr.add_job({"url": "https://example.test/video"}, persist=False)
+    mgr.pending.clear()
+    mgr.jobs[jid].update(status="error", retrying=True)
+    timer = threading.Timer(0, mgr._fire_auto_requeue, args=(jid,))
+    mgr._retry_timers[jid] = timer
+    mgr._fire_auto_requeue(jid)
+    assert mgr._retry_timers[jid] is timer and not mgr.pending
+    timer.start()
+    timer.join(timeout=5)
+    assert not timer.is_alive()
+    assert list(mgr.pending) == [jid] and not mgr._retry_timers
+    assert mgr.jobs[jid]["attempts"] == 1
+
+
+@pytest.mark.parametrize("clean_exit", [True, False])
+def test_long_playlist_survives_exit_and_history_limit(tmp_path, dummy_api, monkeypatch, clean_exit):
+    monkeypatch.setattr(app, "YTDLP", Path("yt-dlp.exe"))
+    mgr = dummy_api._manager = _mk_manager(tmp_path)
+    ids = dummy_api.start_downloads([{"url": f"https://example.test/{i}"} for i in range(100)])["ids"]
+    assert len(ids) == len(mgr.snapshot()["jobs"]) == 100
+    mgr.jobs[ids[0]].update(status="running", _proc=object())
+    mgr.jobs[ids[1]].update(status="error", retrying=True, stage="3 秒后自动重试")
+    mgr.jobs[ids[2]].update(status="error", retrying=False)
+    for n in range(90):
+        done = mgr.add_job({"url": f"https://example.test/old-{n}"}, persist=False)
+        mgr.jobs[done].update(status="done")
+    assert len(mgr.snapshot()["jobs"]) == 180
+    if clean_exit:
+        mgr.pause_all_for_exit()
+    else:
+        mgr.persist_now()
+    stored = json.loads(mgr._persist_path.read_text(encoding="utf-8"))
+    assert len(stored) == 160 and set(ids).issubset(j["id"] for j in stored)
+    restored = _mk_manager(tmp_path)
+    restored._load_history()
+    assert len(restored.jobs) == 160
+    assert all(restored.jobs[j]["status"] == ("error" if j == ids[2] else "paused") for j in ids)
+    assert restored.jobs[ids[1]]["retrying"] is False
+    assert restored.bulk_action("resume_all") == 99
+    assert len(set(restored.pending)) == 99
+
+
+def test_bulk_action_intersects_visible_ids_and_current_state(tmp_path, dummy_api):
+    mgr = dummy_api._manager = _mk_manager(tmp_path)
+    a, b, c = [mgr.add_job({"url": f"https://example.test/{i}"}, persist=False) for i in range(3)]
+    mgr.jobs[a]["status"] = mgr.jobs[b]["status"] = "done"
+    assert dummy_api.bulk_job_action("clear_finished", [])["count"] == 0
+    assert dummy_api.bulk_job_action("clear_finished", [a, a, c, "stale"])["count"] == 1
+    assert set(mgr.jobs) == {b, c}
+    assert mgr.bulk_action("pause_all", [b]) == 0
+    assert mgr.jobs[c]["status"] == "queued"
+    assert mgr.bulk_action("pause_all", [c]) == 1
+    assert mgr.jobs[c]["status"] == "paused"
+
+
+def test_output_templates_separate_full_video_audio_and_clips(dummy_api, monkeypatch):
+    monkeypatch.setattr(app, "_find_aria2c", lambda: "")
+    monkeypatch.setattr(dummy_api, "_effective_proxy", lambda *a, **kw: "")
+    def template(mode, sections=""):
+        args = dummy_api.build_download_cmd(dict(url="https://example.test/v", mode=mode, sections=sections))
+        assert "--no-overwrites" in args
+        return args[args.index("-o") + 1]
+
+    assert template("video") == app.DEFAULT_SETTINGS["filename_template"]
+    dummy_api._settings["filename_template"] = "custom-%(id)s.%(ext)s"
+    variants = [template(mode, sec) for mode in ("video", "audio")
+                for sec in ("", "0:01-0:03", "00:03-00:06")]
+    assert len(set(variants)) == 6
+    assert all(t.startswith("custom-%(id)s") and t.endswith(".%(ext)s") and ":" not in t for t in variants)
+    assert template("video", "00:00:01 - 00:00:03") == variants[1]
+    dummy_api._settings["audio_format"] = "m4a"
+    assert template("audio") not in variants
+    dummy_api._settings["filename_template"] = "%(title).150B"
+    assert template("audio") == "%(title).150B [M4A].%(ext)s"
+
+
+def test_invalid_clip_rejected_before_any_jobs_are_created(tmp_path, dummy_api, monkeypatch):
+    monkeypatch.setattr(app, "YTDLP", Path("yt-dlp.exe"))
+    dummy_api._manager = _mk_manager(tmp_path)
+    res = dummy_api.start_downloads([{"url": "https://example.test/a"},
+                                    {"url": "https://example.test/b", "sections": "01:00-00:10"}])
+    assert not res["ok"] and "片段" in res["error"]
+    assert not dummy_api._manager.jobs
+
+
+@pytest.mark.parametrize("mode,ext,marker", [("subs", ".srt", "requested_subtitles"), ("thumb", ".jpg", "thumbnails")])
+@pytest.mark.parametrize("valid", [True, False])
+def test_sidecar_only_requires_reported_nonempty_file(tmp_path, dummy_api, monkeypatch, mode, ext, marker, valid):
+    mgr = dummy_api._manager = _mk_manager(tmp_path)
+    mgr.api = dummy_api
+    out = Path(dummy_api._settings["output_dir"])
+    out.mkdir()
+    old_video = out / "lesson.mp4"
+    old_video.write_bytes(b"untouched")
+    actual = out / ("课程 01.en" + ext)
+    actual.write_bytes(b"data")
+    empty = out / ("empty" + ext)
+    empty.touch()
+    outside = tmp_path / ("other" + ext)
+    outside.write_bytes(b"other")
+    candidates = [old_video, outside, empty, out / ("missing" + ext)]
+    if valid:
+        candidates.append(actual)
+    line = "@SIDE|" + json.dumps([str(p) for p in candidates]) + "\n"
+    seen = []
+    notices = []
+    monkeypatch.setattr(dummy_api, "_effective_proxy", lambda *a, **kw: "")
+    monkeypatch.setattr(dummy_api, "_auto_proxy_dead", lambda: False)
+    monkeypatch.setattr(dummy_api, "_tray_notify", lambda *args: notices.append(args))
+    monkeypatch.setattr(mgr, "_persist_locked", lambda: None)
+    monkeypatch.setattr(app, "_attach_proc_job", lambda p: None)
+    monkeypatch.setattr(app, "_close_proc_job", lambda p: None)
+
+    def fake_run(cmd, **kw):
+        seen.extend(cmd)
+        p = FakeProc()
+        p.stdout = io.StringIO(f"@TMP|{old_video}|mp4\n@SIDE|not-json\n" + line)
+        p.wait = p.poll = lambda: 0
+        return p
+
+    monkeypatch.setattr(app.subprocess, "Popen", fake_run)
+    jid = mgr.add_job({"url": "https://example.test/v", "mode": mode}, persist=False)
+    mgr._run_job(jid)
+    job = mgr.jobs[jid]
+    assert f"after_video:@SIDE|%({marker}.:.filepath)j" in seen
+    assert old_video.read_bytes() == b"untouched"
+    if valid:
+        assert job["status"] == "done" and Path(job["filepath"]) == actual
+        assert notices[0][0] == "下载完成"
+    else:
+        assert job["status"] == "error" and not job["filepath"]
+        assert job["error_kind"] == "no_output" and not job["retrying"]
+        assert notices[0][0] == "下载失败"
 
 
 def test_queued_dismiss_removes_job_and_clear_failed_scope(tmp_path):

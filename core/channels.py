@@ -1,0 +1,92 @@
+"""One public WeChat Channels share per explicit user request. No account/session storage."""
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class ChannelError(Exception):
+    pass
+
+
+def share_url(value):
+    """Drop share tracking parameters. Never forward arbitrary text or URLs to the service."""
+    try:
+        u = urllib.parse.urlsplit(str(value or "").strip())
+        if u.scheme not in ("http", "https"):
+            return ""
+        if u.netloc.lower() == "weixin.qq.com":
+            match = re.fullmatch(r"/sph/([a-zA-Z0-9_-]{1,96})/?", u.path)
+            code = match[1] if match else ""
+        elif u.netloc.lower() == "channels.weixin.qq.com" and u.path.rstrip("/") == "/finder-preview/pages/sph":
+            code = urllib.parse.parse_qs(u.query, max_num_fields=50).get("id", [""])[0]
+        else:
+            return ""
+        return "https://weixin.qq.com/sph/" + code if re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", code) else ""
+    except ValueError:
+        return ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _media_url(value):
+    if not isinstance(value, str) or len(value) > 16384 or re.search(r"[\x00-\x20\\]", value):
+        return ""
+    try:
+        u = urllib.parse.urlsplit(value)
+        if u.scheme == "https" and u.netloc.lower() == "finder.video.qq.com" and u.path:
+            return value
+    except ValueError:
+        pass
+    return ""
+
+
+def resolve_public_share(url):
+    canonical = share_url(url)
+    if not canonical:
+        raise ChannelError("请粘贴微信视频号的公开作品分享链接。")
+    request = urllib.request.Request(
+        "https://v.mtotech.com/api/resolve",
+        data=json.dumps({"url": canonical}, separators=(",", ":")).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "User-Agent": "yt-dlp-desktop/1.4 (Windows)"},
+    )
+    try:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=20) as response:
+            raw = response.read(512 * 1024 + 1)
+        if len(raw) > 512 * 1024:
+            raise ChannelError("视频号解析结果过大，请稍后重新解析。")
+        result = json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        raise ChannelError(f"视频号解析服务暂不可用（HTTP {exc.code}）。请稍后重试。") from None
+    except (OSError, ValueError, RecursionError):
+        raise ChannelError("无法取得视频号解析结果，请检查网络或稍后重试。") from None
+    data = result.get("data") if isinstance(result, dict) and result.get("ok") is True else None
+    if not isinstance(data, dict):
+        raise ChannelError("未获取到公开可下载的视频。请确认是有效的公开视频号作品链接。")
+    sources = {c: uri for c in ("h264", "h265") if (uri := _media_url(data.get(c + "_url")))}
+    if not sources:
+        raise ChannelError("没有可用的腾讯视频源，无法下载。")
+    code = canonical.rsplit("/", 1)[-1]
+    title = " ".join(str(data.get("description") or "").split())[:180] or "视频号 " + code
+    author = " ".join(str(data.get("author") or "").split())[:80] or "微信视频号"
+    cover = str(data.get("cover_url") or "")
+    if not re.fullmatch(r"https://(?:[a-z0-9-]+\.)*qpic\.cn/[^\s\\]{1,4096}", cover, re.I):
+        cover = ""
+    return {"id": code, "title": title, "uploader": author, "sources": sources, "cover": cover}
+
+
+def media_info(record, codec):
+    """Only the downloader receives the short-lived address, via stdin, never the command line."""
+    link = _media_url(record["sources"].get(codec))
+    if not link:
+        raise ChannelError("视频号地址已失效，请重新确认解析。")
+    return {"id": record["id"], "title": record["title"], "uploader": record["uploader"],
+            "extractor": "WeChatChannels", "extractor_key": "WeChatChannels",
+            "ext": "mp4", "format_id": codec, "url": link, "protocol": "https"}

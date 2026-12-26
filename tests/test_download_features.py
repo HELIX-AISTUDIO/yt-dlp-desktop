@@ -1,0 +1,212 @@
+import io
+import json
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import app
+from core import channels, choices
+
+
+@pytest.fixture
+def downloads(dummy_api, monkeypatch):
+    monkeypatch.setattr(app, "YTDLP", Path("test-yt-dlp.exe"))
+    monkeypatch.setattr(app, "_restrict_acl", lambda _: None)
+    monkeypatch.setattr(app, "_find_aria2c", lambda: "")
+    monkeypatch.setattr(app.DownloadManager, "_schedule_loop", lambda self: None)
+    dummy_api._settings["use_system_proxy"] = False
+    dummy_api._channel_sources = {}
+    dummy_api._manager = app.DownloadManager(dummy_api)
+    return dummy_api
+
+
+def test_private_session_needs_each_confirmation_and_only_posts_clean_link(downloads, monkeypatch, api_env):
+    url = "https://weixin.qq.com/sph/Test12"
+    pasted = url + "?other=private"
+    sent = []
+
+    def send(req, timeout):
+        sent.append((req.full_url, json.loads(req.data), dict(req.headers)))
+        return io.BytesIO(json.dumps({"ok": True, "data": {
+            "author": "speaker", "description": "test title",
+            "h264_url": "https://finder.video.qq.com/a?secret=test-private",
+            "h265_url": "https://example.test/unexpected.mp4",
+        }}).encode())
+
+    monkeypatch.setattr(channels.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=send))
+    monkeypatch.setattr(app, "run_capture", lambda *a, **kw: pytest.fail("no automatic fallback"))
+    credentials = api_env / "fake.txt"
+    credentials.write_text("private cookie")
+    downloads._settings.update(cookie_mode="file", cookies_file=str(credentials))
+    assert downloads.parse_url(pasted)["confirm_channel"]
+    assert downloads.parse_url(pasted, confirmed_share=url + "2")["confirm_channel"]
+    assert not sent
+    response = downloads.parse_url(pasted, confirmed_share=url)
+    assert response["ok"] and "test-private" not in json.dumps(response)
+    assert response["url"] == url and len(response["qualities"]) == 1
+    assert downloads.parse_url(url)["confirm_channel"] and len(sent) == 1
+    assert sent[0][0] == "https://v.mtotech.com/api/resolve"
+    assert sent[0][1] == {"url": url} and "Cookie" not in sent[0][2]
+    request = dict(url=url, channel_ref=response["channel_ref"], channel_codec="h264", mode="video")
+    assert not downloads.start_downloads([{**request, "url": url + "2"}])["ok"]
+    started = downloads.start_downloads([request])
+    job = downloads._manager.jobs[started["ids"][0]]
+    cmd = downloads.build_download_cmd(job)
+    assert cmd[-2:] == ["--load-info-json", "-"] and "--cookies" not in cmd and "--downloader" not in cmd
+    assert "test-private" in job["_channel_info"]["url"]
+    assert "test-private" not in str(cmd) + str(downloads.poll()) + (api_env / "jobs.json").read_text()
+    restored = app.DownloadManager(downloads)
+    assert restored.snapshot()["jobs"][0]["error_action"] == "channel"
+    assert restored.bulk_action("retry_failed") == 0
+    downloads._channel_sources.clear()
+    assert not downloads.start_downloads([request])["ok"]
+    assert len(sent) == 1
+
+
+def test_channel_limits_destination_and_rejects_unsafe_sources(monkeypatch):
+    assert channels.share_url("https://channels.weixin.qq.com/finder-preview/pages/sph?id=Test12") == "https://weixin.qq.com/sph/Test12"
+    for link in ("https://weixin.qq.com.evil.test/sph/x", "https://user:pw@weixin.qq.com/sph/x",
+                 "https://weixin.qq.com/sph/a/b", "https://weixin.qq.com/sph/.."):
+        assert not channels.share_url(link)
+    assert channels._NoRedirect().redirect_request(None, None, None, None, None, None) is None
+    for link in ("javascript:alert(1)", "http://finder.video.qq.com/v", "https://finder.video.qq.com@other.test/v",
+                 "https://finder.video.qq.com.invalid/v", "https://127.0.0.1/v", "file:///v"):
+        assert not channels._media_url(link)
+    monkeypatch.setattr(channels.urllib.request, "build_opener",
+                        lambda *_: SimpleNamespace(open=lambda *a, **kw: io.BytesIO(b'{"ok":false}')))
+    with pytest.raises(channels.ChannelError):
+        channels.resolve_public_share("https://weixin.qq.com/sph/Test12")
+
+
+def test_archive_ignores_renamed_title_but_not_different_outputs(downloads, api_env):
+    spec = dict(url="https://example.test/video/7?tracking=a", extractor="Example", media_id="7",
+                title="first", selector="best", mode="video")
+    mgr = downloads._manager
+    jid = downloads.start_downloads([spec])["ids"][0]
+    other = dict(spec, title="renamed", url="https://example.test/video/7?tracking=b")
+    assert downloads.start_downloads([other])["skipped_existing"] == 1
+    file = api_env / "out" / "first.mp4"
+    file.parent.mkdir()
+    file.write_bytes(b"unchanged")
+    mgr._completed_files().remember(mgr.jobs[jid]["download_key"], file, file.parent)
+    mgr.jobs[jid].update(status="done", filepath=str(file))
+    mgr.clear_finished()
+    downloads._manager = app.DownloadManager(downloads)
+    assert downloads.start_downloads([other])["skipped_existing"] == 1
+    for opt in ({"mode": "audio"}, {"sections": "00:10-00:12"}, {"editing": True}, {"selector": "small"}):
+        assert downloads.start_downloads([{**other, **opt}])["ids"]
+    assert "tracking" not in (api_env / "completed-files.json").read_text()
+    file.rename(file.with_suffix(".moved"))
+    assert downloads.start_downloads([other])["ids"]
+    extra = downloads.start_downloads([{**other, "skip_existing": False}])["ids"][0]
+    assert downloads._manager.jobs[extra]["copy_suffix"]
+
+
+def test_chapters_preserve_milliseconds_and_are_safe_in_output(downloads):
+    info = {"id": "abc", "duration": 6, "chapters": [
+        {"start_time": 0, "title": "A"}, {"start_time": 2.375, "title": "B"}, None,
+        {"start_time": 3, "end_time": 1}, {"start_time": 4, "title": "C"},
+    ]}
+    parsed = downloads._parse_video(info, "https://example.test/abc")
+    assert parsed["chapters"][0]["sections"] == "00:00:00-00:00:02.375"
+    assert parsed["chapters"][-1]["sections"] == "00:00:04-00:00:06"
+    for ch in parsed["chapters"]:
+        assert app._parse_sections_strict(ch["sections"]) == ch["sections"]
+    cmd = downloads.build_download_cmd(dict(url=parsed["url"], mode="video", chapter="01 ../bad:%(title)s",
+                                             sections=parsed["chapters"][0]["sections"], editing=True, height=720))
+    assert cmd[cmd.index("--download-sections") + 1].endswith("02.375")
+    template = cmd[cmd.index("-o") + 1]
+    assert "剪辑" in template and ".." not in template and "/" not in template and template.count("%(title)") == 1
+    assert "--remux-video" in cmd and "vcodec:h264" in cmd[cmd.index("-S") + 1]
+    assert "720" in cmd[cmd.index("-f") + 1]
+
+
+def test_jump_to_higher_episode_numbers_without_loading_preceding_pages(downloads, monkeypatch):
+    seen = []
+    def capture(args, **kwargs):
+        seen.append(args)
+        return 0, json.dumps({"_type": "playlist", "playlist_count": 600, "entries": [
+            {"url": "https://example.test/101"}, None, {"url": "https://example.test/400"}]})
+    monkeypatch.setattr(app, "run_capture", capture)
+    res = downloads.parse_url("https://example.test/list", episode_range="101-102，400")
+    assert [e["index"] for e in res["entries"]] == [101, 400]
+    assert "--playlist-end" not in seen[0] and seen[0][seen[0].index("--playlist-items") + 1] == "101,102,400"
+    for bad in ("0-4", "101-x", "1-1000000", "-1", "101:300"):
+        assert not downloads.parse_url("https://example.test/list", episode_range=bad)["ok"]
+    assert len(seen) == 1
+
+
+def test_reservation_does_not_hold_queue_and_survives_restart(downloads):
+    when = int(time.time()) + 600
+    item = dict(url="https://example.test/live", mode="video", is_live=True, wait_live=True, scheduled_at=when)
+    mgr = downloads._manager
+    future = downloads.start_downloads([item])["ids"][0]
+    assert downloads.start_downloads([item])["skipped_existing"] == 1
+    now = downloads.start_downloads([dict(url="https://example.test/ordinary")])["ids"][0]
+    assert mgr._next_due_locked(time.time()) == now
+    assert mgr._next_due_locked(when - 1) is None
+    mgr.pause_all_for_exit()
+    restored = app.DownloadManager(downloads)
+    assert restored._next_due_locked(when - 1) is None
+    assert restored._next_due_locked(when) == future
+    cmd = downloads.build_download_cmd(restored.jobs[future])
+    assert "--wait-for-video" in cmd and "--downloader" not in cmd
+    assert "--wait-for-video" not in downloads.build_download_cmd(dict(url=item["url"], is_live=True))
+    restored.cancel_job(future)
+    assert restored.jobs[future]["status"] == "canceled"
+    assert not downloads.start_downloads([{**item, "scheduled_at": "invalid"}])["ok"]
+
+
+def test_equivalent_clip_times_and_retry_do_not_create_concurrent_writers(downloads):
+    url = "https://example.test/a"
+    specs = [dict(url=url, sections=s) for s in
+             ("00:01-00:03", "0:01-0:03", "00:00:01-00:00:03", "00:01.0-00:03.000")]
+    result = downloads.start_downloads(specs)
+    assert len(result["ids"]) == 1 and result["skipped_existing"] == 3
+    mgr = downloads._manager
+    original = result["ids"][0]
+    mgr.jobs[original].update(status="error", retrying=False)
+    mgr.pending.clear()
+    replacement = downloads.start_downloads(specs[:1])["ids"][0]
+    assert not mgr.resume_job(original)
+    assert mgr.bulk_action("retry_failed") == 0
+    assert list(mgr.pending) == [replacement]
+    copy_id = downloads.start_downloads([{**specs[0], "skip_existing": False}])["ids"][0]
+    assert mgr.pause_job(copy_id) and mgr.resume_job(copy_id)
+    assert mgr.jobs[copy_id]["copy_suffix"]
+
+
+def test_output_choices_survive_pref_changes_and_restart_without_credentials(downloads, api_env):
+    dest = downloads._settings["output_dir"]
+    downloads._settings.update(audio_format="mp3", sub_langs="en", proxy="http://internal:FAKE_PASSWORD@localhost")
+    jid = downloads.start_downloads([dict(url="https://example.test/song", mode="audio")])["ids"][0]
+    downloads._settings.update(audio_format="m4a", output_dir=str(api_env / "elsewhere"), proxy="")
+    restored = app.DownloadManager(downloads)
+    job = restored.jobs[jid]
+    cmd = downloads.build_download_cmd(job)
+    assert cmd[cmd.index("--audio-format") + 1] == "mp3" and cmd[cmd.index("-P") + 1] == dest
+    assert choices.download_key(job, downloads._settings) == job["download_key"]
+    assert "FAKE_PASSWORD" not in (api_env / "jobs.json").read_text(encoding="utf8")
+    assert "output_options" not in restored.snapshot()["jobs"][0]
+
+
+def test_history_sharing_violation_retries_then_reports_unsaved_batch(downloads, monkeypatch):
+    real = app.os.replace
+    attempts = []
+
+    def intermittent(src, dest):
+        attempts.append(dest)
+        if len(attempts) < 3:
+            raise PermissionError("busy")
+        return real(src, dest)
+
+    monkeypatch.setattr(app.os, "replace", intermittent)
+    item = {"url": "https://example.test/test1"}
+    assert not downloads.start_downloads([item]).get("warning")
+    assert len(attempts) == 3
+    monkeypatch.setattr(app.os, "replace", lambda *_: (_ for _ in ()).throw(PermissionError("busy")))
+    result = downloads.start_downloads([{"url": "https://example.test/test2"}])
+    assert result["ok"] and result["warning"] and len(downloads.poll()["jobs"]) == 2

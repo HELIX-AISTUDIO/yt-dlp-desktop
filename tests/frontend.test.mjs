@@ -1689,6 +1689,527 @@ await test('v1.4.3: system browser guide Back cancels backend epoch and ignores 
   }
 });
 
+await test('single share paste submits only the URL and respects partial edits and BV part numbers', async () => {
+  const input = el('#urlInput');
+  const paste = (value) => {
+    const ev = new window.Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, 'clipboardData', { value: { getData: () => value } });
+    input.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  };
+  const oldParse = mockApi.parse_url;
+  const oldRead = mockApi.clipboard_read;
+  const url = 'https://v.douyin.com/abc123/';
+  const share = '复制此链接，打开抖音 ' + url + ' 看完整视频';
+  try {
+    let submitted;
+    mockApi.parse_url = async (u) => { submitted = u; return oldParse(); };
+    T.setUrlMode('single');
+    input.value = '';
+    assert.equal(paste(share), true);
+    assert.equal(input.value, url);
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(submitted, url);
+    mockApi.clipboard_read = async () => ({ text: share });
+    input.value = 'draft';
+    await el('#btnPaste').onclick();
+    assert.equal(input.value, url);
+    input.setSelectionRange(1, 3);
+    assert.equal(paste(share), false);
+    input.select();
+    assert.equal(paste(share), true);
+    input.value = '';
+    assert.equal(paste('BV1234567890?p=2'), false);
+    assert.equal(paste(url), false);
+    assert.deepEqual(Array.from(T.extractLocalSupportedLinks('BV1234567890?p=2')), ['https://www.bilibili.com/video/BV1234567890?p=2']);
+    assert.equal(T.extractLocalSupportedLinks('https://m.bilibili.com/video/BV1234567890?p=2').length, 1);
+  } finally {
+    mockApi.parse_url = oldParse;
+    mockApi.clipboard_read = oldRead;
+  }
+});
+
+await test('playlist ranges use visible episode numbers across private or missing episodes', async () => {
+  const oldParse = mockApi.parse_url;
+  const oldStart = mockApi.start_downloads;
+  const submitted = [];
+  try {
+    mockApi.parse_url = async () => ({
+      ok: true, kind: 'playlist', title: 'demo', extractor: 'Generic', count: 3, total: 4,
+      entries: [1, 3, 4].map((index) => ({ index, url: 'https://example.test/' + index, title: 'E' + index })),
+    });
+    mockApi.start_downloads = async (items) => { submitted.push(Array.from(items, (it) => it.url)); return { ok: true }; };
+    el('#urlInput').value = 'https://example.test/playlist';
+    await T.doParse();
+    for (const [range, expected] of [['3', [3]], ['2', []], ['4', [4]], ['1 - 3', [1, 3]], ['4-3，1', [1, 3, 4]]]) {
+      el('#plRange').value = range;
+      el('#btnRangeSel').click();
+      assert.equal(el('#btnDownload').disabled, !expected.length);
+      const before = submitted.length;
+      await T.queueDownload();
+      if (expected.length) assert.deepEqual(submitted.at(-1), expected.map((n) => 'https://example.test/' + n));
+      else assert.equal(submitted.length, before);
+    }
+  } finally {
+    mockApi.parse_url = oldParse;
+    mockApi.start_downloads = oldStart;
+  }
+});
+
+await test('new batch resets controls and payload together, including hidden sections and live status', async () => {
+  const oldSettings = T.state.settings;
+  const oldParse = mockApi.parse_url;
+  const oldExtract = mockApi.extract_batch_links;
+  const oldStart = mockApi.start_downloads;
+  try {
+    T.state.settings = { ...oldSettings, preferred_mode: 'video', preferred_quality: '720', subtitles: false };
+    mockApi.extract_batch_links = async (input) => ({ ok: true, urls: [input + '/1', input + '/2'] });
+    mockApi.parse_url = async (url) => ({ ok: true, kind: 'video', title: url, url, is_live: url.endsWith('/1') });
+    let sent;
+    mockApi.start_downloads = async (items) => { sent = items; return { ok: true }; };
+    await T.runBatchFromText('https://example.test/first');
+    el('#batchQuality').value = 'h480'; el('#batchQuality').onchange();
+    el('#batchSubs').checked = true; el('#batchSubs').onchange();
+    el('#batchMode').value = 'audio'; el('#batchMode').onchange();
+    el('#batchSection').value = '00:30-01:00'; el('#batchSection').oninput();
+    await T.runBatchFromText('https://example.test/second');
+    assert.equal(el('#batchMode').value, 'video');
+    assert.equal(el('#batchSection').value, '');
+    assert.equal(el('#batchQuality').value, 'h720');
+    assert.equal(el('#batchSubs').checked, false);
+    await T.queueBatchDownload();
+    assert.equal(sent.length, 2);
+    assert.ok(sent.every((j) => j.mode === 'video' && !j.sections && !j.subtitles && j.selector.includes('720')));
+    assert.deepEqual(Array.from(sent, (j) => j.is_live), [true, false]);
+  } finally {
+    T.state.settings = oldSettings;
+    mockApi.parse_url = oldParse;
+    mockApi.extract_batch_links = oldExtract;
+    mockApi.start_downloads = oldStart;
+  }
+});
+
+await test('late link extraction cannot replace a newer batch', async () => {
+  const oldExtract = mockApi.extract_batch_links;
+  try {
+    let release;
+    mockApi.extract_batch_links = (t) => t === 'first' ? new Promise((r) => { release = r; })
+      : Promise.resolve({ ok: true, urls: ['https://example.test/second'] });
+    const first = T.runBatchFromText('first');
+    await T.runBatchFromText('second');
+    release({ ok: true, urls: ['https://example.test/first'] });
+    await first;
+    assert.equal(T.state.batch.items[0].url, 'https://example.test/second');
+  } finally {
+    mockApi.extract_batch_links = oldExtract;
+  }
+});
+
+await test('search scopes bulk actions to eligible visible IDs and empty results disable actions', async () => {
+  const oldBulk = mockApi.bulk_job_action;
+  const oldPoll = mockApi.poll;
+  const search = el('#jobSearch');
+  T.bindJobTools();
+  const actions = [];
+  try {
+    mockApi.poll = async () => ({ jobs: T.state.jobs });
+    mockApi.bulk_job_action = async (action, ids) => {
+      actions.push([action, Array.from(ids)]);
+      return { ok: true, count: ids.length };
+    };
+    T.state.jobFilter = 'all';
+    T.state.jobs = [
+      { id: '1', title: 'alpha', status: 'done' }, { id: '2', title: 'beta', status: 'done' },
+      { id: '3', title: 'alpha', status: 'error', retrying: true },
+    ];
+    const find = (q) => { search.value = q; search.dispatchEvent(new window.Event('input')); };
+    find('alpha');
+    assert.equal(el('[data-bulk="clear_failed"]').disabled, true);
+    assert.equal(el('[data-bulk="pause_all"]').disabled, false);
+    el('[data-bulk="clear_finished"]').click();
+    el('[data-bulk="pause_all"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(actions, [['clear_finished', ['1']], ['pause_all', ['3']]]);
+    find('no matches');
+    assert.ok(Array.from(document.querySelectorAll('[data-bulk]')).every((button) => button.disabled));
+    find('');
+    el('[data-jfilter="active"]').click();
+    assert.equal(el('#jobCount').textContent, '1');
+    assert.equal(el('[data-bulk="pause_all"]').disabled, false);
+    el('[data-jfilter="all"]').click();
+  } finally {
+    mockApi.bulk_job_action = oldBulk;
+    mockApi.poll = oldPoll;
+  }
+});
+
+await test('sidecar actions name their real output and avoid claiming an unknown path exists', () => {
+  for (const [mode, label, filepath] of [['thumb', '打开封面', 'a.jpg'], ['subs', '打开字幕', 'a.srt']]) {
+    const html = T.jobHtml({ id: mode, status: 'done', mode, filepath });
+    assert.ok(html.includes(label) && html.includes('data-path="' + filepath + '"'));
+  }
+  assert.ok(!T.jobHtml({ id: 'old', status: 'done', mode: 'subs' }).includes('文件已生成'));
+});
+
+await test('profile switch clears prior account and ignores delayed success and failure', async () => {
+  const old = { profiles: mockApi.login_profiles, change: mockApi.switch_profile, health: mockApi.check_login_health };
+  const oldInfo = T.state.loginInfo;
+  const oldHealth = T.state.health;
+  try {
+    let active = 'A';
+    mockApi.login_profiles = async () => ({ platforms: [{ platform: 'YouTube',
+      profiles: ['A', 'B'].map((id) => ({ id, label: id, active: id === active })) }] });
+    mockApi.switch_profile = async (_, id) => {
+      active = id;
+      return { ok: true, overview: { active: true, platforms: { YouTube: 1 } } };
+    };
+    const success = { ok: true, platforms: { YouTube: { checked: true, valid: true, account: 'Fake A' } } };
+    await T.renderLoginProfiles();
+    mockApi.check_login_health = async () => success;
+    await T.checkLoginHealth();
+    assert.match(text(el('#loginHealth')), /Fake A/);
+    for (const delayed of [success, { ok: false }]) {
+      let release;
+      mockApi.check_login_health = () => new Promise((r) => { release = r; });
+      const request = T.checkLoginHealth();
+      const sel = el('#loginProfiles select');
+      sel.value = active === 'A' ? 'B' : 'A';
+      await sel.onchange();
+      assert.equal(text(el('#loginHealth')), '');
+      clearToasts();
+      release(delayed);
+      await request;
+      assert.equal(text(el('#loginHealth')), '');
+      assert.equal(T.state.health.YouTube, undefined);
+      assert.equal(toastItems().length, 0);
+    }
+    mockApi.check_login_health = async () => success;
+    await T.checkLoginHealth();
+    const sel = el('#loginProfiles select');
+    sel.value = 'B';
+    await sel.onchange();
+    assert.equal(text(el('#loginHealth')), '');
+  } finally {
+    mockApi.login_profiles = old.profiles;
+    mockApi.switch_profile = old.change;
+    mockApi.check_login_health = old.health;
+    T.state.loginInfo = oldInfo;
+    T.state.health = oldHealth;
+  }
+});
+
+await test('out-of-order preference saves preserve newer values, draft and caret', async () => {
+  const oldSave = mockApi.save_settings;
+  const oldSettings = T.state.settings;
+  try {
+    T.state.settings = { ...oldSettings, preferred_mode: 'video', preferred_quality: 'best', filename_template: '%(id)s' };
+    T.applySettingsToUI();
+    const pending = [];
+    mockApi.save_settings = (patch) => new Promise((resolve) => {
+      const settings = { ...T.state.settings, ...patch };
+      pending.push(() => resolve({ ok: true, settings }));
+    });
+    el('#setPreferredQuality').value = '720';
+    const first = el('#setPreferredQuality').onchange();
+    el('#setPreferredMode').value = 'audio';
+    const second = el('#setPreferredMode').onchange();
+    const draft = el('#setFilename');
+    draft.focus(); draft.value = 'my new draft'; draft.setSelectionRange(3, 5);
+    pending[1](); await second;
+    pending[0](); await first;
+    assert.equal(draft.value, 'my new draft');
+    assert.deepEqual([draft.selectionStart, draft.selectionEnd], [3, 5]);
+    assert.equal(T.resolvePreferredMode(true), 'audio');
+    assert.equal(el('#setPreferredMode').value, 'audio');
+    assert.equal(el('#setPreferredQuality').value, '720');
+  } finally {
+    mockApi.save_settings = oldSave;
+    T.state.settings = oldSettings;
+  }
+});
+
+await test('same-key writes preserve user order and roll back only to the last confirmed value', async () => {
+  const oldSave = mockApi.save_settings;
+  const oldSettings = T.state.settings;
+  try {
+    T.state.settings = { ...oldSettings, preferred_mode: 'video' };
+    let unblock;
+    const writes = [];
+    mockApi.save_settings = (patch) => {
+      writes.push(patch.preferred_mode);
+      if (writes.length === 1) return new Promise((resolve) => { unblock = resolve; });
+      return Promise.resolve({ ok: false, error: 'simulated save failure' });
+    };
+    const mode = el('#setPreferredMode');
+    mode.value = 'audio';
+    const first = mode.onchange();
+    mode.value = 'thumb';
+    const second = mode.onchange();
+    assert.deepEqual(writes, ['audio']);
+    unblock({ ok: true, settings: { preferred_mode: 'audio' } });
+    await Promise.all([first, second]);
+    assert.deepEqual(writes, ['audio', 'thumb']);
+    assert.equal(mode.value, 'audio');
+    assert.equal(T.resolvePreferredMode(true), 'audio');
+  } finally {
+    mockApi.save_settings = oldSave;
+    T.state.settings = oldSettings;
+  }
+});
+
+await test('Ctrl+Q explicitly offers exit and counts pending retries without quitting immediately', async () => {
+  const previous = mockApi.close_action;
+  const jobs = T.state.jobs;
+  const calls = [];
+  try {
+    mockApi.close_action = async (action) => { calls.push(action); return { ok: true }; };
+    for (const active of [false, true]) {
+      T.state.jobs = active ? [{ status: 'error', retrying: true }] : [];
+      el('#btnHelp').focus();
+      document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'q', ctrlKey: true, bubbles: true, cancelable: true }));
+      assert.equal(T.getTopModal(), el('#closeModal'));
+      assert.equal(el('#btnCloseQuit').textContent, active ? '暂停并退出' : '退出程序');
+      assert.equal(calls.length, 0);
+      if (active) await el('#btnCloseQuit').onclick();
+      else el('#btnCloseCancel').click();
+    }
+    assert.deepEqual(calls, ['quit']);
+  } finally {
+    T.closeCloseModal();
+    mockApi.close_action = previous;
+    T.state.jobs = jobs;
+  }
+});
+
+await test('WeChat: automatic events only reveal the current share, each explicit click authorizes one request', async () => {
+  const oldParse = mockApi.parse_url, oldStart = mockApi.start_downloads, oldExtract = mockApi.extract_batch_links;
+  const share = 'https://weixin.qq.com/sph/Demo123';
+  const input = el('#urlInput');
+  const requests = [];
+  const submitted = [];
+  try {
+    T.setUrlMode('single');
+    mockApi.parse_url = async (...args) => {
+      requests.push(args);
+      if (!args[3]) return { ok: false, confirm_channel: true, error: '需确认' };
+      return { ok: true, kind: 'video', url: share, title: '渠道测试', media_id: 'Demo123', extractor: '微信视频号',
+        channel_ref: 'local-id', has_thumbnail: false, has_subtitles: false, qualities: [
+          { selector: 'b', channel_codec: 'h264', label: 'H.264 · MP4' },
+          { selector: 'b', channel_codec: 'h265', label: 'H.265 · MP4' }] };
+    };
+    mockApi.start_downloads = async (items) => { submitted.push(items); return { ok: true, ids: ['test'] }; };
+    input.value = share + '?tracking=private';
+    input.dispatchEvent(new window.Event('input'));
+    assert.equal(el('#channelNotice').classList.contains('hidden'), false);
+    assert.equal(text(el('#channelURL')), share);
+    assert.match(text(el('#btnParse')), /确认发送至 MTO/);
+    await T.doParse();
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter' }));
+    assert.equal(requests.length, 0);
+    await el('#btnParse').onclick();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0][0], share);
+    assert.equal(requests[0][3], share);
+    assert.ok(!JSON.stringify(requests).includes('tracking'));
+    assert.match(text(el('#resultArea')), /渠道测试/);
+    assert.equal(el('#modeSeg [data-mode=thumb]').disabled, true);
+    await T.queueDownload();
+    assert.equal(submitted[0][0].channel_ref, 'local-id');
+    assert.equal(submitted[0][0].channel_codec, 'h264');
+    assert.equal(requests.length, 1);
+    input.value = share + '2';
+    await el('#btnParse').onclick();
+    assert.equal(requests.length, 1, 'a changed link cannot reuse an old button confirmation');
+    mockApi.extract_batch_links = async () => ({ ok: true, urls: [share] });
+    await T.runBatchFromText(share);
+    assert.equal(requests.filter((args) => args[3]).length, 1);
+    assert.ok(el('[data-batch-open]'));
+    el('[data-batch-open]').click();
+    assert.equal(requests.filter((args) => args[3]).length, 1);
+    assert.equal(el('#channelURL').textContent, share);
+  } finally {
+    input.value = ''; input.dispatchEvent(new window.Event('input'));
+    mockApi.parse_url = oldParse; mockApi.start_downloads = oldStart; mockApi.extract_batch_links = oldExtract;
+  }
+});
+
+await test('multiple cuts and selected chapters have independent targets and honor output preferences', async () => {
+  const oldParse = mockApi.parse_url, oldStart = mockApi.start_downloads;
+  const sent = [];
+  try {
+    mockApi.parse_url = async (url) => ({ ok: true, kind: 'video', title: '本地', media_id: 'm', url,
+      qualities: [{ label: 'HD', selector: '137+140', height: 1080 }], chapters: [
+        { title: 'intro', index: 1, sections: '00:00:00-00:00:02.375' },
+        { title: '<img>second', index: 2, sections: '00:00:02.375-00:00:05' }] });
+    mockApi.start_downloads = async (items) => { sent.push(items); return { ok: true, ids: items.map((i) => i.url) }; };
+    el('#urlInput').value = 'https://example.test/video';
+    await T.doParse();
+    el('#sectionInput').value = '00:01-00:03，00:04-00:05,00:01-00:03';
+    el('#sectionInput').oninput();
+    el('#editing').click();
+    await T.queueDownload();
+    assert.deepEqual(Array.from(sent[0], (i) => i.sections), ['00:01-00:03', '00:04-00:05']);
+    assert.ok(sent[0].every((i) => i.skip_existing && i.editing && i.height === 1080 && i.media_id === 'm'));
+    el('#sectionInput').value = '00:01-00:03,00:04-00:02';
+    el('#sectionInput').oninput();
+    await T.queueDownload();
+    assert.equal(sent.length, 1);
+    el('#byChapter').click();
+    assert.equal(el('#chapterPanel img'), null);
+    assert.ok(el('#sectionGroup').classList.contains('hidden'));
+    el('#chapterNone').click();
+    assert.ok(el('#btnDownload').disabled);
+    el('[data-chapter="1"]').click();
+    el('#skipExisting').click();
+    el('#modeSeg [data-mode="audio"]').click();
+    await T.queueDownload();
+    assert.equal(sent[1].length, 1);
+    assert.equal(sent[1][0].sections, '00:00:02.375-00:00:05');
+    assert.equal(sent[1][0].editing, false);
+    assert.equal(sent[1][0].skip_existing, false);
+    assert.match(sent[1][0].chapter, /second/);
+  } finally { mockApi.parse_url = oldParse; mockApi.start_downloads = oldStart; }
+});
+
+await test('range outside first 100 episodes loads actual later items, preserves choices and only queues new range', async () => {
+  const oldParse = mockApi.parse_url, oldStart = mockApi.start_downloads;
+  let sent;
+  try {
+    mockApi.parse_url = async (url, token, range) => {
+      const indices = range ? [101, 102, 103] : [1, 2];
+      if (range) assert.equal(range, '101-103');
+      return { ok: true, kind: 'playlist', title: 'Collection', count: indices.length, total: 130, more: true, range: !!range, url,
+        entries: indices.map((index) => ({ index, url: 'https://example.test/' + index, title: 'Episode ' + index })) };
+    };
+    mockApi.start_downloads = async (items) => { sent = items; return { ok: true }; };
+    el('#urlInput').value = 'https://example.test/list';
+    await T.doParse();
+    el('#editing').click();
+    el('#plRange').value = '101-103';
+    await el('#btnRangeSel').onclick();
+    assert.equal(el('#editing').checked, true);
+    await T.queueDownload();
+    assert.deepEqual(Array.from(sent, (i) => i.url.split('/').at(-1)), ['101', '102', '103']);
+    await el('#plFirst').onclick();
+    assert.equal(el('.pl-idx').textContent, '1');
+  } finally { mockApi.parse_url = oldParse; mockApi.start_downloads = oldStart; }
+});
+
+await test('schedule stays in the current desktop, rejects past times and renders the reservation', async () => {
+  const oldStart = mockApi.start_downloads;
+  const scheduled = [];
+  try {
+    mockApi.start_downloads = async (items) => { scheduled.push(items[0]); return { ok: true, ids: ['1'] }; };
+    el('#urlInput').value = 'https://example.test/live';
+    el('#btnSchedule').click();
+    el('#liveAt').value = '2020-01-01T10:15';
+    await el('#btnScheduleGo').onclick();
+    assert.equal(scheduled.length, 0);
+    el('#liveAt').value = '2035-02-01T11:30';
+    await el('#btnScheduleGo').onclick();
+    assert.equal(scheduled.length, 1);
+    assert.ok(scheduled[0].wait_live && scheduled[0].is_live);
+    assert.equal(scheduled[0].scheduled_at, new Date('2035-02-01T11:30').getTime() / 1000);
+    assert.match(T.jobHtml({ ...scheduled[0], status: 'queued', id: 'one', stage: '预约录制 · 02-01 11:30' }), /已预约/);
+  } finally { mockApi.start_downloads = oldStart; }
+});
+
+await test('stale single, batch and poll responses cannot replace newer user choices', async () => {
+  const old = { ...mockApi };
+  const input = el('#urlInput');
+  const edit = (url) => { input.value = url; input.dispatchEvent(new window.Event('input')); };
+  const a = 'https://example.test/slow', b = 'https://example.test/new';
+  const video = (url) => ({ ok: true, kind: 'video', title: url, url, qualities: [] });
+  try {
+    T.setUrlMode('single');
+    let release, submitted;
+    mockApi.parse_url = (url) => url === a ? new Promise((r) => { release = r; }) : Promise.resolve(video(url));
+    mockApi.start_downloads = async (items) => { submitted = items[0].url; return { ok: true, ids: ['1'] }; };
+    edit(a);
+    const first = T.doParse();
+    edit(b);
+    await T.doParse();
+    release(video(a));
+    await first;
+    await T.queueDownload();
+    assert.equal(submitted, b);
+    edit(a);
+    assert.equal(el('#btnDownload'), null);
+    mockApi.extract_batch_links = () => new Promise((r) => { release = r; });
+    const batch = T.runBatchFromText(a);
+    edit(b);
+    await T.doParse();
+    release({ ok: true, urls: [a] });
+    await batch;
+    assert.equal(T.state.result.url, b);
+    mockApi.poll = () => new Promise((r) => { release = r; });
+    const oldPoll = T.pollOnce();
+    mockApi.poll = async () => ({ jobs: [{ id: '1', status: 'done' }] });
+    await T.pollOnce();
+    release({ jobs: [{ id: '1', status: 'running' }] });
+    await oldPoll;
+    assert.equal(T.state.jobs[0].status, 'done');
+  } finally { Object.assign(mockApi, old); }
+});
+
+await test('failed or stale range requests cannot submit the previous page of 100 episodes', async () => {
+  const oldParse = mockApi.parse_url, oldStart = mockApi.start_downloads;
+  const page = (first, n) => ({ ok: true, kind: 'playlist', title: 'series', total: 400, count: n,
+    url: 'https://example.test/list', entries: Array.from({ length: n }, (_, i) => ({
+      index: first + i, title: String(first + i), url: 'https://example.test/' + (first + i) })) });
+  const edit = (text) => { el('#plRange').value = text; el('#plRange').dispatchEvent(new window.Event('input')); };
+  try {
+    let release, submissions = 0;
+    mockApi.parse_url = async () => page(1, 100);
+    mockApi.start_downloads = () => { submissions++; return new Promise((r) => { release = r; }); };
+    el('#urlInput').value = 'https://example.test/list';
+    await T.doParse();
+    const pending = T.queueDownload();
+    edit('101-103');
+    release({ ok: true, ids: ['1'] });
+    await pending;
+    assert.equal(el('#btnDownload').disabled, true);
+    mockApi.parse_url = async () => { throw Error('bridge'); };
+    await el('#btnRangeSel').onclick();
+    assert.ok(el('#btnDownload').disabled);
+    await T.queueDownload();
+    assert.equal(submissions, 1);
+    mockApi.parse_url = () => new Promise((r) => { release = r; });
+    const first = el('#btnRangeSel').onclick();
+    edit('251-252');
+    mockApi.parse_url = async () => page(251, 2);
+    await el('#btnRangeSel').onclick();
+    release(page(101, 3));
+    await first;
+    assert.deepEqual(Array.from(T.state.result.entries, (e) => e.index), [251, 252]);
+    assert.equal(el('#btnDownload').disabled, false);
+  } finally { mockApi.parse_url = oldParse; mockApi.start_downloads = oldStart; }
+});
+
+await test('bulk resume waits for all pause signals and the refreshed list', async () => {
+  const oldBulk = mockApi.bulk_job_action, oldPoll = mockApi.poll;
+  try {
+    T.state.jobFilter = 'all'; T.state.jobQuery = '';
+    const paused = { id: 'a', status: 'paused' };
+    const running = { id: 'b', status: 'running' };
+    T.state.jobs = [paused, running];
+    T.renderJobs();
+    const resume = el('[data-bulk="resume_all"]');
+    let release;
+    mockApi.bulk_job_action = () => new Promise((r) => { release = r; });
+    mockApi.poll = async () => ({ jobs: [paused, { ...running, pausing: true }] });
+    el('[data-bulk="pause_all"]').click();
+    assert.equal(resume.disabled, true);
+    release({ ok: true, count: 1 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(resume.disabled, true);
+    mockApi.poll = async () => ({ jobs: [paused, { ...running, status: 'paused' }] });
+    await T.pollOnce();
+    assert.equal(resume.disabled, false);
+  } finally { mockApi.bulk_job_action = oldBulk; mockApi.poll = oldPoll; }
+});
+
 for (const [status, name, extra] of results) {
   console.log(status, name);
   if (extra) console.error(extra);

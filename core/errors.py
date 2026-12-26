@@ -86,7 +86,8 @@ def _parse_sections_strict(raw):
     s = str(raw or "").strip()
     if not s:
         return ""
-    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*-\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
+    part = r"([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?(\.[0-9]{1,3})?"
+    m = re.fullmatch(part + r"\s*-\s*" + part, s)
     if not m:
         return None
     g = m.groups()
@@ -99,9 +100,9 @@ def _parse_sections_strict(raw):
     def _sec(a, b, c):
         return int(a) * 3600 + int(b) * 60 + int(c) if c is not None else int(a) * 60 + int(b)
 
-    if not _valid(g[0], g[1], g[2]) or not _valid(g[3], g[4], g[5]):
+    if not _valid(*g[:3]) or not _valid(*g[4:7]):
         return None
-    if _sec(g[0], g[1], g[2]) >= _sec(g[3], g[4], g[5]):
+    if _sec(*g[:3]) + float(g[3] or 0) >= _sec(*g[4:7]) + float(g[7] or 0):
         return None
     return re.sub(r"\s+", "", s)
 
