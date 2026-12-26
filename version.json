@@ -1,20 +1,21 @@
 {
-  "version": "1.4.3",
-  "published_at": "2026-12-25",
+  "version": "1.5.0",
+  "published_at": "2026-12-26",
   "notes": [
-    "登录更省心：点击登录先自动检测本机 Edge / Chrome 等浏览器已登录账号，可一键使用；支持用系统浏览器登录并自动识别本次新登录，使用 Google / Apple 等第三方账号跳转验证后也能自动识别完成（仅在登录态相对打开前发生变化时自动完成，避免误用旧账号）",
-    "独立登录窗口同步检测本机浏览器登录态：如果验证跳到系统浏览器，关闭浏览器窗口后自动读取本次新登录；遇到浏览器正在运行、Cookie 被占用或系统加密保护（App-Bound Encryption）会给出明确处理建议，不再反复提示关窗口",
-    "浏览器导入登录态会合并到账号档案并保留已有平台账号，不再覆盖旧的登录配置；YouTube 只认 youtube.com 域的有效登录 Cookie，避免仅登录 Google/Gmail 被误判为已登录 YouTube",
-    "代理自动跟随改为后端默认策略：无需在设置里手动勾选，自动适配 Windows 系统代理（规则 / 全局）、TUN 虚拟网卡与直连；系统代理端口失效（含 SOCKS）时解析与下载都会自动改用直连重试",
-    "界面更紧凑：左侧栏宽度收窄并新增底部快捷栏（使用引导、下载文件夹、版本与自动代理状态）；登录向导的检测、读取与轮询结果会按当前会话隔离，避免慢请求覆盖新页面或串到其他平台"
+    "新增微信视频号公开作品下载。粘贴分享链接，逐条确认发送至第三方 MTO 解析，直接在软件内选择画质和下载。服务会转交腾讯元宝，可能记录链接和 IP，不附带账号或 Cookie。仅用于获准保存的公开作品。",
+    "支持一次截取多个片段、按章节单独保存、选择第 100 集以后的合集条目。剪辑兼容模式优先选择 H.264、AAC 和 MP4。",
+    "新增直播预约、重复下载识别和另存副本。主窗口点 × 后静默收至托盘，退出请右击托盘图标或按 Ctrl+Q。",
+    "修复切换链接时下错内容、整片与截取片段重名、提取音频误删视频、字幕或封面未生成却显示成功等问题。",
+    "修复大批量任务重启后丢失、暂停后遗漏任务、筛选后误清其他记录，以及切换账号或连续修改偏好时旧结果覆盖新选择的问题。",
+    "减少升级时的临时文件和磁盘占用，保留失败回滚。更新不会清除个人设置和下载文件。"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-update.zip",
-  "update_size": 23604169,
-  "sha256": "a3b1c489af353a93dc7a3e9b860d5783e8743ac4146d35f3f45d6aef199bb981",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-win64.zip",
-  "full_size": 167885066,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.4.3/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 129272687,
-  "installer_sha256": "4d1dcd8516910c2e4bfabe0ed65b8475a6e4ca2c2bd88ed969f854acdb730a7c",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.0/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.0/yt-dlp-desktop-win64.zip",
+  "full_size": 0,
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.0/yt-dlp-desktop-setup-win64.exe",
+  "installer_size": 0,
+  "installer_sha256": "",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }

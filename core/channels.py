@@ -55,7 +55,7 @@ def resolve_public_share(url):
         "https://v.mtotech.com/api/resolve",
         data=json.dumps({"url": canonical}, separators=(",", ":")).encode("utf-8"),
         headers={"Content-Type": "application/json", "Accept": "application/json",
-                 "User-Agent": "yt-dlp-desktop/1.4 (Windows)"},
+                 "User-Agent": "yt-dlp-desktop/1.5 (Windows)"},
     )
     try:
         with urllib.request.build_opener(_NoRedirect()).open(request, timeout=20) as response:
