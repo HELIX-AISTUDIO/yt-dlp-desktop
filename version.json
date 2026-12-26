@@ -10,12 +10,12 @@
     "减少升级时的临时文件和磁盘占用，保留失败回滚。更新不会清除个人设置和下载文件。"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 23636926,
+  "sha256": "6e5c1064affdeb3114293810e8ad26d1a62823025ff3cf377b5866a782f1399d",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-win64.zip",
-  "full_size": 0,
+  "full_size": 167918903,
   "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.1/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 0,
-  "installer_sha256": "",
+  "installer_size": 129303276,
+  "installer_sha256": "48246967d8c60ac24edda0b0906b3b83cf1397100341458c401387f1ce8c62de",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
