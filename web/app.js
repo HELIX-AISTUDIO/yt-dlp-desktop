@@ -1127,25 +1127,43 @@ function applyModeUI() {
 
 async function fillVideoPreview(res) {
   const wrap = $('#videoCard .thumb-wrap');
-  if (!wrap || !res.channel_ref) return;
+  if (!wrap || !res.channel_ref || wrap.getAttribute('aria-busy') === 'true') return;
+  const current = () => state.result === res && wrap.isConnected;
+  const failed = () => {
+    if (!current()) return;
+    wrap.removeAttribute('aria-busy');
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn ghost sm';
+    retry.textContent = '重试预览';
+    retry.title = '仅重新加载预览图，不会重复提交分享链接';
+    retry.onclick = () => fillVideoPreview(res);
+    wrap.replaceChildren(retry);
+  };
+  wrap.setAttribute('aria-busy', 'true');
+  const retry = wrap.querySelector('button');
+  if (retry) { retry.disabled = true; retry.textContent = '加载中…'; }
   try {
     const src = await api('channel_preview', res.channel_ref);
-    if (state.result !== res || !wrap.isConnected || typeof src !== 'string' ||
-        src.length > 1024 * 1024 || !/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(src)) return;
+    if (!current()) return;
+    if (typeof src !== 'string' || src.length > 1024 * 1024 ||
+        !/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(src)) return failed();
     const image = new Image();
     image.alt = '视频预览';
     image.onload = () => {
-      if (image.naturalHeight <= image.naturalWidth || !wrap.isConnected) return;
+      if (!current()) return;
+      wrap.removeAttribute('aria-busy');
+      if (image.naturalHeight <= image.naturalWidth) return;
       const backdrop = image.cloneNode();
       backdrop.alt = '';
       backdrop.className = 'portrait-backdrop';
       image.className = 'portrait-frame';
       wrap.insertBefore(backdrop, image);
     };
-    image.onerror = () => image.remove();
-    wrap.appendChild(image);
+    image.onerror = failed;
+    wrap.replaceChildren(image);
     image.src = src;
-  } catch (_) { /* Preview failures must not block download. */ }
+  } catch (_) { failed(); }
 }
 
 function bindVideoEvents() {
@@ -2062,7 +2080,7 @@ function bindSettings() {
 const WIZ = {
   open: false, step: 'pick', platform: null, result: null, notice: '', timer: null, busy: false,
   sessionId: 0, flowId: 0, scanSeq: 0, scanSeqs: {}, scanStates: {}, detected: [],
-  sysTimer: null, sysBusy: false, sysSeq: 0, readSeq: 0, embBusy: false,
+  sysTimer: null, sysInitial: null, sysBusy: false, sysSeq: 0, readSeq: 0, embBusy: false,
 };
 let embTimer = null;
 
@@ -2080,10 +2098,14 @@ function detectedForPlatform(name) {
 
 function stopEmbeddedPolling() {
   if (embTimer) { clearInterval(embTimer); embTimer = null; }
+  WIZ.embBusy = false;
+  WIZ.busy = false;
 }
 
 function stopSystemPolling() {
   if (WIZ.sysTimer) { clearInterval(WIZ.sysTimer); WIZ.sysTimer = null; }
+  if (WIZ.sysInitial) { clearTimeout(WIZ.sysInitial); WIZ.sysInitial = null; }
+  WIZ.sysBusy = false;
   WIZ.sysSeq = (WIZ.sysSeq || 0) + 1;
 }
 
@@ -2240,7 +2262,13 @@ function renderScanBanner(platform) {
       return `<div class="wz-scan ok"><span class="p-dot p-dot-ok"></span><div class="wz-scan-txt"><b>检测到本机浏览器已登录 ${esc(platform)}</b><span>${items.map((e) => `${esc(e.browser_name)} · ${e.cookies || 0} 条 Cookie`).join(' / ')}</span></div></div><div class="wz-local-list">${btns}</div>`;
     }
     const names = items.slice(0, 6).map((e) => `${esc(e.browser_name)} · ${esc(e.platform)}`).join('、') + (items.length > 6 ? ' 等' : '');
-    return `<div class="wz-scan ok"><span class="p-dot p-dot-ok"></span><div class="wz-scan-txt"><b>检测到本机浏览器已登录账号</b><span>${names}</span></div><button type="button" class="btn ghost sm" id="wzUseFirstDetected">一键使用</button></div>`;
+    const single = items.length === 1;
+    return `<div class="wz-scan ok"><span class="p-dot p-dot-ok"></span>
+      <div class="wz-scan-txt"><b>检测到本机浏览器已登录账号</b><span>${names}</span>
+        ${single ? '' : '<span>请在下方选择平台，再选择要使用的浏览器账号。</span>'}
+      </div>
+      ${single ? '<button type="button" class="btn ghost sm" id="wzUseFirstDetected">一键使用</button>' : ''}
+    </div>`;
   }
   if (scan.state === 'scanning') {
     return `<div class="wz-scan"><span class="spinner sm"></span><span>${esc(scan.message || '正在检测本机浏览器已登录账号…')}</span></div>`;
@@ -2286,7 +2314,11 @@ function renderWizard() {
     const useFirst = $('#wzUseFirstDetected');
     if (useFirst) useFirst.onclick = () => {
       const first = (WIZ.detected || [])[0];
-      if (first) wizardReadCookies(first.browser);
+      const target = targets.find((item) => item.name === first?.platform);
+      if (!target || !first.browser) { toast('请先选择要登录的平台', 'warn'); return; }
+      WIZ.platform = target;
+      ++WIZ.flowId;
+      return wizardReadCookies(first.browser);
     };
     if (WIZ.open && getTopModal() === $('#loginModal') && !$('#loginModal').contains(document.activeElement)) focusFirstInModal($('#loginModal'));
     return;
@@ -2490,9 +2522,11 @@ function startLocalBrowserScan(forPlatform) {
     try { r = await api('browser_login_scan', forPlatform || null); } catch (e) { r = null; }
     if (!WIZ.open || WIZ.sessionId !== sid || WIZ.scanSeqs[key] !== seq) return;
     if (r && r.ok) {
-      const det = forPlatform ? (r.detected || []).filter((d) => d && d.platform === forPlatform) : (r.detected || []);
+      const det = (r.detected || []).filter((d) => d?.platform && d.browser && (!forPlatform || d.platform === forPlatform));
       if (!forPlatform) {
-        WIZ.detected = det;
+        // A platform-specific check started after the all-browser scan owns that platform.
+        const newer = (d) => (WIZ.scanSeqs[d.platform] || 0) > seq;
+        WIZ.detected = det.filter((d) => !newer(d)).concat(WIZ.detected.filter(newer));
       } else {
         const others = (WIZ.detected || []).filter((d) => d && d.platform !== forPlatform);
         WIZ.detected = others.concat(det);
@@ -2554,7 +2588,7 @@ async function startSystemBrowserLogin(platformName) {
   }
   if (WIZ.sysTimer) clearInterval(WIZ.sysTimer);
   WIZ.sysTimer = setInterval(systemBrowserPoll, 4000);
-  setTimeout(systemBrowserPoll, 1800);
+  WIZ.sysInitial = setTimeout(() => { if (valid()) systemBrowserPoll(); }, 1800);
 }
 
 async function systemBrowserPoll() {
@@ -2567,9 +2601,9 @@ async function systemBrowserPoll() {
   WIZ.sysBusy = true;
   let res = null;
   try { res = await api('auto_login', platformName, null, true); } catch (e) { res = null; }
-  WIZ.sysBusy = false;
   if (!WIZ.open || WIZ.sessionId !== sid || WIZ.flowId !== flow || WIZ.step !== 'guide'
       || !WIZ.platform || WIZ.platform.name !== platformName || seq !== WIZ.sysSeq) return;
+  WIZ.sysBusy = false;
   if (res && res.settings && res.ok) state.settings = res.settings;
   if (res && res.ok) {
     stopSystemPolling();
@@ -2660,19 +2694,23 @@ async function startEmbeddedLogin(platformName) {
   WIZ.notice = '';
   WIZ.step = 'embedded';
   renderWizard();
+  const readButton = $('#wzRead');
+  readButton.disabled = true;
+  $('#wzWaitTitle').textContent = '正在打开登录窗口…';
+  $('#wzWaitSub').textContent = '请在新窗口完成验证后再读取。';
   const valid = () => WIZ.open && WIZ.sessionId === sid && WIZ.flowId === flow && WIZ.step === 'embedded' && WIZ.platform && WIZ.platform.name === platformName;
   let r;
   try { r = await api('embedded_login_start', t.name); } catch (e) { r = { ok: false, message: '打开登录窗口失败：' + e }; }
-  if (!valid()) {
-    try { api('embedded_login_cancel'); } catch (e) { /* ignore */ }
-    return;
-  }
+  // Navigation already canceled the old request. A late reply cannot cancel a newer login.
+  if (!valid()) return;
   if (!r || !r.ok) {
     WIZ.notice = (r && r.message) || '无法打开登录窗口，请重试或改用备选方式。';
     WIZ.step = 'embedded_closed';
     renderWizard();
     return;
   }
+  readButton.disabled = false;
+  $('#wzWaitTitle').textContent = '等待你在登录窗口中完成登录…';
   startEmbeddedPolling();
 }
 
@@ -2691,9 +2729,9 @@ async function pollEmbedded() {
   WIZ.embBusy = true;
   let st = null;
   try { st = await api('embedded_login_poll'); } catch (e) { st = null; }
-  WIZ.embBusy = false;
   if (!WIZ.open || WIZ.sessionId !== sid || WIZ.flowId !== flow || WIZ.step !== 'embedded'
-      || !WIZ.platform || WIZ.platform.name !== platformName) { stopEmbeddedPolling(); return; }
+      || !WIZ.platform || WIZ.platform.name !== platformName) return;
+  WIZ.embBusy = false;
   const res = st && st.result;
   if (res && res.ok) {
     stopEmbeddedPolling();
@@ -2705,10 +2743,10 @@ async function pollEmbedded() {
     afterLoginSuccess(sid, flow);
     return;
   }
-  if (res && !res.ok) {
+  if ((res && !res.ok) || (st?.open === false && st.waiting === false)) {
     stopEmbeddedPolling();
-    if (res.settings && res.code !== 'canceled') state.settings = res.settings;
-    WIZ.notice = res.message || '登录没有完成，请再试一次。';
+    if (res?.settings && res.code !== 'canceled') state.settings = res.settings;
+    WIZ.notice = res?.message || '本次登录窗口已关闭，请重新打开。';
     WIZ.step = 'embedded_closed';
     renderWizard();
     return;
@@ -2752,8 +2790,9 @@ async function embeddedManualFinish() {
   WIZ.busy = true;
   let r;
   try { r = await api('embedded_login_finish'); } catch (e) { r = { ok: false, message: '读取登录态出错：' + e }; }
+  if (!WIZ.open || WIZ.sessionId !== sid || WIZ.flowId !== flow || WIZ.step !== 'embedded'
+      || !WIZ.platform || WIZ.platform.name !== platformName) return;
   WIZ.busy = false;
-  if (!WIZ.open || WIZ.sessionId !== sid || WIZ.flowId !== flow || !WIZ.platform || WIZ.platform.name !== platformName) return;
   if (r && r.ok) {
     stopEmbeddedPolling();
     if (r.settings) state.settings = r.settings;
@@ -2777,23 +2816,30 @@ async function embeddedManualFinish() {
 }
 
 async function wizardChooseFile() {
+  if (!WIZ.open || WIZ.step !== 'manual') return;
+  const sid = WIZ.sessionId, flow = WIZ.flowId, req = ++WIZ.readSeq;
+  const current = () => WIZ.open && WIZ.sessionId === sid && WIZ.flowId === flow && WIZ.readSeq === req;
   let f;
   try {
     f = await api('choose_cookies_file');
   } catch (e) {
     f = null;
   }
-  if (!f) return;
+  if (!current() || WIZ.step !== 'manual' || !f) return;
   let check = null;
   try { check = await api('validate_cookies_file', f); } catch (e) { check = null; }
+  if (!current() || WIZ.step !== 'manual') return;
   if (!check || !check.ok) {
     WIZ.notice = (check && check.message) || '没有解析到有效的 cookies.txt，请检查文件内容或格式。';
     WIZ.step = 'manual';
     renderWizard();
     return;
   }
+  WIZ.step = 'reading';
+  renderWizard();
   try {
     const saved = await api('save_settings', { cookie_mode: 'file', cookies_file: f, login_origin: 'file' });
+    if (!current() || WIZ.step !== 'reading') return;
     if (saved && saved.ok) {
       state.settings = saved.settings;
       invalidateLoginHealth();
@@ -2808,6 +2854,7 @@ async function wizardChooseFile() {
       return;
     }
   } catch (e) { /* fallthrough */ }
+  if (!current() || WIZ.step !== 'reading') return;
   WIZ.notice = '保存 cookies.txt 失败，请重新选择文件。';
   WIZ.step = 'manual';
   renderWizard();
@@ -2820,8 +2867,9 @@ function bindWizard() {
     if (ml) {
       stopEmbeddedPolling();
       stopSystemPolling();
-      WIZ.flowId = (WIZ.flowId || 0) + 1;
+      const sid = WIZ.sessionId, flow = ++WIZ.flowId;
       try { await api('embedded_login_cancel'); } catch (err) { /* ignore */ }
+      if (!WIZ.open || WIZ.sessionId !== sid || WIZ.flowId !== flow) return;
       WIZ.notice = '';
       WIZ.step = 'manual';
       renderWizard();

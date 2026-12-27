@@ -94,7 +94,7 @@ from core.auth import (
 )
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -4652,9 +4652,12 @@ class Api:
             if not saved or saved[0] <= time.monotonic():
                 return ""
             record = saved[2]
-        if "preview" not in record:
-            record["preview"] = channels.preview_image(record, FFMPEG)
-        return record["preview"]
+        if record.get("preview"):
+            return record["preview"]
+        preview = channels.preview_image(record, FFMPEG)
+        if preview:
+            record["preview"] = preview
+        return preview
 
     def parse_url(self, url, token=None, episode_range=None, confirmed_share=None):
         if not bool(YTDLP):
@@ -6468,7 +6471,9 @@ try {
                     break
         if not plat or not plat.get("login_url"):
             return {"ok": False, "message": "该平台暂不支持应用内登录。"}
-        self.embedded_login_cancel()
+        # Reserve this attempt before the slow browser scan. A cancel or a newer
+        # start during that scan must win, even before we have a helper process.
+        epoch = self._retire_login_session()
         try:
             baseline = self._ensure_login_baseline(platform_name)
         except Exception as e:  # noqa: BLE001
@@ -6480,7 +6485,8 @@ try {
         storage = DATA_DIR / "webview_login"
         storage.mkdir(parents=True, exist_ok=True)
         with self._login_lock:
-            epoch = self._bump_login_epoch()
+            if self._current_login_epoch() != epoch:
+                return {"ok": False, "code": "canceled", "message": "已取消登录。"}
             s = {"platform": platform_name, "result": None, "closed": False, "stop": False,
                  "started": time.time(), "window": None, "proc": None, "port": port,
                  "domain_cookies": 0, "epoch": epoch, "local_scan": True,
@@ -6761,10 +6767,10 @@ try {
             "message": f"还没有检测到 {platform} 的登录状态：请确认已在登录窗口中完成登录（例如扫码后等待页面跳转），然后再点一次。{extra}",
         }
 
-    def embedded_login_cancel(self):
+    def _retire_login_session(self):
         proc_to_close = None
         with self._login_lock:
-            self._bump_login_epoch()
+            epoch = self._bump_login_epoch()
             s = self._login_state
             if s:
                 s["stop"] = True
@@ -6776,6 +6782,10 @@ try {
             self._login_state = None
         if proc_to_close is not None:
             self._close_login_window(proc_to_close)
+        return epoch
+
+    def embedded_login_cancel(self):
+        self._retire_login_session()
         return {"ok": True}
 
     def logout(self):

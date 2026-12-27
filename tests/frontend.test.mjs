@@ -2293,6 +2293,147 @@ await test('bulk resume waits for all pause signals and the refreshed list', asy
   } finally { mockApi.bulk_job_action = oldBulk; mockApi.poll = oldPoll; }
 });
 
+const settleUI = () => new Promise((resolve) => setImmediate(resolve));
+function pendingReply() {
+  let finish;
+  const promise = new Promise((resolve) => { finish = resolve; });
+  return { promise, finish };
+}
+
+async function withLoginPage(run) {
+  const w = new JSDOM(html, { runScripts: 'outside-only', url: 'file:///index.html', pretendToBeVisual: true }).window;
+  const api = {
+    browser_login_scan: async () => ({ ok: true, detected: [], browsers: [] }),
+    embedded_login_start: async () => ({ ok: true }), embedded_login_cancel: async () => ({ ok: true }),
+    embedded_login_poll: async () => ({ open: true, result: null }),
+    login_profiles: async () => ({ platforms: [] }), login_overview: async () => ({ active: false }),
+  };
+  w.pywebview = { api };
+  w.eval(js + '\n;window.testLogin={state,WIZ,openLoginWizard,closeLoginWizard,openLoginChoice,startEmbeddedLogin,pollEmbedded,bindWizard,polling:()=>!!embTimer};');
+  const ui = w.testLogin;
+  const items = ['哔哩哔哩', '抖音'].map((name) => ({ name, login_url: 'https://example.test/login' }));
+  ui.state.boot = { platforms: { groups: [{ items }] }, extractors: { working: 1 } };
+  ui.bindWizard();
+  try { await run(ui, api, (sel) => w.document.querySelector(sel)); }
+  finally { ui.closeLoginWizard(); w.close(); }
+}
+
+await test('one detected account uses its exact platform and browser, multiple results require a choice', () =>
+  withLoginPage(async (ui, api, get) => {
+    const found = { browser: 'edge', browser_name: 'Edge', platform: '哔哩哔哩' };
+    const calls = [];
+    api.browser_login_scan = async () => ({ ok: true, detected: [found] });
+    api.auto_login = async (...args) => { calls.push(args); return { ok: true }; };
+    ui.openLoginWizard(); await settleUI();
+    get('#wzUseFirstDetected').click(); await settleUI();
+    assert.deepEqual(calls, [['哔哩哔哩', 'edge']]);
+    assert.equal(ui.WIZ.step, 'success');
+    ui.closeLoginWizard();
+    api.browser_login_scan = async () => ({ ok: true, detected: [found, { ...found, platform: '抖音' }] });
+    ui.openLoginWizard(); await settleUI();
+    assert.equal(get('#wzUseFirstDetected'), null);
+    get('[data-plat="抖音"]').click();
+    get('[data-wz-local="edge"]').click(); await settleUI();
+    assert.deepEqual(calls[1], ['抖音', 'edge']);
+  }));
+
+await test('a late global browser scan cannot replace a newer platform selection', () =>
+  withLoginPage(async (ui, api, get) => {
+    const older = pendingReply();
+    const detected = (platform, browser) => ({ platform, browser, browser_name: browser });
+    api.browser_login_scan = (name) => name ? Promise.resolve({ ok: true, detected: [detected(name, 'edge')] }) : older.promise;
+    ui.openLoginWizard(); ui.openLoginChoice('抖音'); await settleUI();
+    older.finish({ ok: true, detected: [detected('抖音', 'chrome'), detected('哔哩哔哩', 'chrome')] });
+    await settleUI();
+    assert.deepEqual(Array.from(ui.WIZ.detected, (d) => d.platform + d.browser).sort(), ['哔哩哔哩chrome', '抖音edge'].sort());
+    assert.ok(get('[data-wz-local="edge"]'));
+  }));
+
+await test('reopening login during a pending poll leaves the new timer running and recovers from a closed session', () =>
+  withLoginPage(async (ui, api, get) => {
+    const old = pendingReply();
+    let calls = 0;
+    api.embedded_login_poll = async () => ++calls === 1 ? old.promise : { open: true };
+    ui.openLoginWizard('哔哩哔哩'); await settleUI();
+    await ui.startEmbeddedLogin('哔哩哔哩');
+    await ui.startEmbeddedLogin('哔哩哔哩');
+    old.finish({ open: false, result: { ok: false, code: 'canceled' } }); await settleUI();
+    assert.equal(calls, 2);
+    assert.ok(ui.polling());
+    api.embedded_login_poll = async () => ({ open: false, result: null, waiting: false });
+    await ui.pollEmbedded();
+    assert.ok(!ui.polling() && get('#wzReopen'));
+  }));
+
+await test('read is disabled during startup and a stale launch response cannot cancel a new login', () =>
+  withLoginPage(async (ui, api, get) => {
+    const slow = pendingReply();
+    let cancellations = 0;
+    api.embedded_login_cancel = async () => { cancellations++; return { ok: true }; };
+    api.embedded_login_start = async (name) => name === '哔哩哔哩' ? slow.promise : { ok: true };
+    ui.openLoginWizard('哔哩哔哩'); await settleUI();
+    const first = ui.startEmbeddedLogin('哔哩哔哩');
+    assert.equal(get('#wzRead').disabled, true);
+    ui.closeLoginWizard(); ui.openLoginWizard('抖音'); await settleUI();
+    await ui.startEmbeddedLogin('抖音');
+    const before = cancellations;
+    slow.finish({ ok: true }); await first; await settleUI();
+    assert.equal(cancellations, before);
+    assert.equal(ui.WIZ.platform.name, '抖音');
+    assert.equal(get('#wzRead').disabled, false);
+    assert.ok(ui.polling());
+  }));
+
+await test('canceling an import during validation prevents stale settings and false success on another platform', () =>
+  withLoginPage(async (ui, api, get) => {
+    const validation = pendingReply();
+    let saves = 0;
+    api.choose_cookies_file = async () => 'test-only.txt';
+    api.validate_cookies_file = async () => validation.promise;
+    api.save_settings = async () => { saves++; return { ok: true, settings: {} }; };
+    ui.openLoginWizard('哔哩哔哩'); await settleUI();
+    get('#wzManualLink').click(); await settleUI();
+    get('#wzChooseFile').click(); await settleUI();
+    ui.closeLoginWizard(); ui.openLoginWizard('抖音');
+    validation.finish({ ok: true, count: 1 }); await settleUI();
+    assert.equal(saves, 0);
+    assert.equal(ui.WIZ.step, 'login_choice');
+    assert.equal(ui.WIZ.platform.name, '抖音');
+  }));
+
+await test('preview-only retry uses the original reference and never submits the share again', async () => {
+  const parse = mockApi.parse_url, preview = mockApi.channel_preview;
+  const input = el('#urlInput');
+  let resolves = 0, images = 0;
+  const next = pendingReply();
+  try {
+    mockApi.parse_url = async (url) => {
+      resolves++;
+      return { ok: true, url, kind: 'video', title: 'Demo', channel_ref: 'test-ref', qualities: [] };
+    };
+    mockApi.channel_preview = async (ref) => {
+      assert.equal(ref, 'test-ref');
+      return ++images === 1 ? '' : next.promise;
+    };
+    T.setUrlMode('single');
+    input.value = 'https://weixin.qq.com/sph/DemoPreview'; input.dispatchEvent(new window.Event('input'));
+    await el('#btnParse').onclick(); await settleUI();
+    const button = el('#videoCard .thumb-wrap button');
+    assert.equal(button.textContent, '重试预览');
+    button.click(); button.click();
+    assert.ok(button.disabled && !el('#btnDownload').disabled);
+    next.finish('data:image/jpeg;base64,/9j/AA=='); await settleUI();
+    const image = el('#videoCard .thumb-wrap img');
+    assert.ok(image);
+    image.dispatchEvent(new window.Event('load'));
+    assert.equal(el('#videoCard .thumb-wrap').hasAttribute('aria-busy'), false);
+    assert.deepEqual([resolves, images], [1, 2]);
+  } finally {
+    input.value = ''; input.dispatchEvent(new window.Event('input'));
+    mockApi.parse_url = parse; mockApi.channel_preview = preview;
+  }
+});
+
 for (const [status, name, extra] of results) {
   console.log(status, name);
   if (extra) console.error(extra);

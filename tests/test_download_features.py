@@ -118,6 +118,57 @@ def test_channel_preview_uses_official_cover_once_for_the_selected_record(downlo
     assert len(calls) == 2
 
 
+def test_preview_can_retry_after_temporary_failure_without_submitting_share(downloads, monkeypatch):
+    record = {"id": "demo"}
+    downloads._channel_sources["ref"] = (time.monotonic() + 10, "demo", record)
+    attempts = iter(["", "data:image/jpeg;base64,/9j/AA=="])
+    monkeypatch.setattr(channels, "preview_image", lambda *a: next(attempts))
+    monkeypatch.setattr(channels, "resolve_public_share", lambda *a: pytest.fail("unexpected external request"))
+    assert downloads.channel_preview("ref") == ""
+    assert downloads.channel_preview("ref").startswith("data:image/jpeg;")
+    assert downloads.channel_preview("ref") == record["preview"]
+
+
+@pytest.mark.parametrize("newer", [False, True])
+def test_late_login_start_cannot_reopen_after_cancel_or_supersede_newer_login(dummy_api, monkeypatch, newer):
+    dummy_api._window = object()
+    dummy_api._platforms = {"groups": [{"items": [
+        {"name": name, "login_url": "https://example.test/login"} for name in ("A", "B")
+    ]}]}
+    entered, resume = threading.Event(), threading.Event()
+    launches, responses = [], []
+
+    def baseline(platform):
+        if platform == "A":
+            entered.set()
+            resume.wait(4)
+        return {}
+
+    def fake_launch(cmd, **kw):
+        launches.append(cmd[0])
+        return object()
+
+    monkeypatch.setattr(dummy_api, "_ensure_login_baseline", baseline)
+    monkeypatch.setattr(dummy_api, "_login_monitor", lambda *_: None)
+    monkeypatch.setattr(app, "_pick_port", lambda: 12345)
+    monkeypatch.setattr(app, "_login_helper_cmd", lambda url, port, name, folder: [name])
+    monkeypatch.setattr(app.subprocess, "Popen", fake_launch)
+    thread = threading.Thread(target=lambda: responses.append(dummy_api.embedded_login_start("A")))
+    thread.start()
+    try:
+        assert entered.wait(2)
+        if newer:
+            assert dummy_api.embedded_login_start("B")["ok"]
+        else:
+            dummy_api.embedded_login_cancel()
+    finally:
+        resume.set()
+        thread.join(3)
+    assert not thread.is_alive() and responses[0]["code"] == "canceled"
+    assert launches == (["B"] if newer else [])
+    assert (dummy_api._login_state or {}).get("platform") == ("B" if newer else None)
+
+
 def test_invalid_poster_falls_back_to_a_bounded_video_read_without_resolving_again(monkeypatch):
     from PIL import Image
     image = io.BytesIO()
