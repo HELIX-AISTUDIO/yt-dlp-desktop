@@ -8,12 +8,12 @@
     "视频号沿用「解析」按钮和回车操作。主动解析时仅将本条公开链接发送给第三方 MTO 和腾讯元宝，服务可能记录链接和 IP。仅用于获准保存的作品。"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.0/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 23669677,
+  "sha256": "aef1df954b27601646f903296f208fca8feed6f8b970b347482e309643da9b87",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.0/yt-dlp-desktop-win64.zip",
-  "full_size": 0,
+  "full_size": 167951867,
   "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.0/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 0,
-  "installer_sha256": "",
+  "installer_size": 129356005,
+  "installer_sha256": "f69aa25ab500f6ff5bf42f10bf00929cf4377313d54ed33cf31592d3c3a41e54",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
