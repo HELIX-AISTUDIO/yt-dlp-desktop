@@ -1,6 +1,6 @@
 {
   "version": "1.6.1",
-  "published_at": "2026-12-29",
+  "published_at": "2026-12-28",
   "notes": [
     "桌面版作者：HELIX。",
     "修复抖音短链接和视频页提示 Fresh cookies 后无法继续解析的问题。遇到该提示时，软件会尝试读取同一作品的抖音官方公开分享页，并检查视频源是否可用。",
@@ -8,12 +8,12 @@
     "视频号沿用「解析」按钮和回车操作。主动解析时仅将本条公开链接发送给第三方 MTO 和腾讯元宝，服务可能记录链接和 IP。仅用于获准保存的作品。"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.1/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 23677178,
+  "sha256": "cca497dd906374d3b9b2c068fe29f7c3c3c463c915e71cd82b1ea4500ad69531",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.1/yt-dlp-desktop-win64.zip",
-  "full_size": 0,
+  "full_size": 167959613,
   "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.1/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 0,
-  "installer_sha256": "",
+  "installer_size": 129375247,
+  "installer_sha256": "bf6bf080aa138da16cdd73f4da283e050a79d384057782cf788743a6d87e3b8d",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
