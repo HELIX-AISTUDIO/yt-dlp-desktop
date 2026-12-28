@@ -35,7 +35,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from core import channels, choices
+from core import channels, choices, xhs
 
 from core.errors import (
     ANSI_RE,
@@ -94,7 +94,7 @@ from core.auth import (
 )
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -1288,6 +1288,21 @@ class DownloadManager:
                 if not isinstance(raw["id"], str) or raw["id"] in self.jobs:
                     continue
                 j = {k: v for k, v in raw.items() if not str(k).startswith("_")}
+                if xhs.is_share(j["url"]):
+                    original = j["url"]
+                    j["url"] = _url_summary(original)
+                    protected = raw.get("_protected_share")
+                    if isinstance(protected, str) and protected.startswith("dpapi:"):
+                        try:
+                            restored = _unprotect_profile_text(protected)
+                            if xhs.is_share(restored) and _url_summary(restored) == j["url"]:
+                                original = restored
+                        except Exception:
+                            pass
+                    if j.get("status") not in ("done", "canceled"):
+                        self._remember_share(j, original)
+                    if j.get("status") == "error" and "no video formats found" in str(j.get("detail")).lower():
+                        j.update(error=xhs.NO_SOURCE, error_kind="format", error_action="xhs")
                 if channels.share_url(j.get("url")) and j.get("status") in ("queued", "running", "paused", "error"):
                     j.update(status="error", error="临时地址已过期，请点「重新解析」。", error_kind="channel",
                              error_action="channel", stage="", detail="", speed="", eta="")
@@ -1328,9 +1343,22 @@ class DownloadManager:
             items.append({k: v for k, v in job.items() if not str(k).startswith("_")})
         return items
 
+    @staticmethod
+    def _remember_share(job, url):
+        job["_share_url"] = url
+        job["url"] = _url_summary(url)
+        if job["url"] != url:
+            protected = _protect_profile_text(url)
+            if protected.startswith("dpapi:"):
+                job["_protected_share"] = protected
+
     def _persist_locked(self):
         try:
             items = self._public_jobs_locked(60)
+            for item in items:
+                protected = self.jobs[item["id"]].get("_protected_share")
+                if protected and item["status"] not in ("done", "canceled"):
+                    item["_protected_share"] = protected
             tmp = self._persist_path.with_name(self._persist_path.name + ".tmp")
             tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
             # Windows readers may briefly deny replacement of the old history file.
@@ -1476,6 +1504,10 @@ class DownloadManager:
                 job["stage"] = datetime.fromtimestamp(job["scheduled_at"]).strftime("预约录制 · %m-%d %H:%M")
             if spec.get("_channel_info"):
                 job["_channel_info"] = spec["_channel_info"]
+            if spec.get("_xhs_info"):
+                job["_xhs_info"] = spec["_xhs_info"]
+            if xhs.is_share(url):
+                self._remember_share(job, url)
             settings = getattr(getattr(self, "api", None), "_settings", {}) or {}
             job["output_options"] = {k: settings[k] for k in choices.OUTPUT_OPTIONS if k in settings}
             if not job["is_live"]:
@@ -1785,6 +1817,7 @@ class DownloadManager:
         audio_state = ""
         channel = channels.share_url(job.get("url"))
         channel_info = job.get("_channel_info") if channel else None
+        input_info = channel_info or job.get("_xhs_info")
         try:
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
@@ -1852,14 +1885,14 @@ class DownloadManager:
                     job["started"] = time.time()
                 cflags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if is_live else CREATE_NO_WINDOW
                 proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE if channel_info else subprocess.DEVNULL,
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE if input_info else subprocess.DEVNULL,
                     text=True, encoding="utf-8", errors="replace", bufsize=1,
                     creationflags=cflags, env=_child_env(),
                 )
                 _attach_proc_job(proc)
-                if channel_info:
+                if input_info:
                     try:
-                        proc.stdin.write(json.dumps(channel_info, ensure_ascii=True) + "\n")
+                        proc.stdin.write(json.dumps(input_info, ensure_ascii=True) + "\n")
                         proc.stdin.close()
                     except BrokenPipeError:
                         pass
@@ -1888,7 +1921,7 @@ class DownloadManager:
                     line = raw.rstrip("\r\n")
                     if not line:
                         continue
-                    tail.append(re.sub(r"https?://\S+", "[视频地址]", line) if channel else line)
+                    tail.append(re.sub(r"https?://\S+", "[视频地址]", line) if input_info else line)
                     if line.startswith("@PROG|"):
                         parts = line.split("|")
                         if len(parts) >= 7:
@@ -2035,6 +2068,7 @@ class DownloadManager:
                 elif rc == 0:
                     if sidecar:
                         job["filepath"] = sidecar
+                    job.pop("_xhs_info", None)
                     job["status"] = "done"
                     job["percent"] = 100.0
                     job["stage"] = ""
@@ -2058,6 +2092,8 @@ class DownloadManager:
                         notify = ("下载完成", job.get("title") or "")
                 else:
                     cls = classify_error("\n".join(tail))
+                    if xhs.is_share(job["url"]) and cls["kind"] == "format" and "no video formats found" in "\n".join(tail).lower():
+                        cls.update(friendly=xhs.NO_SOURCE, action="xhs")
                     detail = cls["detail"] or "\n".join(list(tail)[-8:])[:700]
                     job["detail"] = detail
                     job["error_kind"] = cls["kind"]
@@ -2084,7 +2120,14 @@ class DownloadManager:
                         if can_fb:
                             job["_direct"] = True
                             proxy_fallback = True
-                    if proxy_fallback:
+                    if job.get("_xhs_info") and cls["kind"] in ("forbidden", "notfound", "format"):
+                        # The CDN address expired. The next attempt may only refresh the original share once.
+                        job.pop("_xhs_info", None)
+                        retry_delay = 1 if auto else 0
+                        job.update(status="error", error="小红书视频地址暂不可用，请重新解析完整分享链接。",
+                                   retrying=bool(auto), error_action="" if auto else "xhs",
+                                   stage="正在刷新小红书视频地址…" if auto else "")
+                    elif proxy_fallback:
                         retry_delay = 1
                         job["status"] = "error"
                         job["retrying"] = True
@@ -3572,6 +3615,7 @@ class Api:
         self._parse_procs = {}
         self._parse_cancelled = set()
         self._channel_sources = {}
+        self._xhs_sources = {}
         self._settings = load_settings()
         self._env_probe_lock = threading.Lock()
         self._env_probe_done = False
@@ -3920,6 +3964,7 @@ class Api:
         template = variant_template(template, mode, sections, s.get("audio_format"), editing=job.get("editing"),
                                     chapter=job.get("chapter"), duplicate=job.get("copy_suffix"), preset=preset)
         channel = bool(job.get("_channel_info"))
+        resolved_note = bool(job.get("_xhs_info"))
         args = [
             str(YTDLP), "--ignore-config", "--encoding", "utf-8",
             "--newline", "--progress", "--no-simulate",
@@ -3938,8 +3983,12 @@ class Api:
         rl = str(s.get("rate_limit") or "").strip()
         if rl:
             args += ["--limit-rate", rl]
-        if channel:
+        if channel or resolved_note:
             args += ["--no-plugin-dirs", "--no-cache-dir", "--ffmpeg-location", str(FFMPEG_DIR)]
+            if resolved_note:
+                proxy = "" if job.get("_direct") else self._effective_proxy(s, url=job["url"])
+                if proxy or job.get("_direct"):
+                    args += ["--proxy", proxy]
         else:
             args += self.net_args(s, url=job.get("url"), disable_proxy=bool(job.get("_direct")))
         langs = str(s.get("sub_langs") or "zh.*,en.*").strip() or "zh.*,en.*"
@@ -3951,7 +4000,7 @@ class Api:
         if (
             s.get("download_engine", "auto") != "native"
             and not job.get("is_live") and not job.get("_no_aria2")
-            and not channel and not sections and not socks_proxy and mode in ("video", "audio")
+            and not channel and not resolved_note and not sections and not socks_proxy and mode in ("video", "audio")
         ):
             aria = _find_aria2c()
             if aria:
@@ -3995,7 +4044,7 @@ class Api:
                 args += ["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--convert-subs", "srt"]
                 if s.get("embed_subs"):
                     args += ["--embed-subs"]
-        args += ["--load-info-json", "-"] if channel else ["--", job["url"]]
+        args += ["--load-info-json", "-"] if channel or resolved_note else ["--", job.get("_share_url") or job["url"]]
         return args
 
     # ---------- job controls / bulk ----------
@@ -4734,7 +4783,8 @@ class Api:
         if token:
             with self._parse_lock:
                 cancelled = token in self._parse_cancelled
-        if (not isinstance(info, dict) and used_proxy and not cancelled and not direct_first):
+        if (not isinstance(info, dict) and used_proxy and not cancelled and not direct_first
+                and not (xhs.is_share(url) and "no video formats found" in text.lower())):
             can_fb = False
             try:
                 can_fb = bool(self._can_fallback_direct())
@@ -4742,18 +4792,37 @@ class Api:
                 can_fb = False
             if can_fb:
                 log("PARSE retry via direct (system proxy failed)", url)
-                code, text, info = _run_parse(self.net_args(url=url, disable_proxy=True))
+                net = self.net_args(url=url, disable_proxy=True)
+                code, text, info = _run_parse(net)
                 if token:
                     with self._parse_lock:
                         cancelled = token in self._parse_cancelled
+        note_reason = ""
+        if not cancelled and xhs.is_share(url):
+            empty = isinstance(info, dict) and not any(info.get(k) for k in ("formats", "url", "entries"))
+            if empty or (not isinstance(info, dict) and classify_error(text)["kind"] in ("format", "unsupported")):
+                proxy = net[net.index("--proxy") + 1] if "--proxy" in net else ""
+                info, note_reason = xhs.public_fallback(url, proxy)
+                note_reason = note_reason or "unavailable"
         if token:
             with self._parse_lock:
+                cancelled = cancelled or token in self._parse_cancelled
                 self._parse_cancelled.discard(token)
         if cancelled:
             return {"ok": False, "error": "已取消解析", "detail": "", "login": False,
                     "error_kind": "cancelled", "error_action": "", "cancelled": True}
         if not isinstance(info, dict):
             cls = classify_error(text)
+            if note_reason == "image":
+                return {"ok": False, "error_kind": "image", "error_action": "",
+                        "error": "这是一篇小红书图文笔记，没有可下载的视频。请复制视频笔记的分享链接。"}
+            if note_reason == "login":
+                return {"ok": False, "error_kind": "login", "error_action": "xhs", "login": True,
+                        "error": "小红书网页跳转到了登录页。请登录小红书后重试，或在原笔记点「分享 → 复制链接」重新粘贴。",
+                        "detail": cls["detail"]}
+            if xhs.is_share(url) and (note_reason or cls["kind"] == "format"):
+                return {"ok": False, "error_kind": "format", "error_action": "xhs",
+                        "error": xhs.NO_SOURCE, "detail": cls["detail"]}
             friendly, detail, kind, action = cls["friendly"], cls["detail"], cls["kind"], cls["action"]
             login = (kind == "login")
             if code == -9:
@@ -4822,6 +4891,20 @@ class Api:
     def _parse_video(self, info, url):
         ext_key = info.get("extractor_key") or info.get("extractor") or ""
         s = self._settings
+        note_ref = ""
+        resolved = xhs.reusable_info(info, url)
+        if resolved:
+            note_ref = uuid.uuid4().hex
+            with self._parse_lock:
+                if not hasattr(self, "_xhs_sources"):
+                    self._xhs_sources = {}
+                now = time.monotonic()
+                for k in list(self._xhs_sources):
+                    if self._xhs_sources[k][0] <= now:
+                        del self._xhs_sources[k]
+                if len(self._xhs_sources) >= 64:
+                    self._xhs_sources.pop(next(iter(self._xhs_sources)))
+                self._xhs_sources[note_ref] = (now + 1800, url, resolved)
         qualities = build_qualities(info)
         # Login is only suggested for platforms that need it to unlock their highest quality.
         hint_plat = self._login_platform_for_extractor(ext_key)
@@ -4837,7 +4920,8 @@ class Api:
         return {
             "ok": True,
             "kind": "video",
-            "url": info.get("webpage_url") or url,
+            "url": url if xhs.is_share(url) else (info.get("webpage_url") or url),
+            "note_ref": note_ref,
             "media_id": str(info.get("id") or ""),
             "chapters": [] if live else choices.chapters(info),
             "release_timestamp": info.get("release_timestamp") if live else None,
@@ -4870,6 +4954,13 @@ class Api:
                 continue
             it = dict(it)
             it.pop("_channel_info", None)
+            it.pop("_xhs_info", None)
+            if it.get("note_ref") and xhs.is_share(it["url"]) and not it.get("is_live") and it.get("mode") != "subs":
+                with self._parse_lock:
+                    cached = getattr(self, "_xhs_sources", {}).get(str(it["note_ref"]))
+                if (cached and cached[0] > time.monotonic() and cached[1] == it["url"]
+                        and cached[2]["id"] == it.get("media_id")):
+                    it["_xhs_info"] = cached[2]
             if it.get("wait_live"):
                 try:
                     it["scheduled_at"] = choices.schedule_time(it.get("scheduled_at"))

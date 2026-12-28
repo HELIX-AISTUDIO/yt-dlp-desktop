@@ -764,6 +764,14 @@ function findPlatform(extractor) {
   return { name: extractor || '网页', short: 'WEB', color: '#8f8f8f' };
 }
 
+function focusShareInput() {
+  setUrlMode('single');
+  const input = $('#urlInput');
+  input.focus();
+  input.select();
+  input.scrollIntoView?.({ block: 'center' });
+}
+
 function showParseError(res) {
   const box = $('#parseError');
   if (res && res.cancelled) { box.classList.add('hidden'); return; }
@@ -772,7 +780,10 @@ function showParseError(res) {
   const login = !!res.login || action === 'login';
   const detail = String(res.detail || '').trim();
   const btns = [];
-  if (login) btns.push('<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>');
+  if (action === 'xhs') {
+    btns.push('<button type="button" class="btn primary" data-err-action="replace-link">重新粘贴链接</button>',
+      '<button type="button" class="btn ghost" id="btnErrLogin">登录小红书</button>');
+  } else if (login) btns.push('<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>');
   if (action === 'proxy' || action === 'settings' || action === 'output') {
     const lbl = action === 'proxy' ? '去设置代理' : action === 'output' ? '更改保存位置' : '去设置';
     btns.push(`<button type="button" class="btn ghost" data-err-action="${action === 'output' ? 'output' : 'settings'}">${lbl}</button>`);
@@ -786,7 +797,9 @@ function showParseError(res) {
   box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>${btns.join('')}</div>` +
     (detail ? detailBlockHtml('alert-detail', summaryLabel, detail, action === 'hongguo' ? ' open' : '') : '');
   box.classList.remove('hidden');
-  const b = $('#btnErrLogin'); if (b) b.onclick = () => openLoginWizard();
+  const b = $('#btnErrLogin'); if (b) b.onclick = () => openLoginWizard(action === 'xhs' ? '小红书' : undefined);
+  const replace = box.querySelector('[data-err-action="replace-link"]');
+  if (replace) replace.onclick = focusShareInput;
   const hg = box.querySelector('[data-err-action="hongguo-site"]');
   if (hg) hg.onclick = () => { try { api('open_url', 'https://hongguoduanju.com/'); } catch (_) { /* ignore */ } };
   const st = box.querySelector('[data-err-action="settings"]');
@@ -1462,7 +1475,7 @@ async function queueDownload() {
       items.push({
         ...output, url: res.url, title: chapter ? chapter + ' · ' + res.title : res.title,
         uploader: res.uploader, thumbnail: res.thumbnail, media_id: res.media_id, chapter,
-        channel_ref: res.channel_ref, channel_codec: q.channel_codec, mode, selector: q.selector,
+        channel_ref: res.channel_ref, channel_codec: q.channel_codec, note_ref: res.note_ref, mode, selector: q.selector,
         quality_label: qualityLabel + (p.sections ? ' · ' + p.sections : ''),
         subtitles: subs && hasSubs, has_subtitles: hasSubs, sections: p.sections, extractor: res.extractor,
         is_live: !!res.is_live, expected_bytes: mode === 'video' && !p.sections ? q.size || 0 : 0,
@@ -1790,7 +1803,8 @@ function jobHtml(job) {
     if (retrying) {
       actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">停止重试</button>`);
     }
-    if (job.error_action === 'login') actions.push(`<button type="button" class="btn ghost sm" data-job-action="login" data-id="${esc(job.id)}">去登录</button>`);
+    if (job.error_action === 'xhs') actions.push(`<button type="button" class="btn ghost sm" data-job-action="replace-link" data-id="${esc(job.id)}">重贴链接</button>`);
+    else if (job.error_action === 'login') actions.push(`<button type="button" class="btn ghost sm" data-job-action="login" data-id="${esc(job.id)}">去登录</button>`);
     else if (job.error_action === 'output') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="output" data-id="${esc(job.id)}">更改保存位置</button>`);
     else if (job.error_action === 'settings') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-id="${esc(job.id)}">去设置</button>`);
     else if (job.error_action === 'proxy') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="proxy" data-id="${esc(job.id)}">去设置代理</button>`);
@@ -1913,6 +1927,8 @@ function bindDownload() {
         if (res === false || (res && typeof res === 'object' && res.ok === false)) {
           toast((res && res.message) || '原文件已不存在或已被移动，已为你打开下载目录', 'warn');
         }
+      } else if (action === 'replace-link') {
+        focusShareInput();
       } else if (action === 'reparse') {
         const job = state.jobs.find((j) => j.id === id);
         if (job && channelShare(job.url)) {
@@ -3619,7 +3635,7 @@ async function queueBatchDownload() {
       mode,
       selector: qsel.selector,
       quality_label: qualityLabel + (bo.editing && mode === 'video' && !it.data.is_live ? ' · 剪辑优先' : '') + (section ? ' · ' + section : ''),
-      media_id: it.data.media_id, height: Number(qsel.id.replace('h', '')) || 0,
+      media_id: it.data.media_id, note_ref: it.data.note_ref, height: Number(qsel.id.replace('h', '')) || 0,
       skip_existing: bo.skip !== false, editing: mode === 'video' && !it.data.is_live && !!bo.editing,
       subtitles: mode === 'video' && !!bo.subs && hasSubs,
       has_subtitles: hasSubs,

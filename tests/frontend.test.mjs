@@ -2434,6 +2434,33 @@ await test('preview-only retry uses the original reference and never submits the
   }
 });
 
+await test('XHS single and batch downloads use their own resolved sources and provide recovery actions', async () => {
+  const old = { ...mockApi };
+  const input = el('#urlInput');
+  const url = 'https://xhslink.com/o/one';
+  let sent;
+  try {
+    T.setUrlMode('single');
+    mockApi.parse_url = async (u) => ({ ok: true, kind: 'video', url: u, title: 'XHS', media_id: 'a'.repeat(24), note_ref: 'ref-' + u });
+    mockApi.start_downloads = async (items) => { sent = items; return { ok: true }; };
+    input.value = url; input.dispatchEvent(new window.Event('input'));
+    await T.doParse();
+    await T.queueDownload();
+    assert.equal(sent[0].note_ref, 'ref-' + url);
+    mockApi.extract_batch_links = async () => ({ ok: true, urls: [url, url + '2'] });
+    await T.runBatchFromText(url);
+    await T.queueBatchDownload();
+    assert.deepEqual(Array.from(sent, (it) => it.note_ref), ['ref-' + url, 'ref-' + url + '2']);
+    const err = { error: '请复制完整链接', error_action: 'xhs', error_kind: 'format' };
+    T.showParseError(err);
+    assert.equal(el('#btnErrLogin').textContent, '登录小红书');
+    input.value = url;
+    el('[data-err-action="replace-link"]').click();
+    assert.equal(input.selectionEnd - input.selectionStart, url.length);
+    assert.match(T.jobHtml({ ...err, status: 'error', id: 'one' }), /重贴链接/);
+  } finally { Object.assign(mockApi, old); }
+});
+
 for (const [status, name, extra] of results) {
   console.log(status, name);
   if (extra) console.error(extra);

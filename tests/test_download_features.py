@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import app
-from core import channels, choices
+from core import channels, choices, xhs
 
 
 @pytest.fixture
@@ -22,6 +22,108 @@ def downloads(dummy_api, monkeypatch):
     dummy_api._channel_sources = {}
     dummy_api._manager = app.DownloadManager(dummy_api)
     return dummy_api
+
+
+NOTE = "a" * 24
+SHARE = "https://www.xiaohongshu.com/discovery/item/" + NOTE + "?source=webshare&xsec_token=example_private"
+MEDIA = "https://sns-video-hw.xhscdn.com/test.mp4?sign=media_private"
+MISSING = 'WARNING: Extractor failed to obtain "title". Creating a generic title instead\nERROR: [XiaoHongShu] ' + NOTE + ': No video formats found!'
+
+
+def test_xhs_download_reuses_parsed_720p_without_second_extraction(downloads, monkeypatch, api_env):
+    def capture(cmd, **kwargs):
+        assert cmd[-1] == SHARE
+        return 0, json.dumps({"id": NOTE, "title": "720p", "extractor_key": "XiaoHongShu",
+                              "webpage_url": SHARE.split("?")[0],
+                              "formats": [{"url": MEDIA, "height": 720, "format_id": "0", "ext": "mp4",
+                                           "vcodec": "EF4", "acodec": "aac", "http_headers": {"Cookie": "ignore"}}]})
+    monkeypatch.setattr(app, "run_capture", capture)
+    parsed = downloads.parse_url(SHARE)
+    assert parsed["url"] == SHARE and parsed["note_ref"] and MEDIA not in json.dumps(parsed)
+    item = dict(parsed, mode="video", selector=parsed["qualities"][0]["selector"])
+    job = downloads._manager.jobs[downloads.start_downloads([item])["ids"][0]]
+    cmd = downloads.build_download_cmd(job)
+    assert cmd[-2:] == ["--load-info-json", "-"] and "--cookies" not in cmd
+    assert job["_xhs_info"]["formats"][0]["url"] == MEDIA and "Cookie" not in str(job["_xhs_info"])
+    assert "private" not in (api_env / "jobs.json").read_text("utf8")
+    assert "private" not in json.dumps(downloads._manager.snapshot())
+    job.pop("_xhs_info")
+    assert downloads.build_download_cmd(job)[-1] == SHARE
+    for changes in ({"media_id": "b"*24}, {"url": SHARE + "&source=2"}, {"note_ref": "unknown"}):
+        other = dict(item, skip_existing=False, _xhs_info={"untrusted": True}, **changes)
+        task = downloads._manager.jobs[downloads.start_downloads([other])["ids"][0]]
+        assert "_xhs_info" not in task
+
+
+def test_xhs_short_link_reads_only_the_requested_public_note(downloads, monkeypatch):
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (1, MISSING))
+    short = "https://xhslink.com/o/example"
+    note = {"noteId": NOTE, "title": "ok", "video": {"media": {"stream": {"h264": [
+        {"masterUrl": "https://example.test/invalid.mp4", "height": 720, "backupUrls": [MEDIA]}]}}}}
+    state = {"note": {"noteDetailMap": {"other-key": {"note": note}}}}
+    page = "<script>window.__INITIAL_STATE__=" + json.dumps(state) + ";</script>"
+
+    def send(req, timeout):
+        assert req.full_url == short and not req.has_header("Cookie")
+        response = io.BytesIO(page.encode())
+        response.geturl = lambda: SHARE
+        return response
+
+    monkeypatch.setattr(xhs.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=send))
+    parsed = downloads.parse_url(short)
+    assert parsed["title"] == "ok" and parsed["qualities"][0]["height"] == 720
+    assert downloads._xhs_sources[parsed["note_ref"]][2]["formats"][0]["url"] == MEDIA
+    assert not xhs.read_note(page + '<meta property="og:video" content="' + MEDIA + '">', 'b'*24)[0]
+
+
+def test_xhs_meta_only_photo_and_unavailable_are_distinct(downloads, monkeypatch):
+    meta = '<meta property="og:video" content="' + MEDIA + '">'
+    assert xhs.read_note(meta, NOTE)[0]["formats"][0]["url"] == MEDIA
+    assert not xhs.read_note(meta.replace(".xhscdn.com", ".xhscdn.com.example.test"), NOTE)[0]
+    state = {"note": {"noteDetailMap": {NOTE: {"note": {"type": "normal", "imageList": [{}]}}}}}
+    assert xhs.read_note("<script>window.__INITIAL_STATE__=" + json.dumps(state) + "</script>", NOTE)[1] == "image"
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (1, MISSING))
+    monkeypatch.setattr(xhs, "public_fallback", lambda *a: (None, "unavailable"))
+    result = downloads.parse_url(SHARE)
+    assert not result["ok"] and result["error_action"] == "xhs" and "复制链接" in result["error"]
+    assert "No video formats" in result["detail"]
+    monkeypatch.setattr(xhs, "public_fallback", lambda *a: (None, "image"))
+    assert downloads.parse_url(SHARE)["error_kind"] == "image"
+    monkeypatch.setattr(xhs, "public_fallback", lambda *a: pytest.fail("unexpected site request"))
+    assert downloads.parse_url("https://example.test/video")["error_action"] != "xhs"
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (1, "HTTP Error 429: Too Many Requests"))
+    assert downloads.parse_url(SHARE)["error_kind"] == "rate"
+
+
+def test_xhs_login_redirect_and_cancelled_fallback(downloads, monkeypatch):
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (1, MISSING))
+
+    def send(req, timeout):
+        response = io.BytesIO(b"")
+        response.geturl = lambda: "https://www.xiaohongshu.com/login?redirect=note"
+        return response
+
+    monkeypatch.setattr(xhs.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=send))
+    error = downloads.parse_url(SHARE)
+    assert error["error_action"] == "xhs" and error["login"] and "登录页" in error["error"]
+    monkeypatch.setattr(xhs, "public_fallback", lambda *a: (downloads.cancel_parse("stop"), "unavailable"))
+    assert downloads.parse_url(SHARE, token="stop")["cancelled"]
+
+
+def test_xhs_restore_keeps_original_share_private_and_upgrades_old_error(downloads, monkeypatch, api_env):
+    monkeypatch.setattr(app, "_protect_profile_text", lambda text: "dpapi:example")
+    monkeypatch.setattr(app, "_unprotect_profile_text", lambda text: SHARE)
+    jid = downloads._manager.add_job({"url": SHARE, "mode": "video"})
+    file = api_env / "jobs.json"
+    assert "example_private" not in file.read_text("utf8")
+    restored = app.DownloadManager(downloads)
+    assert downloads.build_download_cmd(restored.jobs[jid])[-1] == SHARE
+    assert "dpapi:" not in json.dumps(restored.snapshot())
+    old = [{"id": "old", "url": SHARE, "detail": MISSING, "status": "error"}]
+    file.write_text(json.dumps(old), encoding="utf8")
+    restored = app.DownloadManager(downloads)
+    assert restored.jobs["old"]["error_action"] == "xhs"
+    assert "example_private" not in json.dumps(restored.snapshot())
 
 
 def test_private_session_needs_each_confirmation_and_only_posts_clean_link(downloads, monkeypatch, api_env):

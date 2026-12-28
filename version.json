@@ -1,19 +1,19 @@
 {
-  "version": "1.5.3",
-  "published_at": "2026-12-27",
+  "version": "1.5.4",
+  "published_at": "2026-12-28",
   "notes": [
-    "修复登录向导里「一键使用」点了没反应的问题。只找到一个可用账号时可以直接使用，多项时先选择平台和浏览器。",
-    "重新打开登录窗口后继续检测本次登录。切换平台、取消登录或取消文件导入后，旧请求不会覆盖新页面。窗口关闭后可直接重试。",
-    "视频号封面加载失败时可点击「重试预览」。只重取当前作品的图片或预览帧，无需重新提交分享链接，也不影响下载。",
+    "修复小红书已经显示标题、画质和大小，点击下载后却提示「No video formats found」的问题。单条和批量下载优先使用刚解析出的视频地址。",
+    "小红书解析失败时会检查原分享页能否提供视频，并分别提示图文笔记、跳转登录和链接不可用。可直接重贴完整分享链接或登录小红书。",
+    "旧版里已经失败的任务，请从小红书原视频点「分享 → 复制链接」，重新粘贴并解析，保留问号后面的内容。",
     "视频号沿用「解析」按钮和回车操作。主动解析时仅将本条公开链接发送给第三方 MTO 和腾讯元宝，服务可能记录链接和 IP。仅用于获准保存的作品。"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.3/yt-dlp-desktop-update.zip",
-  "update_size": 23641313,
-  "sha256": "34a2a1ac3362e462201d4b110540887866baa18bd020d3cb8a18c0e16df1ea54",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.3/yt-dlp-desktop-win64.zip",
-  "full_size": 167923128,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.3/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 129306943,
-  "installer_sha256": "0cb389486dee181ff9edcc3f4bacc6bce40eb9f03011187cefa7919c71d50c22",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.4/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.4/yt-dlp-desktop-win64.zip",
+  "full_size": 0,
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.5.4/yt-dlp-desktop-setup-win64.exe",
+  "installer_size": 0,
+  "installer_sha256": "",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
