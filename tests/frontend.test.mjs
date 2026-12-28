@@ -1351,7 +1351,7 @@ await test('v1.4.2: download engine & fragments defaults plus TUN mode detection
   }
 });
 
-await test('v1.4.3: automatic proxy has no frontend checkbox, sidebar leans compact with useful footer', async () => {
+await test('sidebar keeps author and version visible with the automatic proxy explanation in settings', async () => {
   assert.equal(document.querySelector('#setUseSystemProxy'), null, 'proxy auto-follow must be backend policy without checkbox');
   assert.equal(document.querySelector('.proxy-auto-note') !== null, true);
   const cssBase = fs.readFileSync(path.join(ROOT, 'web', 'style.css'), 'utf8');
@@ -1363,8 +1363,9 @@ await test('v1.4.3: automatic proxy has no frontend checkbox, sidebar leans comp
     const foot = el('#sideFoot');
     assert.ok(foot && text(foot).includes('使用引导'));
     assert.ok(text(foot).includes('下载文件夹'));
-    assert.ok(text(foot).includes('v1.4.3'));
-    assert.ok(text(foot).includes('自动代理'));
+    assert.equal(text(el('#sideVersion')), 'v1.4.3');
+    assert.ok(text(el('.signature')).includes('作者：HELIX'));
+    assert.ok(text(el('.proxy-auto-note')).includes('代理'));
   } finally {
     T.state.boot = oldBoot;
   }
@@ -2459,6 +2460,48 @@ await test('XHS single and batch downloads use their own resolved sources and pr
     assert.equal(input.selectionEnd - input.selectionStart, url.length);
     assert.match(T.jobHtml({ ...err, status: 'error', id: 'one' }), /重贴链接/);
   } finally { Object.assign(mockApi, old); }
+});
+
+await test('board shows every job once, preserves detail and tracks actual aggregate speed while filtering', () => {
+  const saved = { ...T.state };
+  try {
+    T.bindJobTools();
+    Object.assign(T.state, { jobView: 'board', jobFilter: 'all', jobQuery: '', totalSpeeds: [1, 2, 3], jobs: [
+      { id: 'f', title: '失败', status: 'error', detail: 'failed' },
+      { id: 'd', title: '完成', status: 'done' },
+      { id: 'r', title: '运行', status: 'running', speed: '1.5 MiB/s' },
+      { id: 'a', title: '音频', status: 'running', speed: '512 KiB/s' },
+      { id: 'w', title: '等待', status: 'error', retrying: true },
+      { id: 'x', title: '取消', status: 'canceled' },
+    ] });
+    T.renderJobs();
+    const ids = (group) => Array.from(document.querySelectorAll(`[data-lane="${group}"] .job-card`), c => c.dataset.id);
+    assert.deepEqual(ids('active'), ['r', 'a', 'w']);
+    assert.deepEqual(ids('done'), ['d']);
+    assert.deepEqual(ids('failed'), ['f', 'x']);
+    assert.equal(text(el('#speedValue')), '2.0');
+    assert.equal(text(el('#speedUnit')), 'MB/s');
+    assert.equal(text(el('[data-jfilter="failed"] .nav-side')), '1');
+    const card = el('.job-card.running');
+    T.state.jobs[2].percent = 71;
+    T.renderJobs();
+    assert.equal(el('.job-card.running'), card);
+    assert.equal(text(card.querySelector('.job-pct')), '71%');
+    el('#jobList .job-detail').open = true;
+    el('[data-view="list"]').click();
+    assert.equal(el('#jobList .job-detail').open, true);
+    assert.equal(document.querySelectorAll('#jobList > .job-card').length, 6);
+    el('[data-jfilter="failed"]').click();
+    assert.equal(el('#jobList .job-card').dataset.id, 'f');
+    assert.equal(text(el('#jobCount')), '1');
+    assert.equal(text(el('#speedValue')), '2.0');
+    el('[data-view="board"]').click();
+    assert.equal(text(el('#jobCount')), '6');
+    T.state.jobs = [];
+    T.renderJobs();
+    assert.equal(document.querySelectorAll('#jobList .lane-empty').length, 3);
+    assert.equal(text(el('#speedValue')), '0');
+  } finally { Object.assign(T.state, saved); T.renderJobs(); }
 });
 
 for (const [status, name, extra] of results) {

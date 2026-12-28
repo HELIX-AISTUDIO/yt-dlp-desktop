@@ -30,6 +30,8 @@ const state = {
   batchOpts: { quality: 'auto', mode: 'video', subs: false, sections: '' },
   speedHist: {},
   jobFilter: 'all',
+  jobView: 'board',
+  totalSpeeds: [],
   jobQuery: '',
   updateInfo: null,
   updateChecking: false,
@@ -214,7 +216,7 @@ function extractLocalSupportedLinks(text) {
 }
 
 const QUICK_PLATFORMS = ['哔哩哔哩', 'YouTube', '抖音', '微信视频号', '小红书', '微博', 'TikTok', 'X（Twitter）', '网易云音乐'];
-const PAGE_CRUMBS = { download: '下载', platforms: '支持平台', settings: '设置' };
+const PAGE_CRUMBS = { download: '下载中心', platforms: '支持平台', settings: '设置' };
 const PAGE_TITLES = { download: 'yt-dlp', platforms: '支持平台 - yt-dlp', settings: '设置 - yt-dlp' };
 const CRUMB_ICONS = {
   download: '<path d="M12 4.5v10.5m0 0 4.2-4.2M12 15l-4.2-4.2"/><path d="M5 19.5h14"/>',
@@ -458,7 +460,7 @@ async function boot() {
   renderLoginStatus();
   renderPlatforms();
   const hm = $('#hintMore');
-  if (hm && state.boot.extractors) hm.textContent = `收录 ${Number(state.boot.extractors.working || 0).toLocaleString()} 个站点 · 前台自动识别剪贴板`;
+  if (hm && state.boot.extractors) hm.textContent = `支持 ${Number(state.boot.extractors.working || 0).toLocaleString()} 个站点，粘贴链接即可解析视频。`;
   renderJobs();
   bindNav();
   bindConfirm();
@@ -476,8 +478,6 @@ async function boot() {
   bindKeys();
   startClipboardWatch();
   renderUpdateSection();
-  positionNavIndicator();
-  window.addEventListener('resize', positionNavIndicator);
   const lp = (state.boot.ui && state.boot.ui.last_page) || state.settings.last_page;
   if (lp && lp !== 'download') switchPage(lp);
   renderLoginProfiles();
@@ -528,14 +528,20 @@ function switchPage(page) {
   const ci = $('#crumbIcon'); if (ci) ci.innerHTML = CRUMB_ICONS[page] || '';
   document.title = PAGE_TITLES[page] || 'yt-dlp';
   const main = $('#main'); if (main) main.scrollTop = 0;
-  positionNavIndicator();
   if (changed) {
     state.settings.last_page = page;
     try { api('save_last_page', page); } catch (e) { /* ignore */ }
   }
 }
 function bindNav() {
-  $$('.nav-item').forEach((b) => { b.onclick = () => switchPage(b.dataset.page); });
+  $$('.nav-item').forEach((b) => { b.onclick = () => {
+    if (b.dataset.page === 'platforms' && state.platformFilter) setFilter('', 'nav');
+    if (b.dataset.page === 'download' && state.jobFilter !== 'all') {
+      state.jobFilter = 'all';
+      renderJobs();
+    }
+    switchPage(b.dataset.page);
+  }; });
   const toggle = $('#btnSideToggle');
   if (toggle) toggle.onclick = async () => {
     const saving = setSetting('sidebar_collapsed', !state.settings.sidebar_collapsed, { silent: true });
@@ -564,15 +570,25 @@ function bindNav() {
 function applySidebar() {
   const collapsed = !!state.settings.sidebar_collapsed;
   document.body.dataset.side = collapsed ? 'collapsed' : 'expanded';
+  for (const tree of $$('.side-tree')) {
+    if (collapsed && tree.dataset.wasOpen == null) {
+      tree.dataset.wasOpen = String(tree.open);
+      tree.open = true;
+    } else if (!collapsed && tree.dataset.wasOpen != null) {
+      tree.open = tree.dataset.wasOpen === 'true';
+      delete tree.dataset.wasOpen;
+    }
+  }
   const btn = $('#btnSideToggle');
-  if (btn) btn.title = collapsed ? '展开侧栏' : '收起侧栏';
+  if (btn) {
+    btn.title = collapsed ? '展开侧栏' : '收起侧栏';
+    btn.setAttribute('aria-expanded', String(!collapsed));
+  }
   $$('.nav-item').forEach((b) => {
     const span = b.querySelector('span');
     const label = span ? span.textContent.trim() : '';
     if (collapsed && label) b.title = label; else b.removeAttribute('title');
   });
-  setTimeout(positionNavIndicator, 30);
-  setTimeout(positionNavIndicator, 300);
 }
 
 /* ============================================================
@@ -687,7 +703,7 @@ function renderSideStatus() {
   const ls = loginState();
   const verified = loggedPlatformNames().filter(isVerifiedPlatform).length;
   const el = $('#sideStatus');
-  if (el) el.innerHTML = '<div class="group-label">状态</div>' + stRow(ls.active ? (verified ? 'green' : 'gray') : 'gray', '登录态', ls.short, ls.detail, 'login');
+  if (el) el.innerHTML = stRow(verified ? 'green' : 'gray', '平台账号', ls.short, ls.detail, 'login');
 }
 function renderAbout() { /* backend info hidden from UI */ }
 
@@ -695,13 +711,13 @@ function renderSideFoot() {
   const el = $('#sideFoot');
   if (!el) return;
   const ver = (state.boot && state.boot.app && state.boot.app.version) || '';
+  $('#sideVersion').textContent = ver ? `v${ver}` : '';
   el.innerHTML = `<button type="button" class="side-foot-btn" data-side-foot="help">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.6 2.2c-.8.5-1.2 1-1.2 1.9"/><circle cx="12" cy="17" r=".7" fill="currentColor" stroke="none"/></svg>
       <span>使用引导</span></button>
     <button type="button" class="side-foot-btn" data-side-foot="out">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>
-      <span>下载文件夹</span></button>
-    <div class="side-foot-row"><span class="side-foot-ver">yt-dlp · v${esc(ver)}</span><span class="side-foot-ver">自动代理 / TUN</span></div>`;
+      <span>下载文件夹</span></button>`;
 }
 
 
@@ -731,7 +747,7 @@ function renderQuickPlatforms() {
     const it = all.find((x) => x.name === name);
     if (!it) return '';
     const label = it.name === '哔哩哔哩' ? 'B站' : it.name === '微信视频号' ? '视频号' : it.name.replace('（Twitter）', '');
-    return `<button type="button" class="hint-chip" data-quick="${esc(it.name)}" title="查看 ${esc(it.name)} 支持情况"><span class="p-dot" data-dot-color="${safeColor(it.color)}"></span><span>${esc(label)}</span></button>`;
+    return `<button type="button" class="hint-chip" data-quick="${esc(it.name)}" title="查看 ${esc(it.name)} 支持情况">${logoImg(it)}<span>${esc(label)}</span></button>`;
   }).join('');
   const qp = $('#quickPlatforms');
   if (qp) {
@@ -1430,9 +1446,15 @@ function bindPlaylistEvents() {
 }
 
 function queueSummary(r, total) {
-  if (r.warning) { toast(r.warning, 'warn'); return; }
   const skipped = Number(r.skipped_existing || 0);
   const count = Array.isArray(r.ids) ? r.ids.length : total - skipped;
+  if (count > 0 && (state.jobFilter !== 'all' || state.jobQuery)) {
+    state.jobFilter = 'all';
+    state.jobQuery = '';
+    $('#jobSearch').value = '';
+    renderJobs();
+  }
+  if (r.warning) { toast(r.warning, 'warn'); return; }
   const notice = skipped ? `已跳过 ${skipped} 个重复任务` : '';
   toast([count ? `已加入下载队列（${count} 个任务）` : '', notice].filter(Boolean).join('，'), count ? 'ok' : 'info');
 }
@@ -1550,6 +1572,11 @@ async function pollOnce() {
       state.prevStatus = next;
       state.jobs = jobs;
       state.jobsJson = json;
+      const active = jobs.filter((j) => j.status === 'running');
+      if (active.length) {
+        state.totalSpeeds.push(active.reduce((sum, j) => sum + parseSpeedText(j.speed), 0));
+        if (state.totalSpeeds.length > 36) state.totalSpeeds.shift();
+      } else state.totalSpeeds.length = 0;
       const hist = state.speedHist || (state.speedHist = {});
       jobs.forEach((j) => {
         if (j.status === 'running') {
@@ -1578,7 +1605,7 @@ function updateBulkButtons(shown) {
   $$('.jobs-bulk [data-bulk]').forEach((b) => {
     const count = shown.filter(canBulk[b.dataset.bulk]).length;
     b.disabled = !count || (settling && ['pause_all', 'resume_all'].includes(b.dataset.bulk));
-    if (b.dataset.bulk === 'pause_all') b.textContent = settling ? '暂停中…' : '暂停';
+    if (b.dataset.bulk === 'pause_all') b.textContent = settling ? '暂停中…' : '暂停下载';
     b.title = count ? `仅处理当前列表中符合条件的 ${count} 个任务` : '当前列表没有符合条件的任务';
   });
 }
@@ -1599,6 +1626,8 @@ function cardStructSig(job) {
     job.title || '',
     job.quality_label || '',
     job.uploader || '',
+    job.extractor || '',
+    job.thumbnail || '',
     nonRunStage,
   ].join('|');
 }
@@ -1653,15 +1682,86 @@ function patchRunningCard(card, job) {
   }
 }
 
+const taskGroups = {
+  active: '进行中', done: '已完成', failed: '失败',
+};
+function taskGroup(job) {
+  if (job.status === 'done') return 'done';
+  if (job.status === 'canceled') return 'canceled';
+  if (job.status === 'error' && !job.retrying) return 'failed';
+  return 'active';
+}
+
+function renderOverview(jobs) {
+  const counts = { all: jobs.length, active: 0, done: 0, failed: 0, canceled: 0 };
+  let running = 0, rate = 0;
+  for (const job of jobs) {
+    counts[taskGroup(job)]++;
+    if (job.status === 'running') { running++; rate += parseSpeedText(job.speed); }
+  }
+  for (const btn of $$('#jobFilterSeg button')) {
+    const badge = btn.querySelector('.nav-side');
+    const count = String(counts[btn.dataset.jfilter]);
+    if (badge.textContent !== count) badge.textContent = count;
+    btn.setAttribute('aria-pressed', String(btn.dataset.jfilter === state.jobFilter));
+  }
+  const [value, unit] = (humanBytes(rate) || '0 KB').split(' ');
+  $('#speedValue').textContent = value;
+  $('#speedUnit').textContent = unit + '/s';
+  $('#speedCaption').textContent = running ? '实时总速率' : (counts.active ? `${counts.active} 个任务尚未完成` : '当前没有下载任务');
+  const status = $('#jobSummary');
+  status.textContent = running ? `${running} 个下载中` : counts.active ? '等待中' : '空闲';
+  status.classList.toggle('busy', running > 0);
+  // Idle dots are a static download glyph. Only polled samples form the live graph.
+  const chart = $('#speedDots');
+  const samples = state.totalSpeeds;
+  const key = running ? 'speed:' + samples.join(',') : 'idle';
+  if (chart.dataset.chart === key) return;
+  chart.dataset.chart = key;
+  const max = Math.max(1, ...samples);
+  const idleHeights = [1, 2, 4, 2, 3, 2, 1, 3, 2, 2, 3, 1, 2];
+  let dots = '';
+  for (let x = 0; x < 36; x++) {
+    const sample = samples[x - 36 + samples.length] || 0;
+    const height = Math.round(5 * sample / max);
+    const dx = Math.abs(x - 17.5);
+    const idleHeight = idleHeights[Math.min(x, 35 - x)] || 0;
+    for (let y = 0; y < 5; y++) {
+      const highlight = running ? y < height && x >= 30 : dx < 1 || (dx < 4 && Math.floor(dx) === y);
+      if (highlight || (running ? y < Math.max(1, height) : y < idleHeight)) {
+        dots += `<circle cx="${x * 8 + 4}" cy="${33 - 7.5 * y}" r="1.85" class="${highlight ? 'lit' : 'base'}"/>`;
+      }
+    }
+  }
+  chart.innerHTML = dots;
+}
+
+function boardColumns(jobs) {
+  const lanes = { active: [], done: [], failed: [] };
+  for (const job of jobs) {
+    const group = taskGroup(job);
+    lanes[group === 'canceled' ? 'failed' : group].push(job);
+  }
+  return lanes;
+}
+
+function boardHtml(lanes) {
+  const hints = { active: '暂无进行中的任务', done: '暂无已完成的任务', failed: '暂无失败的任务' };
+  return Object.entries(lanes).map(([key, items]) => {
+    const name = key === 'failed' && items.some((j) => j.status === 'canceled') ? '失败与取消' : taskGroups[key];
+    const icon = $('#jobFilterSeg [data-jfilter="' + key + '"] svg').outerHTML;
+    return `<section class="lane" data-lane="${key}">
+      <h3>${icon}${name}<span class="count">${items.length}</span></h3>
+      ${items.length ? items.map(jobHtml).join('') : `<div class="lane-empty">${hints[key]}</div>`}
+    </section>`;
+  }).join('');
+}
+
 function visibleJobs() {
   const filter = state.jobFilter || 'all';
   const query = String(state.jobQuery || '').trim().toLowerCase();
   return (state.jobs || []).filter((x) => {
-    const okF = filter === 'all' ? true
-      : filter === 'active' ? ['running', 'queued', 'paused'].includes(x.status) || x.retrying
-      : filter === 'done' ? x.status === 'done'
-      : x.status === 'error' && !x.retrying;
-    if (!okF) return false;
+    if (filter !== 'all' && filter !== taskGroup(x)) return false;
     if (!query) return true;
     const hay = [x.title, x.uploader, x.filepath, x.quality_label, x.extractor].filter(Boolean).join(' ').toLowerCase();
     return hay.includes(query);
@@ -1681,46 +1781,34 @@ function renderJobs() {
     countEl.textContent = String(filtered ? shown.length : jobs.length);
     countEl.title = filtered ? `当前显示 ${shown.length} 个 · 共 ${jobs.length} 个` : `共 ${jobs.length} 个任务`;
   }
-  const nav = $('#navJobs'); if (nav) nav.textContent = jobs.length ? String(jobs.length) : '';
+  renderOverview(jobs);
   updateBulkButtons(shown);
-  const summary = $('#jobSummary');
-  if (summary) {
-    const running = jobs.filter((j) => j.status === 'running');
-    if (running.length) {
-      const totalSpeed = running.reduce((n, j) => n + parseSpeedText(j.speed), 0);
-      summary.textContent = `${running.length} 个下载中${totalSpeed ? ' · ' + humanBytes(totalSpeed) + '/s' : ''}`;
-    } else summary.textContent = '';
-  }
-  if (!jobs.length) {
-    box.innerHTML = `<div class="empty-state">
-      <div class="empty-ic">${ICON.inbox}</div>
-      <div class="empty-title">还没有下载任务</div>
-      <div class="empty-steps">
-        <div class="empty-step"><span class="n">1</span>粘贴链接</div>
-        <div class="empty-step"><span class="n">2</span>选择清晰度</div>
-        <div class="empty-step"><span class="n">3</span>一键下载</div>
-      </div>
-    </div>`;
+  const board = state.jobView === 'board' && filter === 'all';
+  const layoutChanged = box.classList.contains('board') !== board;
+  box.classList.toggle('board', board);
+  $$('[data-view]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === (board ? 'board' : 'list'))));
+  const reset = $('#resetJobFilter');
+  reset.classList.toggle('hidden', filter === 'all');
+  reset.textContent = filter === 'all' ? '' : taskGroups[filter] + ' ×';
+  if (!shown.length && (!board || query)) {
+    box.innerHTML = `<div class="empty-inline">${query ? `没有找到包含「${esc(state.jobQuery)}」的任务` : (!jobs.length ? '粘贴链接并解析后，在这里查看下载任务。' : '当前筛选下没有任务')}</div>`;
     return;
   }
-  if (!shown.length) {
-    box.innerHTML = `<div class="empty-inline">${query ? `没有找到包含「${esc(state.jobQuery)}」的任务` : '当前筛选下没有任务'}</div>`;
-    return;
-  }
-
-  // Incremental in-place DOM patch when card list & structural state are unchanged
-  const existingCards = Array.from(box.children).filter((el) => el.classList && el.classList.contains('job-card'));
-  if (existingCards.length === shown.length && existingCards.length === box.children.length) {
+  const lanes = board ? boardColumns(shown) : null;
+  const ordered = board ? Object.values(lanes).flat() : shown;
+  // Progress updates keep the existing media elements, focus and open details.
+  const existingCards = $$('.job-card', box);
+  if (!layoutChanged && existingCards.length === ordered.length && (ordered.length || box.querySelector('.lane'))) {
     let sameStructure = true;
-    for (let i = 0; i < shown.length; i++) {
-      if (existingCards[i].dataset.id !== shown[i].id || existingCards[i].dataset.structSig !== cardStructSig(shown[i])) {
+    for (let i = 0; i < ordered.length; i++) {
+      if (existingCards[i].dataset.id !== ordered[i].id || existingCards[i].dataset.structSig !== cardStructSig(ordered[i])) {
         sameStructure = false;
         break;
       }
     }
     if (sameStructure) {
-      for (let i = 0; i < shown.length; i++) {
-        if (shown[i].status === 'running') patchRunningCard(existingCards[i], shown[i]);
+      for (let i = 0; i < ordered.length; i++) {
+        if (ordered[i].status === 'running') patchRunningCard(existingCards[i], ordered[i]);
       }
       return;
     }
@@ -1744,7 +1832,7 @@ function renderJobs() {
       }
     }
   }
-  box.innerHTML = shown.map(jobHtml).join('');
+  box.innerHTML = board ? boardHtml(lanes) : shown.map(jobHtml).join('');
   applyDynamicStyles(box);
   openDetails.forEach((jid) => {
     const card = $$('#jobList .job-card').find((c) => c.dataset.id === jid);
@@ -1819,11 +1907,14 @@ function jobHtml(job) {
     : '';
   const barPct = st === 'done' ? 100 : (st === 'running' || st === 'paused') ? pct : 0;
   const sig = cardStructSig(job);
+  const source = job.extractor && state.boot?.platforms?.groups ? findPlatform(job.extractor).name : '';
+  const origin = source || ({ audio: '音频', subs: '字幕', thumb: '封面' })[job.mode] || (job.is_live ? '直播' : '视频');
   return `
   <div class="job-card ${esc(st)}${retrying ? ' retrying' : ''}" data-id="${esc(job.id)}" data-struct-sig="${esc(sig)}">
-    <div class="job-thumb">${safeThumb(job.thumbnail) ? `<img src="${esc(safeThumb(job.thumbnail))}" data-thumb-err="1" alt="">` : ICON.play}</div>
+    <div class="job-thumb">${safeThumb(job.thumbnail) ? `<img src="${esc(safeThumb(job.thumbnail))}" loading="lazy" data-thumb-err="1" alt="">` : ICON.play}</div>
     <div class="job-main">
       <div class="job-top">
+        <span class="job-origin">${ICON.link}${esc(origin)}</span>
         <div class="job-title" title="${esc(job.title)}">${esc(job.title)}</div>
         <div class="job-pct">${pctText}</div>
       </div>
@@ -3104,7 +3195,7 @@ function setUrlMode(mode) {
   const sr = $('#singleRow'); if (sr) sr.classList.toggle('hidden', !single);
   const br = $('#batchRow'); if (br) br.classList.toggle('hidden', single);
   const tip = $('#urlTip'); if (tip) tip.classList.toggle('hidden', !single);
-  const lbl = $('#urlLabel'); if (lbl) lbl.textContent = single ? '视频链接' : '批量链接';
+  $('.url-card').classList.toggle('batch-mode', !single);
   $$('#urlModeSeg button').forEach((b) => b.classList.toggle('active', b.dataset.umode === state.urlMode));
   if (!single) setTimeout(() => { const t = $('#urlBatch'); if (t) t.focus(); }, 60);
 }
@@ -4063,10 +4154,26 @@ function bindJobTools() {
       const b = e.target.closest('button');
       if (!b) return;
       state.jobFilter = b.dataset.jfilter || 'all';
-      $$('#jobFilterSeg button').forEach((x) => x.classList.toggle('active', x === b));
+      if (state.activePage !== 'download') switchPage('download');
+      if (state.jobFilter === 'all') {
+        state.jobQuery = '';
+        $('#jobSearch').value = '';
+      }
       renderJobs();
+      $('#taskBar').scrollIntoView?.({ block: 'start' });
     });
   }
+  $('#resetJobFilter').onclick = () => {
+    state.jobFilter = 'all';
+    renderJobs();
+  };
+  $$('[data-view]').forEach((btn) => {
+    btn.onclick = () => {
+      state.jobView = btn.dataset.view;
+      if (state.jobView === 'board') state.jobFilter = 'all';
+      renderJobs();
+    };
+  });
   const js = $('#jobSearch');
   if (js && !js._boundSearch) {
     js._boundSearch = true;
@@ -4078,10 +4185,25 @@ function bindJobTools() {
   const bar = document.querySelector('.jobs-toolbar');
   if (bar && !bar._boundBulk) {
     bar._boundBulk = true;
+    const menu = bar.querySelector('.bulk-menu');
+    document.addEventListener('pointerdown', (e) => {
+      if (menu.open && !menu.contains(e.target)) menu.open = false;
+    });
+    menu.addEventListener('focusout', (e) => {
+      if (e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false;
+    });
+    menu.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && menu.open) {
+        menu.open = false;
+        menu.querySelector('summary').focus();
+        e.stopPropagation();
+      }
+    });
     bar.addEventListener('click', async (e) => {
     const b = e.target.closest('[data-bulk]');
     if (!b || b.disabled) return;
     let r = null;
+    menu.open = false;
     const ids = visibleJobs().filter(canBulk[b.dataset.bulk]).map((j) => j.id);
     if (!ids.length) return;
     const pausing = b.dataset.bulk === 'pause_all';
@@ -4441,20 +4563,9 @@ function bindExtraSettings() {
 
 
 /* ============================================================
-   Motion & interaction polish: nav indicator, counters, drag&drop,
+   Motion & interaction polish: counters, drag&drop,
    speed sparkline, onboarding guide
    ============================================================ */
-function positionNavIndicator() {
-  const ind = $('#navInd');
-  const act = document.querySelector('.side-group .nav-item.active');
-  if (!ind) return;
-  if (!act) { ind.style.opacity = '0'; return; }
-  ind.style.opacity = '1';
-  ind.style.width = act.offsetWidth + 'px';
-  ind.style.height = act.offsetHeight + 'px';
-  ind.style.transform = `translate(${act.offsetLeft}px, ${act.offsetTop}px)`;
-}
-
 function parseSpeedText(s) {
   const m = String(s || '').match(/([\d.]+)\s*([KMGT]?i?B)\/s/i);
   if (!m) return 0;
