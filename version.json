@@ -1,19 +1,19 @@
 {
-  "version": "1.6.0",
-  "published_at": "2026-12-28",
+  "version": "1.6.1",
+  "published_at": "2026-12-29",
   "notes": [
-    "桌面版作者：HELIX。侧栏左下角常驻作者署名，收起侧栏后仍可见。",
-    "新版下载中心将链接解析和实时下载速度并排显示，左侧可切换常用平台、查看各状态的任务数量。",
-    "「我的任务」可切换看板和列表。点左边的任务状态可筛选，搜索框旁的批量操作仅处理当前筛选结果。",
+    "桌面版作者：HELIX。",
+    "修复抖音短链接和视频页提示 Fresh cookies 后无法继续解析的问题。遇到该提示时，软件会尝试读取同一作品的抖音官方公开分享页，并检查视频源是否可用。",
+    "分享页可用时可直接预览封面、下载视频，画质以分享页为准。无法获取公开资源时可重新粘贴链接或直接登录抖音。",
     "视频号沿用「解析」按钮和回车操作。主动解析时仅将本条公开链接发送给第三方 MTO 和腾讯元宝，服务可能记录链接和 IP。仅用于获准保存的作品。"
   ],
-  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.0/yt-dlp-desktop-update.zip",
-  "update_size": 23669677,
-  "sha256": "aef1df954b27601646f903296f208fca8feed6f8b970b347482e309643da9b87",
-  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.0/yt-dlp-desktop-win64.zip",
-  "full_size": 167951867,
-  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.0/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 129356005,
-  "installer_sha256": "f69aa25ab500f6ff5bf42f10bf00929cf4377313d54ed33cf31592d3c3a41e54",
+  "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.1/yt-dlp-desktop-update.zip",
+  "update_size": 0,
+  "sha256": "",
+  "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.1/yt-dlp-desktop-win64.zip",
+  "full_size": 0,
+  "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.6.1/yt-dlp-desktop-setup-win64.exe",
+  "installer_size": 0,
+  "installer_sha256": "",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }

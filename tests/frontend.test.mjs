@@ -2504,6 +2504,28 @@ await test('board shows every job once, preserves detail and tracks actual aggre
   } finally { Object.assign(T.state, saved); T.renderJobs(); }
 });
 
+await test('Douyin session error opens the right login target and offers a new link or retry', () => {
+  const original = T.state.boot.platforms;
+  const scan = mockApi.browser_login_scan;
+  try {
+    mockApi.browser_login_scan = async () => ({ detected: [], browsers: [] });
+    T.state.boot.platforms = { groups: [{items: [{ name: '抖音', login_url: 'https://www.douyin.com' }]}] };
+    const err = { error_action: 'douyin', error_kind: 'login', login: true, error: '请复制链接' };
+    T.showParseError(err);
+    assert.ok(el('[data-err-action="replace-link"]') && el('[data-err-action="retry"]'));
+    assert.equal(text(el('#btnErrLogin')), '登录抖音');
+    el('#btnErrLogin').click();
+    assert.equal(T.WIZ.platform.name, '抖音');
+    const card = T.jobHtml({ ...err, id: 'demo', status: 'error' });
+    assert.match(card, /登录抖音/);
+    assert.match(card, /重新解析/);
+  } finally {
+    T.closeLoginWizard();
+    T.state.boot.platforms = original;
+    mockApi.browser_login_scan = scan;
+  }
+});
+
 for (const [status, name, extra] of results) {
   console.log(status, name);
   if (extra) console.error(extra);

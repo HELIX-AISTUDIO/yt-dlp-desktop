@@ -799,6 +799,10 @@ function showParseError(res) {
   if (action === 'xhs') {
     btns.push('<button type="button" class="btn primary" data-err-action="replace-link">重新粘贴链接</button>',
       '<button type="button" class="btn ghost" id="btnErrLogin">登录小红书</button>');
+  } else if (action === 'douyin') {
+    btns.push('<button type="button" class="btn primary" id="btnErrLogin">登录抖音</button>',
+      '<button type="button" class="btn ghost" data-err-action="replace-link">重新粘贴链接</button>',
+      '<button type="button" class="btn ghost" data-err-action="retry">重试</button>');
   } else if (login) btns.push('<button type="button" class="btn primary" id="btnErrLogin">一键登录</button>');
   if (action === 'proxy' || action === 'settings' || action === 'output') {
     const lbl = action === 'proxy' ? '去设置代理' : action === 'output' ? '更改保存位置' : '去设置';
@@ -813,7 +817,7 @@ function showParseError(res) {
   box.innerHTML = `<div class="alert-title"><span class="lab">解析失败</span><span>${esc(res.error || '未知错误')}</span>${btns.join('')}</div>` +
     (detail ? detailBlockHtml('alert-detail', summaryLabel, detail, action === 'hongguo' ? ' open' : '') : '');
   box.classList.remove('hidden');
-  const b = $('#btnErrLogin'); if (b) b.onclick = () => openLoginWizard(action === 'xhs' ? '小红书' : undefined);
+  const b = $('#btnErrLogin'); if (b) b.onclick = () => openLoginWizard(action === 'xhs' ? '小红书' : action === 'douyin' ? '抖音' : undefined);
   const replace = box.querySelector('[data-err-action="replace-link"]');
   if (replace) replace.onclick = focusShareInput;
   const hg = box.querySelector('[data-err-action="hongguo-site"]');
@@ -1892,11 +1896,12 @@ function jobHtml(job) {
       actions.push(`<button type="button" class="btn ghost sm danger" data-job-action="cancel" data-id="${esc(job.id)}">停止重试</button>`);
     }
     if (job.error_action === 'xhs') actions.push(`<button type="button" class="btn ghost sm" data-job-action="replace-link" data-id="${esc(job.id)}">重贴链接</button>`);
+    else if (job.error_action === 'douyin') actions.push(`<button type="button" class="btn ghost sm" data-job-action="login-douyin" data-id="${esc(job.id)}">登录抖音</button>`);
     else if (job.error_action === 'login') actions.push(`<button type="button" class="btn ghost sm" data-job-action="login" data-id="${esc(job.id)}">去登录</button>`);
     else if (job.error_action === 'output') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="output" data-id="${esc(job.id)}">更改保存位置</button>`);
     else if (job.error_action === 'settings') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-id="${esc(job.id)}">去设置</button>`);
     else if (job.error_action === 'proxy') actions.push(`<button type="button" class="btn ghost sm" data-job-action="settings" data-focus="proxy" data-id="${esc(job.id)}">去设置代理</button>`);
-    if (job.error_action === 'channel') actions.push(`<button type="button" class="btn primary sm" data-job-action="reparse" data-id="${esc(job.id)}">重新解析</button>`);
+    if (job.error_action === 'channel' || job.error_action === 'douyin') actions.push(`<button type="button" class="btn primary sm" data-job-action="reparse" data-id="${esc(job.id)}">重新解析</button>`);
     else actions.push(`<button type="button" class="btn primary sm" data-job-action="resume" data-id="${esc(job.id)}">重试</button>`);
   }
   if (st === 'done' || st === 'error' || st === 'canceled') {
@@ -2022,11 +2027,13 @@ function bindDownload() {
         focusShareInput();
       } else if (action === 'reparse') {
         const job = state.jobs.find((j) => j.id === id);
-        if (job && channelShare(job.url)) {
+        if (job && (channelShare(job.url) || job.error_action === 'douyin')) {
           setUrlMode('single'); $('#urlInput').value = job.url;
           await doParse(channelShare(job.url));
           $('#singleRow').scrollIntoView?.({ block: 'center' });
         }
+      } else if (action === 'login-douyin') {
+        openLoginWizard('抖音');
       } else if (action === 'login') {
         openLoginWizard();
       } else if (action === 'settings') {

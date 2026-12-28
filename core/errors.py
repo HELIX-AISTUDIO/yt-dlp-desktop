@@ -7,6 +7,8 @@ import os
 import re
 from pathlib import Path
 
+from core import douyin
+
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:[^=&\s\"']*?(?:token|sign|sig|key|auth|expire|credential|session|jwt|"
     r"secret|password|passwd|pwd|vd_source|ssig|stoken|ticket|nonce|cookie)[^=&\s\"']*)=)[^&\s\"']+"
@@ -216,6 +218,7 @@ ERROR_HINTS = [
 ]
 
 LOGIN_ERROR_KEYS = (
+    "fresh cookies",
     "sign in to confirm", "please sign in", "login required", "sign in if you", "you need to log in",
     "not a bot", "private video", "this video is private", "members-only", "members only",
     "could not copy chrome cookie database", "failed to decrypt",
@@ -257,6 +260,8 @@ def classify_error(text):
         kind, action = "disk", "output"
     elif any(k in low for k in ("this live event will begin", "premieres in", "is not yet available")):
         kind, action = "live", "retry"
+    elif douyin.FRESH.search(raw):
+        friendly, kind, action = douyin.GUIDE, "login", "douyin"
     elif any(k in low for k in LOGIN_ERROR_KEYS):
         kind, action = "login", "login"
     elif any(k in low for k in ("http error 403", "http error 401")):

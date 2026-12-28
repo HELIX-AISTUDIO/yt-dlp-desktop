@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import app
-from core import channels, choices, xhs
+from core import channels, choices, douyin, xhs
 
 
 @pytest.fixture
@@ -22,6 +22,117 @@ def downloads(dummy_api, monkeypatch):
     dummy_api._channel_sources = {}
     dummy_api._manager = app.DownloadManager(dummy_api)
     return dummy_api
+
+
+DY_ID = "7" * 19
+DY_SHARE = "https://v.douyin.com/fake-Link_1/"
+DY_PAGE = "https://www.douyin.com/video/" + DY_ID
+DY_ERROR = f"ERROR: [Douyin] {DY_ID}: Fresh cookies (not necessarily logged in) are needed"
+
+
+def _douyin_page(work_id=DY_ID, **extra):
+    item = {"aweme_id": work_id, "desc": "demo", "video": {
+        "duration": 2500, "width": 2160, "height": 3840,
+        "play_addr": {"url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=test"]},
+        "cover": {"url_list": ["https://p1.douyinpic.com/test?sign=cover-private"]},
+    }, **extra}
+    data = {"loaderData": {"video_layout": None, "video_(id)/page": {"videoInfoRes": {
+        "item_list": [{"aweme_id": "other", "desc": "wrong video"}, item]}}}}
+    return ("<script>window._ROUTER_DATA = " + json.dumps(data) + ";</script>").encode()
+
+
+@pytest.mark.parametrize("url", [DY_SHARE, DY_PAGE + "?from=feed"])
+def test_douyin_fresh_cookie_public_video_to_download(downloads, monkeypatch, api_env, url):
+    from email.message import Message
+
+    sent = []
+    cdn = "https://v1.douyinvod.com/media-private/play.mp4"
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (1, DY_ERROR))
+    downloads._settings.update(proxy="http://127.0.0.1:11111")
+
+    def send(req, timeout):
+        assert not req.has_header("Cookie") and not req.has_header("Authorization")
+        sent.append(req.full_url)
+        if len(sent) == 1:
+            assert req.full_url == douyin.SHARE_ROOT + "share/video/" + DY_ID + "/"
+            r = io.BytesIO(_douyin_page())
+            r.geturl = lambda: req.full_url
+        else:
+            assert req.get_header("Range") == "bytes=0-0" and req.full_url.startswith("https://aweme.snssdk.com/")
+            r = io.BytesIO()
+            r.geturl = lambda: cdn
+            r.status = 206
+            r.headers = Message()
+            r.headers["Content-Type"] = "video/mp4"
+            r.headers["Content-Range"] = "bytes 0-0/123456"
+        return r
+
+    def opener(proxy, redirect):
+        assert proxy.proxies["https"] == downloads._settings["proxy"]
+        return SimpleNamespace(open=send)
+
+    monkeypatch.setattr(douyin.urllib.request, "build_opener", opener)
+    result = downloads.parse_url(url)
+    assert result["ok"] and result["title"] == "demo" and result["duration"] == 2.5
+    assert result["url"] == DY_PAGE and result["media_id"] == DY_ID
+    assert result["thumbnail"].startswith("https://p1.douyinpic.com/")
+    assert result["qualities"][0]["size"] == 123456 and "3840p" not in str(result)
+    assert len(sent) == 2 and cdn not in str(result) and not result["login_hint"]
+    spec = dict(result, mode="video", selector=result["qualities"][0]["selector"])
+    job = downloads._manager.jobs[downloads.start_downloads([spec])["ids"][0]]
+    cmd = downloads.build_download_cmd(job)
+    assert cmd[-2:] == ["--load-info-json", "-"] and "--cookies" not in cmd
+    assert job["_resolved_info"]["formats"][0]["url"] == cdn
+    assert "private" not in (api_env / "jobs.json").read_text("utf8")
+    assert cdn not in str(downloads.poll())
+    assert not downloads.start_downloads([dict(spec, media_id="other")])["ok"]
+    saved = downloads._resolved_sources[result["note_ref"]]
+    downloads._resolved_sources[result["note_ref"]] = (0, *saved[1:])
+    assert not downloads.start_downloads([spec])["ok"]
+
+
+def test_douyin_restricted_mismatched_and_nonvideo_pages(downloads, monkeypatch):
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (1, DY_ERROR))
+    for page in (_douyin_page(work_id="wrong"), _douyin_page(images=[{}]), _douyin_page(is_private=True),
+                 _douyin_page(video_control={"allow_download": False}), _douyin_page(video={"has_drm": True}),
+                 _douyin_page(video={"play_addr": {"url_list": ["https://v.douyinvod.com.example.test/media"]}}),
+                 b"<html>login</html>", b"window._ROUTER_DATA = {"):
+        def send(req, timeout):
+            assert req.full_url.startswith(douyin.SHARE_ROOT)
+            r = io.BytesIO(page)
+            r.geturl = lambda: req.full_url
+            return r
+
+        monkeypatch.setattr(douyin.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=send))
+        result = downloads.parse_url(DY_SHARE)
+        assert not result["ok"] and result["error_action"] == "douyin" and result["login"]
+        assert "复制链接" in result["error"] and "Fresh cookies" in result["detail"]
+
+
+def test_douyin_only_exact_cookie_failure_for_supported_video(downloads, monkeypatch):
+    monkeypatch.setattr(douyin, "public_info", lambda *a: pytest.fail("unexpected public request"))
+    for url in ("https://v.douyin.com.example.org/foo/", "https://www.douyin.com/live/123",
+                "https://www.douyin.com/video/" + "2" * 19, "https://other.example/share"):
+        assert not douyin.fallback_id(url, DY_ERROR)
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (1, "HTTP Error 429: Too Many Requests"))
+    assert downloads.parse_url(DY_SHARE)["error_kind"] == "rate"
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (0, json.dumps({
+        "title": "native", "extractor_key": "Douyin", "id": DY_ID, "webpage_url": DY_PAGE,
+    })))
+    result = downloads.parse_url(DY_SHARE)
+    assert result["title"] == "native" and not result["note_ref"]
+
+
+def test_douyin_cancel_during_public_lookup(downloads, monkeypatch):
+    monkeypatch.setattr(app, "run_capture", lambda *a, **k: (1, DY_ERROR))
+
+    def lookup(key, proxy, cancelled):
+        downloads.cancel_parse("stop")
+        assert cancelled()
+        return None
+
+    monkeypatch.setattr(douyin, "public_info", lookup)
+    assert downloads.parse_url(DY_SHARE, "stop")["cancelled"]
 
 
 NOTE = "a" * 24
@@ -44,15 +155,15 @@ def test_xhs_download_reuses_parsed_720p_without_second_extraction(downloads, mo
     job = downloads._manager.jobs[downloads.start_downloads([item])["ids"][0]]
     cmd = downloads.build_download_cmd(job)
     assert cmd[-2:] == ["--load-info-json", "-"] and "--cookies" not in cmd
-    assert job["_xhs_info"]["formats"][0]["url"] == MEDIA and "Cookie" not in str(job["_xhs_info"])
+    assert job["_resolved_info"]["formats"][0]["url"] == MEDIA and "Cookie" not in str(job["_resolved_info"])
     assert "private" not in (api_env / "jobs.json").read_text("utf8")
     assert "private" not in json.dumps(downloads._manager.snapshot())
-    job.pop("_xhs_info")
+    job.pop("_resolved_info")
     assert downloads.build_download_cmd(job)[-1] == SHARE
     for changes in ({"media_id": "b"*24}, {"url": SHARE + "&source=2"}, {"note_ref": "unknown"}):
-        other = dict(item, skip_existing=False, _xhs_info={"untrusted": True}, **changes)
+        other = dict(item, skip_existing=False, _resolved_info={"untrusted": True}, **changes)
         task = downloads._manager.jobs[downloads.start_downloads([other])["ids"][0]]
-        assert "_xhs_info" not in task
+        assert "_resolved_info" not in task
 
 
 def test_xhs_short_link_reads_only_the_requested_public_note(downloads, monkeypatch):
@@ -72,7 +183,7 @@ def test_xhs_short_link_reads_only_the_requested_public_note(downloads, monkeypa
     monkeypatch.setattr(xhs.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=send))
     parsed = downloads.parse_url(short)
     assert parsed["title"] == "ok" and parsed["qualities"][0]["height"] == 720
-    assert downloads._xhs_sources[parsed["note_ref"]][2]["formats"][0]["url"] == MEDIA
+    assert downloads._resolved_sources[parsed["note_ref"]][2]["formats"][0]["url"] == MEDIA
     assert not xhs.read_note(page + '<meta property="og:video" content="' + MEDIA + '">', 'b'*24)[0]
 
 

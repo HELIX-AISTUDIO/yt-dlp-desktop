@@ -35,7 +35,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from core import channels, choices, xhs
+from core import channels, choices, douyin, xhs
 
 from core.errors import (
     ANSI_RE,
@@ -94,7 +94,7 @@ from core.auth import (
 )
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -1303,6 +1303,8 @@ class DownloadManager:
                         self._remember_share(j, original)
                     if j.get("status") == "error" and "no video formats found" in str(j.get("detail")).lower():
                         j.update(error=xhs.NO_SOURCE, error_kind="format", error_action="xhs")
+                if j.get("status") == "error" and douyin.fallback_id(j["url"], str(j.get("detail"))):
+                    j.update(error=douyin.GUIDE, error_kind="login", error_action="douyin")
                 if channels.share_url(j.get("url")) and j.get("status") in ("queued", "running", "paused", "error"):
                     j.update(status="error", error="临时地址已过期，请点「重新解析」。", error_kind="channel",
                              error_action="channel", stage="", detail="", speed="", eta="")
@@ -1356,6 +1358,8 @@ class DownloadManager:
         try:
             items = self._public_jobs_locked(60)
             for item in items:
+                if item.get("douyin_public"):
+                    item["thumbnail"] = ""
                 protected = self.jobs[item["id"]].get("_protected_share")
                 if protected and item["status"] not in ("done", "canceled"):
                     item["_protected_share"] = protected
@@ -1504,8 +1508,10 @@ class DownloadManager:
                 job["stage"] = datetime.fromtimestamp(job["scheduled_at"]).strftime("预约录制 · %m-%d %H:%M")
             if spec.get("_channel_info"):
                 job["_channel_info"] = spec["_channel_info"]
-            if spec.get("_xhs_info"):
-                job["_xhs_info"] = spec["_xhs_info"]
+            if spec.get("_resolved_info"):
+                job["_resolved_info"] = spec["_resolved_info"]
+                if spec["_resolved_info"].get("extractor_key") == "Douyin":
+                    job["douyin_public"] = True
             if xhs.is_share(url):
                 self._remember_share(job, url)
             settings = getattr(getattr(self, "api", None), "_settings", {}) or {}
@@ -1817,7 +1823,7 @@ class DownloadManager:
         audio_state = ""
         channel = channels.share_url(job.get("url"))
         channel_info = job.get("_channel_info") if channel else None
-        input_info = channel_info or job.get("_xhs_info")
+        input_info = channel_info or job.get("_resolved_info")
         try:
             with self.lock:
                 if self.jobs.get(jid) is not job or job.get("status") != "queued" or job.get("_remove") or job.get("_cancel"):
@@ -1850,6 +1856,18 @@ class DownloadManager:
                 except Exception:  # noqa: BLE001
                     pass
                 return
+            # Resumed jobs keep only the canonical public page, never the signed CDN address.
+            if (not input_info and job.get("douyin_public") and job.get("media_id")
+                    and douyin.video_id(job["url"]) == job["media_id"]):
+                proxy = "" if job.get("_direct") else self.api._effective_proxy(url=job["url"])
+                refreshed = douyin.public_info(job["media_id"], proxy, lambda: bool(
+                    job.get("_remove") or job.get("_cancel") or job.get("_pause")))
+                with self.lock:
+                    if self.jobs.get(jid) is not job or job.get("status") != "queued":
+                        return
+                    if refreshed:
+                        input_info = job["_resolved_info"] = refreshed
+                        job["thumbnail"] = refreshed.get("thumbnail", "")
             for attempt_no in range(2):
                 if attempt_no > 0:
                     with self.lock:
@@ -2068,7 +2086,7 @@ class DownloadManager:
                 elif rc == 0:
                     if sidecar:
                         job["filepath"] = sidecar
-                    job.pop("_xhs_info", None)
+                    job.pop("_resolved_info", None)
                     job["status"] = "done"
                     job["percent"] = 100.0
                     job["stage"] = ""
@@ -2120,9 +2138,16 @@ class DownloadManager:
                         if can_fb:
                             job["_direct"] = True
                             proxy_fallback = True
-                    if job.get("_xhs_info") and cls["kind"] in ("forbidden", "notfound", "format"):
+                    if (job.get("douyin_public") and job.get("_resolved_info")
+                            and cls["kind"] in ("forbidden", "notfound", "format")):
+                        job.pop("_resolved_info", None)
+                        retry_delay = 1 if auto and attempts == 0 else 0
+                        job.update(status="error", error="抖音分享页的视频地址暂不可用，请重新解析或登录抖音后重试。",
+                                   retrying=bool(retry_delay), error_action="" if retry_delay else "douyin",
+                                   stage="正在刷新抖音视频地址…" if retry_delay else "")
+                    elif job.get("_resolved_info") and cls["kind"] in ("forbidden", "notfound", "format"):
                         # The CDN address expired. The next attempt may only refresh the original share once.
-                        job.pop("_xhs_info", None)
+                        job.pop("_resolved_info", None)
                         retry_delay = 1 if auto else 0
                         job.update(status="error", error="小红书视频地址暂不可用，请重新解析完整分享链接。",
                                    retrying=bool(auto), error_action="" if auto else "xhs",
@@ -3615,7 +3640,7 @@ class Api:
         self._parse_procs = {}
         self._parse_cancelled = set()
         self._channel_sources = {}
-        self._xhs_sources = {}
+        self._resolved_sources = {}
         self._settings = load_settings()
         self._env_probe_lock = threading.Lock()
         self._env_probe_done = False
@@ -3964,7 +3989,7 @@ class Api:
         template = variant_template(template, mode, sections, s.get("audio_format"), editing=job.get("editing"),
                                     chapter=job.get("chapter"), duplicate=job.get("copy_suffix"), preset=preset)
         channel = bool(job.get("_channel_info"))
-        resolved_note = bool(job.get("_xhs_info"))
+        resolved_note = bool(job.get("_resolved_info"))
         args = [
             str(YTDLP), "--ignore-config", "--encoding", "utf-8",
             "--newline", "--progress", "--no-simulate",
@@ -4784,6 +4809,7 @@ class Api:
             with self._parse_lock:
                 cancelled = token in self._parse_cancelled
         if (not isinstance(info, dict) and used_proxy and not cancelled and not direct_first
+                and not douyin.fallback_id(url, text)
                 and not (xhs.is_share(url) and "no video formats found" in text.lower())):
             can_fb = False
             try:
@@ -4797,6 +4823,17 @@ class Api:
                 if token:
                     with self._parse_lock:
                         cancelled = token in self._parse_cancelled
+        def _cancelled():
+            with self._parse_lock:
+                return bool(token and token in self._parse_cancelled)
+
+        public_video = None
+        if not cancelled and not isinstance(info, dict) and (work_id := douyin.fallback_id(url, text)):
+            proxy = net[net.index("--proxy") + 1] if "--proxy" in net else ""
+            public_video = douyin.public_info(work_id, proxy, _cancelled)
+            if public_video:
+                info = public_video
+                url = f"https://www.douyin.com/video/{work_id}"
         note_reason = ""
         if not cancelled and xhs.is_share(url):
             empty = isinstance(info, dict) and not any(info.get(k) for k in ("formats", "url", "entries"))
@@ -4833,7 +4870,7 @@ class Api:
                     "error_kind": kind, "error_action": action}
         if info.get("_type") in ("playlist", "multi_video"):
             return self._parse_playlist(info, url, requested)
-        return self._parse_video(info, url)
+        return self._parse_video(info, url, public_douyin=bool(public_video))
 
     def _parse_playlist(self, info, url, requested=None):
         entries = []
@@ -4888,28 +4925,33 @@ class Api:
             "extractor": info.get("extractor_key") or info.get("extractor") or "",
         }
 
-    def _parse_video(self, info, url):
+    def _parse_video(self, info, url, *, public_douyin=False):
         ext_key = info.get("extractor_key") or info.get("extractor") or ""
         s = self._settings
         note_ref = ""
-        resolved = xhs.reusable_info(info, url)
+        resolved = info if public_douyin else xhs.reusable_info(info, url)
         if resolved:
             note_ref = uuid.uuid4().hex
             with self._parse_lock:
-                if not hasattr(self, "_xhs_sources"):
-                    self._xhs_sources = {}
+                if not hasattr(self, "_resolved_sources"):
+                    self._resolved_sources = {}
                 now = time.monotonic()
-                for k in list(self._xhs_sources):
-                    if self._xhs_sources[k][0] <= now:
-                        del self._xhs_sources[k]
-                if len(self._xhs_sources) >= 64:
-                    self._xhs_sources.pop(next(iter(self._xhs_sources)))
-                self._xhs_sources[note_ref] = (now + 1800, url, resolved)
+                for k in list(self._resolved_sources):
+                    if self._resolved_sources[k][0] <= now:
+                        del self._resolved_sources[k]
+                if len(self._resolved_sources) >= 64:
+                    self._resolved_sources.pop(next(iter(self._resolved_sources)))
+                self._resolved_sources[note_ref] = (now + 1800, url, resolved)
         qualities = build_qualities(info)
+        if public_douyin:
+            # The page gives the original frame size, not necessarily that of the public rendition.
+            size = info["formats"][0].get("filesize", 0)
+            label = "分享页视频 · MP4" + (" · ≈" + human_size(size) if size else "")
+            qualities = [{"id": "auto", "height": 0, "selector": "b", "label": label, "size": size}]
         # Login is only suggested for platforms that need it to unlock their highest quality.
         hint_plat = self._login_platform_for_extractor(ext_key)
         login_hint = False
-        if hint_plat:
+        if hint_plat and not public_douyin:
             logged = self._logged_in_platforms() if s.get("cookie_mode") != "none" else set()
             if hint_plat.get("name") not in logged:
                 gate = LOGIN_QUALITY_GATE.get(hint_plat.get("name"), 0)
@@ -4954,13 +4996,18 @@ class Api:
                 continue
             it = dict(it)
             it.pop("_channel_info", None)
-            it.pop("_xhs_info", None)
-            if it.get("note_ref") and xhs.is_share(it["url"]) and not it.get("is_live") and it.get("mode") != "subs":
+            it.pop("_resolved_info", None)
+            public_id = douyin.video_id(it["url"])
+            if it.get("note_ref") and (public_id or xhs.is_share(it["url"])) and not it.get("is_live") and it.get("mode") != "subs":
                 with self._parse_lock:
-                    cached = getattr(self, "_xhs_sources", {}).get(str(it["note_ref"]))
+                    cached = getattr(self, "_resolved_sources", {}).get(str(it["note_ref"]))
                 if (cached and cached[0] > time.monotonic() and cached[1] == it["url"]
                         and cached[2]["id"] == it.get("media_id")):
-                    it["_xhs_info"] = cached[2]
+                    it["_resolved_info"] = cached[2]
+                    if public_id:
+                        it["thumbnail"] = cached[2].get("thumbnail", "")
+                elif public_id:
+                    return {"ok": False, "error": "抖音视频地址已失效，请重新解析后下载。"}
             if it.get("wait_live"):
                 try:
                     it["scheduled_at"] = choices.schedule_time(it.get("scheduled_at"))
