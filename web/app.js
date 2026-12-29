@@ -534,6 +534,12 @@ function switchPage(page) {
   }
 }
 function bindNav() {
+  $('#btnStar').onclick = async () => {
+    try {
+      if (await api('open_url', 'https://github.com/HELIX-AISTUDIO/yt-dlp-desktop')) return;
+    } catch (_) { /* show the same fallback for a failed bridge call */ }
+    toast('无法打开 GitHub，请检查默认浏览器', 'warn');
+  };
   $$('.nav-item').forEach((b) => { b.onclick = () => {
     if (b.dataset.page === 'platforms' && state.platformFilter) setFilter('', 'nav');
     if (b.dataset.page === 'download' && state.jobFilter !== 'all') {
@@ -1555,6 +1561,11 @@ async function pollOnce() {
     const snap = await api('poll');
     if (request < latestPoll) return;
     latestPoll = request;
+    if (typeof snap?.floating_enabled === 'boolean' && !pendingSaves.has('floating_enabled')
+        && snap.floating_enabled !== state.settings.floating_enabled) {
+      state.settings.floating_enabled = snap.floating_enabled;
+      renderEdgeSwitch();
+    }
     const jobs = (snap && snap.jobs) || [];
     const json = JSON.stringify(jobs);
     if (json !== state.jobsJson) {
@@ -1788,6 +1799,8 @@ function renderJobs() {
   renderOverview(jobs);
   updateBulkButtons(shown);
   const board = state.jobView === 'board' && filter === 'all';
+  const taskView = board ? 'board' : filter;
+  if (box.dataset.taskView !== taskView) box.dataset.taskView = taskView;
   const layoutChanged = box.classList.contains('board') !== board;
   box.classList.toggle('board', board);
   $$('[data-view]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === (board ? 'board' : 'list'))));
@@ -2082,6 +2095,13 @@ async function setSetting(key, value, opts = {}) {
   return ok;
 }
 
+function renderEdgeSwitch() {
+  const on = state.settings.floating_enabled !== false;
+  $('#setFloating').checked = on;
+  $('#btnEdge').setAttribute('aria-pressed', String(on));
+  $('#btnEdge').title = (on ? '关闭' : '开启') + '单条下载悬浮窗';
+}
+
 function applySettingsToUI(changed, submitted) {
   const s = state.settings || {};
   const setVal = (key, id, v) => {
@@ -2119,9 +2139,17 @@ function applySettingsToUI(changed, submitted) {
   setChk('autostart', '#setAutostart', !!(state.boot && state.boot.autostart_enabled));
   setChk('auto_check_update', '#setAutoUpdate', s.auto_check_update !== false);
   setChk('clipboard_watch', '#setClipboardWatch', s.clipboard_watch !== false);
+  if (!changed || changed === 'floating_enabled') renderEdgeSwitch();
 }
 
 function bindSettings() {
+  const toggleEdge = async (on) => {
+    const saving = setSetting('floating_enabled', on, { silent: true });
+    renderEdgeSwitch();
+    if (await saving) toast(on ? '已开启悬浮窗，右键可查看更多操作' : '已关闭悬浮窗', 'ok');
+  };
+  $('#setFloating').onchange = (e) => toggleEdge(e.target.checked);
+  $('#btnEdge').onclick = () => toggleEdge(state.settings.floating_enabled === false);
   $('#btnChooseDir').onclick = async () => {
     let dir = '';
     try { dir = await api('choose_folder'); } catch (e) { toast('选择文件夹失败：' + e, 'err'); return; }
@@ -3196,6 +3224,9 @@ function bindPlatforms() {
    URL modes: single link / batch paste
    ============================================================ */
 function setUrlMode(mode) {
+  const previous = state.urlMode;
+  const overview = $('.download-overview');
+  const oldHeight = previous !== mode && overview?.offsetHeight;
   state.urlMode = mode === 'batch' ? 'batch' : 'single';
   syncUrlField();
   const single = state.urlMode === 'single';
@@ -3204,7 +3235,15 @@ function setUrlMode(mode) {
   const tip = $('#urlTip'); if (tip) tip.classList.toggle('hidden', !single);
   $('.url-card').classList.toggle('batch-mode', !single);
   $$('#urlModeSeg button').forEach((b) => b.classList.toggle('active', b.dataset.umode === state.urlMode));
-  if (!single) setTimeout(() => { const t = $('#urlBatch'); if (t) t.focus(); }, 60);
+  if (oldHeight && overview.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    overview.getAnimations().filter(a => a.id === 'link-height').forEach(a => a.cancel());
+    const height = overview.offsetHeight;
+    if (height !== oldHeight) {
+      overview.animate([{ height: oldHeight + 'px', overflow: 'clip' }, { height: height + 'px', overflow: 'clip' }],
+        { id: 'link-height', duration: 210, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    }
+  }
+  if (!single) setTimeout(() => { if (state.urlMode === 'batch') $('#urlBatch')?.focus(); }, 60);
 }
 
 function bindUrlModes() {
@@ -4153,6 +4192,18 @@ function bindUpdateUI() {
    v2.3.0 additions: job tools, close modal, settings extras,
    login profiles / health, shortcuts helpers
    ============================================================ */
+function changeJobView() {
+  const box = $('#jobList');
+  const animate = box.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const first = animate && box.dataset.taskView;
+  renderJobs();
+  if (animate && box.dataset.taskView !== first) {
+    box.getAnimations().filter(a => a.id === 'view-change').forEach(a => a.cancel());
+    box.animate([{ opacity: .55, transform: 'translateY(5px)' }, { opacity: 1, transform: 'none' }],
+      { id: 'view-change', duration: 180, easing: 'cubic-bezier(.2,.8,.2,1)' });
+  }
+}
+
 function bindJobTools() {
   const seg = $('#jobFilterSeg');
   if (seg && !seg._boundFilter) {
@@ -4166,19 +4217,19 @@ function bindJobTools() {
         state.jobQuery = '';
         $('#jobSearch').value = '';
       }
-      renderJobs();
+      changeJobView();
       $('#taskBar').scrollIntoView?.({ block: 'start' });
     });
   }
   $('#resetJobFilter').onclick = () => {
     state.jobFilter = 'all';
-    renderJobs();
+    changeJobView();
   };
   $$('[data-view]').forEach((btn) => {
     btn.onclick = () => {
       state.jobView = btn.dataset.view;
       if (state.jobView === 'board') state.jobFilter = 'all';
-      renderJobs();
+      changeJobView();
     };
   });
   const js = $('#jobSearch');

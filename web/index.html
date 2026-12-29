@@ -55,7 +55,11 @@
       </button>
       <div class="side-foot" id="sideFoot"></div>
     </div>
-    <div class="signature" aria-label="作者：HELIX"><span>作者：</span><strong>HELIX</strong><span id="sideVersion"></span></div>
+    <div class="signature" aria-label="作者：HELIX"><span>作者：</span><strong>HELIX</strong>
+      <button type="button" id="btnStar" title="打开 GitHub 项目页，点击 Star 支持作者" aria-label="在 GitHub 上为 HELIX 的项目打星">
+        <svg viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" fill="none" stroke-linejoin="round" stroke-width="1.75"><path d="m12 2.8 2.86 5.92 6.57.9-4.78 4.56 1.18 6.52L12 17.55 6.17 20.7l1.18-6.52-4.78-4.56 6.57-.9Z"/></svg><span>Star</span>
+      </button>
+      <span id="sideVersion"></span></div>
   </aside>
 
   <main class="main" id="main">
@@ -66,6 +70,9 @@
         <span id="crumbText">下载中心</span>
       </div>
       <div class="topbar-right">
+        <button class="icon-ghost" id="btnEdge" title="单条下载悬浮窗" aria-label="单条下载悬浮窗" aria-pressed="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5.5" width="20" height="13" rx="6.5"/><circle cx="15.5" cy="12" r="3.5" fill="currentColor" stroke="none"/><path d="M6 12h2"/></svg>
+        </button>
         <button class="icon-ghost" id="btnHelp" title="快速上手 / 使用引导">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.6 2.2c-.8.5-1.2 1-1.2 1.9"/><circle cx="12" cy="17" r=".7" fill="currentColor" stroke="none"/></svg>
         </button>
@@ -323,17 +330,19 @@
             <label class="check"><input type="checkbox" id="setEmbedSubs"><span>字幕内嵌（需同时下载字幕）</span></label>
             <label class="check"><input type="checkbox" id="setEmbedThumb"><span>音频内嵌封面</span></label>
             <label class="check"><input type="checkbox" id="setAutoRetry"><span>失败自动重试 2 次</span></label>
-            <label class="check"><input type="checkbox" id="setClipboardWatch"><span>前台自动识别剪贴板视频链接</span></label>
+            <label class="check"><input type="checkbox" id="setClipboardWatch"><span>识别剪贴板视频链接（主窗口前台或悬浮窗展开）</span></label>
           </div>
         </div>
 
         <div class="card">
           <div class="card-title">系统集成</div>
           <div class="form-grid">
+            <label class="check"><input type="checkbox" id="setFloating"><span>单条下载悬浮窗</span></label>
             <label class="check"><input type="checkbox" id="setAutostart"><span>开机自动启动</span></label>
             <label class="check"><input type="checkbox" id="setAutoUpdate"><span>自动检查更新</span></label>
           </div>
           <div class="tools-row">
+            <div class="hint-inline edge-note">拖动圆球可吸附到屏幕两侧，右键菜单可关闭悬浮窗。主窗口收起后，鼠标悬停展开才读取剪贴板，点击下载才解析。视频号需再次确认发送。关闭剪贴板识别可停用读取。</div>
             <button class="btn ghost sm" id="btnCleanCache">清理缓存</button>
             <button class="btn ghost sm" id="btnClipReset">恢复剪贴板提醒</button>
             <button class="btn ghost sm" id="btnExportSettings">导出设置</button>
@@ -350,7 +359,7 @@
           <div class="upd-block">
             <div class="upd-row">
               <div class="upd-info">
-                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.6.1</span></div>
+                <div class="upd-name">yt-dlp 桌面版 <span class="tag mute" id="appVerTag">v1.7.0</span></div>
                 <div class="upd-sub" id="appUpdateStatus">自动检查更新</div>
               </div>
               <div class="upd-actions">
@@ -442,7 +451,7 @@
         <div id="welcomeEnv" class="env-list"></div>
       </div></div>
       <div class="guide-step"><span class="guide-n">2</span><div><div class="guide-t">粘贴链接，或拖入整页文本</div></div></div>
-      <div class="guide-step"><span class="guide-n">3</span><div><div class="guide-t">复制链接切回窗口，自动询问下载</div><div class="guide-d">仅窗口在前台时生效</div></div></div>
+      <div class="guide-step"><span class="guide-n">3</span><div><div class="guide-t">复制视频链接，悬停展开桌面圆球</div><div class="guide-d">点下载键处理单条视频，右键可关闭。切回主窗口也会提示解析。</div></div></div>
       <div class="guide-step"><span class="guide-n">4</span><div><div class="guide-t">解析 → 选清晰度 → 下载</div></div></div>
     </div>
     <div class="welcome-keys"><kbd>Ctrl</kbd>+<kbd>V</kbd> 解析剪贴板 · <kbd>Ctrl</kbd>+<kbd>1/2/3</kbd> 切页 · <kbd>Ctrl</kbd>+<kbd>B</kbd> 批量 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> 文件夹</div>

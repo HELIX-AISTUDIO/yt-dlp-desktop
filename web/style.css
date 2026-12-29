@@ -14,7 +14,7 @@ body[data-theme="dark"] {
   --side-end: #111116;
   --well: #141418;
   --branch: #45454b;
-  --signal: #ff773d;
+  --signal: #f1f1f1;
   --selected: #26262c;
   --card: #0b0b0c;
   --card-2: #101011;
@@ -75,7 +75,7 @@ body[data-theme="light"] {
   --branch: #dadade;
   --well: #f7f7fa;
   --selected: #ebebef;
-  --signal: #f55515;
+  --signal: #171717;
   --card: #ffffff;
   --card-2: #fafbfc;
   --card-hi: #f3f3f6;
@@ -1137,4 +1137,72 @@ button:focus-visible, .link-btn:focus-visible, .hint-chip:focus-visible, .nav-it
   .speed-number { margin: 0; }
   .speed-number strong { font-size: 24px; }
   #jobList.board { grid-template-columns: 1fr; }
+}
+
+#btnStar { display:inline-flex; align-items:center; justify-content:center; gap:4px; margin-left:9px; padding:0 7px;
+  height:25px; font-size:12px; color:var(--text); background:var(--card); border:1px solid var(--line-2);
+  border-radius:6px; box-shadow:0 1px 2px #1111; cursor:pointer; }
+#btnStar svg { width:14px; height:14px; }
+#btnStar:is(:hover,:focus-visible) svg { color:var(--text); fill:currentColor; }
+#btnEdge[aria-pressed=true] { color:var(--text); background:color-mix(in srgb,var(--signal) 10%,transparent); }
+#btnEdge[aria-pressed=true] circle { fill:var(--signal); }
+.edge-note { flex-basis:100%; line-height:1.6; }
+@media(max-width:1120px) { .signature { padding-inline:4px; } #btnStar { margin-left:6px; padding-inline:5px; } }
+body[data-side="collapsed"] .signature { height:83px; }
+body[data-side="collapsed"] #btnStar { margin:4px 0 0; }
+body[data-side="collapsed"] #btnStar span { display:none; }
+
+/* Keep background polling still. Only user actions move the surrounding interface. */
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar { transition: width .235s var(--ease); }
+  .side-top, .side-bottom, .side-scroll { transition: padding-inline .235s var(--ease); }
+  .brand-name, .signature { white-space: nowrap; }
+  .sidebar :is(.nav-item, .hint-chip, .st-row, .side-foot-btn, summary, [data-jfilter]),
+  .view-choice button, .bulk-menu summary, #btnStar, #resetJobFilter {
+    transition: background-color .14s ease, color .14s ease, scale .14s var(--ease);
+  }
+  .sidebar :is(button, summary):active, .key-btn:active, .seg button:active,
+  .view-choice button:active, .bulk-menu summary:active, #resetJobFilter:active { scale: .966; }
+  .sidebar :is(.ni,.logo-img,.fold,.p-dot), #btnStar svg, .url-ic, #btnEdge circle {
+    transition: transform .21s var(--ease), color .16s, fill .16s, translate .21s var(--ease);
+  }
+  #btnEdge[aria-pressed=false] circle { translate: -7px 0; }
+  #btnStar:hover svg { transform: rotate(-12deg) scale(1.09); }
+  .side-tree[open] > div, .bulk-menu[open] .jobs-bulk { animation: revealTools .17s var(--ease); }
+  @keyframes revealTools { from { opacity: 0; transform: translateY(-4px); } }
+  .page.active { animation: fadeIn .2s var(--ease); }
+  .url-card { transition: border-color .2s, box-shadow .2s; }
+  .url-card:focus-within { border-color: var(--line-2); box-shadow: 0 3px 12px #12131608; }
+  .url-input-wrap:focus-within .url-ic { color: var(--signal); transform: rotate(-9deg); }
+  .url-row:not(.hidden), .live-schedule:not(.hidden) { animation: revealTools .19s var(--ease); }
+  .key-btn { transition: color .16s, border-color .16s, scale .14s var(--ease); }
+  .url-foot .btn, .result-action .btn { transition: transform .18s var(--ease), background .16s, box-shadow .18s; }
+  .url-foot .btn:active:not(:disabled), .result-action .btn:active:not(:disabled) { transform: scale(.95); }
+  #jobList .job-card { transition: border-color .18s, box-shadow .2s, translate .2s var(--ease); }
+  #jobList .job-card:focus-within { border-color: var(--line-2); }
+  #urlModeSeg, .view-choice { position: relative; isolation: isolate; }
+  #urlModeSeg button, .view-choice button { flex: 1; }
+  #urlModeSeg::before, .view-choice::after {
+    content: ""; position: absolute; z-index: -1; pointer-events: none;
+    transition: transform .225s cubic-bezier(.2,.78,.25,1);
+  }
+  #urlModeSeg::before {
+    inset: 2px auto 2px 2px; width: calc((100% - 5px)/2); border-radius: 6px;
+    background: var(--seg-active); box-shadow: var(--seg-active-shadow);
+  }
+  #urlModeSeg:has([data-umode="batch"].active)::before { transform: translateX(calc(100% + 1px)); }
+  #urlModeSeg button.active { background: transparent; box-shadow: none; }
+  .view-choice { margin-left: 17px; }
+  .view-choice::before { position: absolute; left: -10px; margin: 0; }
+  .view-choice::after { inset: 0 auto 0 0; width: calc((100% - 2px)/2); background: var(--card-hi); border-radius: 7px; }
+  .view-choice:has([data-view="board"][aria-pressed="true"])::after { transform: translateX(calc(100% + 2px)); }
+  .view-choice button:is(:hover, [aria-pressed="true"]) { background: transparent; color: var(--text); }
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .sidebar .nav-item:hover .ni, #quickPlatforms button:hover :is(.logo-img, .p-dot) { transform: scale(1.08); }
+  .sidebar [data-jfilter]:hover svg { color: var(--signal); }
+  #jobList .job-card:hover { translate: 0 -1px; box-shadow: 0 4px 12px -6px #16182125; }
+  :is(.url-foot, .result-action) .btn.primary:not(:disabled,:active):hover {
+    transform: translateY(-1px); box-shadow: 0 4px 10px -4px #16182155;
+  }
 }

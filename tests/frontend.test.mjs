@@ -27,7 +27,7 @@ const mockApi = {
   start_downloads: async (items) => { calls.push(['start_downloads', items]); return { ok: true, ids: ['j1'] }; },
 };
 window.pywebview = { api: new Proxy(mockApi, { get: (t, k) => (k in t ? t[k] : async () => ({ ok: true })) }) };
-window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig, tryBoot, flushPendingUpdateModal, maybeCheckUpdateOnResume, applySettingsToUI, renderSideFoot, renderWizard, openLoginChoice, WIZ, systemBrowserPoll, startLocalBrowserScan };');
+window.eval(js + '\n;window.__test = { state, esc, safeThumb, safeColor, safeLogo, parseSections, jobHtml, renderJobs, renderBatch, showParseError, platCardHtml, loginState, renderLoginStatus, renderLoginProfiles, refreshLoginOverview, checkLoginHealth, doParse, clipTick, openWelcome, closeWelcome, welcomeNext, welcomePrev, appConfirm, resolveConfirm, closeClipPrompt, queueBatchDownload, queueDownload, pollOnce, pollEnvStatusAsync, renderUpdateSection, modalStack, getTopModal, anyModalOpen, openCloseModal, closeCloseModal, openUpdateModal, closeUpdateModal, openLoginWizard, closeLoginWizard, checkAppUpdate, handleGlobalPaste, extractLocalSupportedLinks, runBatchFromText, toast, switchPage, setUrlMode, bindKeys, bindNav, bindUrlModes, bindDownload, bindSettings, bindExtraSettings, bindJobTools, bindCloseModal, bindConfirm, bindWelcome, pickPreferredQualityIdx, resolvePreferredMode, cardStructSig, tryBoot, flushPendingUpdateModal, maybeCheckUpdateOnResume, applySettingsToUI, renderSideFoot, renderWizard, openLoginChoice, WIZ, systemBrowserPoll, startLocalBrowserScan };');
 const T = window.__test;
 T.state.boot = {
   app: { version: '1.3.9' },
@@ -2524,6 +2524,23 @@ await test('Douyin session error opens the right login target and offers a new l
     T.state.boot.platforms = original;
     mockApi.browser_login_scan = scan;
   }
+});
+
+await test('Star opens only the project and floating visibility follows tray state', async () => {
+  const oldOpen = mockApi.open_url, oldPoll = mockApi.poll;
+  const targets = [];
+  try {
+    mockApi.open_url = async (url) => { targets.push(url); return true; };
+    T.bindNav();
+    await el('#btnStar').onclick();
+    assert.deepEqual(targets, ['https://github.com/HELIX-AISTUDIO/yt-dlp-desktop']);
+    for (const on of [true, false, true]) {
+      mockApi.poll = async () => ({ jobs: [], floating_enabled: on });
+      await T.pollOnce();
+      assert.equal(el('#setFloating').checked, on);
+      assert.equal(el('#btnEdge').getAttribute('aria-pressed'), String(on));
+    }
+  } finally { mockApi.open_url = oldOpen; mockApi.poll = oldPoll; }
 });
 
 for (const [status, name, extra] of results) {

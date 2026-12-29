@@ -35,7 +35,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from core import channels, choices, douyin, xhs
+from core import channels, choices, douyin, floating, xhs
 
 from core.errors import (
     ANSI_RE,
@@ -94,7 +94,7 @@ from core.auth import (
 )
 
 APP_NAME = "yt-dlp"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7.0"
 UPDATE_REPO = "HELIX-AISTUDIO/yt-dlp-desktop"
 UPDATE_URL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
 YTDLP_UPDATE_URL_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
@@ -1018,6 +1018,8 @@ DEFAULT_SETTINGS = {
     "profiles": {},
     "active_profiles": {},
     "clipboard_watch": True,
+    "floating_enabled": True,
+    "floating_position": {},
 }
 
 
@@ -1029,6 +1031,8 @@ def _normalize_settings(s):
     s["auto_retry"] = bool(s.get("auto_retry", True))
     s["embed_subs"] = bool(s.get("embed_subs", False))
     s["clipboard_watch"] = bool(s.get("clipboard_watch", True))
+    s["floating_enabled"] = bool(s.get("floating_enabled", True))
+    s["floating_position"] = floating.placement(s.get("floating_position"))
     # Backend policy: always auto-follow Windows system proxy / TUN unless advanced callers opt out.
     s["use_system_proxy"] = True
     if s.get("download_engine") not in ("auto", "native"):
@@ -3651,6 +3655,7 @@ class Api:
         self._extractors = self._load_extractors()
         self._manager = DownloadManager(self)
         self._tray = None
+        self._edge = None
         self._quitting = False
         self._restored_jobs = int(getattr(self._manager, "restored_count", 0) or 0)
         try:
@@ -4193,6 +4198,7 @@ class Api:
         _restrict_acl(SETTINGS_PATH)
         with self._manager.cv:
             self._manager.cv.notify_all()
+        self._sync_floating()
         return {"ok": True, "settings": s}
 
     def cleanup_cache(self):
@@ -4226,7 +4232,7 @@ class Api:
             if not path:
                 return {"ok": False, "message": "已取消"}
             skip_keys = ("proxy", "clip_ignored", "handled_urls", "cookies_file", "cookie_snapshot",
-                         "profiles", "active_profiles", "window_geom", "update_skipped_version")
+                         "profiles", "active_profiles", "window_geom", "floating_position", "update_skipped_version")
             safe = {k: v for k, v in self._settings.items() if k not in skip_keys}
             if safe.get("output_dir"):
                 safe["output_dir"] = _redact_text(str(safe["output_dir"]))
@@ -4269,7 +4275,7 @@ class Api:
             if not path:
                 return {"ok": False, "message": "已取消"}
             skip = ("clip_ignored", "handled_urls", "proxy", "cookies_file", "cookie_snapshot",
-                    "profiles", "active_profiles", "update_skipped_version", "window_geom")
+                    "profiles", "active_profiles", "update_skipped_version", "window_geom", "floating_position")
             data = {k: v for k, v in self._settings.items() if k not in skip}
             if data.get("output_dir"):
                 data["output_dir"] = _redact_text(str(data["output_dir"]))
@@ -4290,7 +4296,7 @@ class Api:
             if not isinstance(data, dict):
                 return {"ok": False, "message": "设置文件格式不正确"}
             skip = ("profiles", "active_profiles", "cookies_file", "cookie_snapshot", "cookie_mode",
-                    "login_origin", "browser", "onboarded", "schema_version", "window_geom", "clip_ignored",
+                    "login_origin", "browser", "onboarded", "schema_version", "window_geom", "floating_position", "clip_ignored",
                     "handled_urls", "output_dir", "filename_template", "update_skipped_version", "proxy")
             upd = {k: data[k] for k in DEFAULT_SETTINGS if k in data and k not in skip}
             result = self.save_settings(upd)
@@ -4510,6 +4516,51 @@ class Api:
         except Exception:  # noqa: BLE001
             return None
 
+    def _show_main(self):
+        try:
+            self._window.show()
+            self._window.restore()
+        except Exception:
+            pass
+
+    def _floating_candidate(self):
+        if not self._settings.get("clipboard_watch", True):
+            return "", "剪贴板识别已关"
+        text = _read_clipboard_text()
+        urls = _extract_supported_links(text, limit=2)
+        if not urls:
+            return "", "等待复制链接"
+        if len(urls) != 1 or len(set(_URL_RE.findall(text))) > 1:
+            return "", "请只复制一条链接"
+        url = urls[0]
+        sig = hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+        if sig in self._clip_ignored or sig in self._settings.get("clip_ignored", []):
+            return "", "此链接已忽略"
+        if channels.share_url(url):
+            return url, "微信视频号"
+        platform = self._guess_platform(url) or {}
+        label = platform.get("name") or _url_host(url)
+        return url, (label if len(label) <= 10 else label[:9] + "…") + "链接"
+
+    def _floating_accepted(self, url):
+        # Suppress a second main-window prompt for the same copy, without storing the URL.
+        self._last_floating_sig = hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+
+    def _set_floating(self, enabled):
+        result = self.save_settings({"floating_enabled": bool(enabled)})
+        if not result["ok"]:
+            self._tray_notify("悬浮窗", "未能保存开关，请在设置中重试。")
+
+    def _sync_floating(self):
+        edge = getattr(self, "_edge", None)
+        if edge:
+            edge.sync()
+        if getattr(self, "_tray", None):
+            try:
+                self._tray.update_menu()
+            except Exception:
+                pass
+
     def tray_setup(self):
         if self._tray is not None:
             return True
@@ -4520,17 +4571,18 @@ class Api:
                 return False
 
             def _show(icon=None, item=None):
-                try:
-                    self._window.show()
-                    self._window.restore()
-                except Exception:  # noqa: BLE001
-                    pass
+                self._show_main()
+
+            def _toggle_float(icon=None, item=None):
+                self._set_floating(not self._settings.get("floating_enabled", True))
 
             def _quit(icon=None, item=None):
                 self._close_action("quit")
 
             menu = pystray.Menu(
                 pystray.MenuItem("显示主窗口", _show, default=True),
+                pystray.MenuItem("单条下载悬浮窗", _toggle_float,
+                                 checked=lambda item: self._settings.get("floating_enabled", True)),
                 pystray.MenuItem("打开下载文件夹", lambda icon=None, item=None: self.open_output_dir()),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("退出 yt-dlp", _quit),
@@ -4545,6 +4597,8 @@ class Api:
             return False
 
     def _tray_stop(self):
+        if getattr(self, "_edge", None):
+            self._edge.stop()
         tray = getattr(self, "_tray", None)
         if tray is not None:
             try:
@@ -4672,7 +4726,9 @@ class Api:
         return {"ok": True}
 
     def poll(self):
-        return self._manager.snapshot()
+        snap = self._manager.snapshot()
+        snap["floating_enabled"] = self._settings.get("floating_enabled", True)
+        return snap
 
     def cancel_parse(self, token):
         token = str(token or "").strip()[:64]
@@ -5166,6 +5222,8 @@ class Api:
         _restrict_acl(SETTINGS_PATH)
         with self._manager.cv:
             self._manager.cv.notify_all()
+        if isinstance(new_settings, dict) and ("floating_enabled" in new_settings or "clipboard_watch" in new_settings):
+            self._sync_floating()
         result = {"ok": True, "settings": normalized}
         if warnings:
             result["warnings"] = warnings
@@ -5867,8 +5925,7 @@ try {
             except Exception as e:  # noqa: BLE001
                 log("apply_update kill_all failed:", str(e)[:100])
             try:
-                if self._tray is not None:
-                    self._tray_stop()
+                self._tray_stop()
             except Exception as e:  # noqa: BLE001
                 log("apply_update tray_stop failed:", str(e)[:100])
             try:
@@ -5940,7 +5997,7 @@ try {
         urls = fresh
         sig = hashlib.sha256("\n".join(sorted(urls)).encode("utf-8")).hexdigest()[:32]
         ignored = set(self._settings.get("clip_ignored") or []) | self._clip_ignored
-        if sig in ignored or sig in self._clip_session_ignored:
+        if sig in ignored or sig in self._clip_session_ignored or sig == getattr(self, "_last_floating_sig", ""):
             return {"ok": False, "ignored": True}
         plat = self._guess_platform(urls[0])
         platform = None
@@ -5985,6 +6042,7 @@ try {
     def clipboard_clear_ignored(self):
         saved = False
         with (getattr(self, "_settings_lock", None) or contextlib.nullcontext()):
+            self._last_floating_sig = ""
             self._clip_session_ignored.clear()
             self._clip_ignored.clear()
             self._settings["clip_ignored"] = []
@@ -7323,6 +7381,14 @@ def main():
             api.tray_setup()
         except Exception as e:  # noqa: BLE001
             log("post_start tray_setup failed:", repr(e))
+        if os.name == "nt" and not api._quitting:
+            try:
+                from core.floating_win import EdgeWindow
+                api._edge = EdgeWindow(api, log)
+                if not api._quitting:
+                    api._edge.thread.start()
+            except Exception as exc:
+                log("floating startup failed:", type(exc).__name__)
 
     try:
         import webview

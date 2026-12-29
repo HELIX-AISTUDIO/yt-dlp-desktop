@@ -524,7 +524,7 @@ def _clamp_window_geom(geom, monitors, default_w=DEFAULT_WINDOW_WIDTH, default_h
 
 
 def _read_clipboard_text():
-    """Read CF_UNICODETEXT from the Windows clipboard (called only while the window is focused)."""
+    """Read CF_UNICODETEXT on explicit paste, focused main view or hovered edge control."""
     if os.name != "nt":
         return ""
     try:
