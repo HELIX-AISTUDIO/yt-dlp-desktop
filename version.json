@@ -9,12 +9,12 @@
     "视频号链接在悬浮窗内需再次确认才会发送至第三方 MTO 和腾讯元宝解析。服务可能记录链接和 IP。请仅保存本人创作或获准下载的作品。"
   ],
   "update_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.7.0/yt-dlp-desktop-update.zip",
-  "update_size": 0,
-  "sha256": "",
+  "update_size": 23705242,
+  "sha256": "1dc65d160dc5844038bda91d9b7cb7945a6103455be8354bcb12fcf367301d6a",
   "download_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.7.0/yt-dlp-desktop-win64.zip",
-  "full_size": 0,
+  "full_size": 167987901,
   "installer_url": "https://github.com/HELIX-AISTUDIO/yt-dlp-desktop/releases/download/v1.7.0/yt-dlp-desktop-setup-win64.exe",
-  "installer_size": 0,
-  "installer_sha256": "",
+  "installer_size": 129390293,
+  "installer_sha256": "b7cfdf364ae5cf00de2d2db4b5d61c7dac0efafeff554f133a891e016cfcd420",
   "repo": "HELIX-AISTUDIO/yt-dlp-desktop"
 }
